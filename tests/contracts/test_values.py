@@ -79,7 +79,10 @@ class ValueTests(unittest.TestCase):
         caps = EffectiveCapabilities(
             128, 32, 1, 0, (HistoryMode.FULL,), (Route.RELAY,), True
         )
+        self.assertEqual(replace(caps, output_tokens=0).output_tokens, 0)
         for changes in (
+            {"output_tokens": -1},
+            {"output_tokens": True},
             {"context_tokens": True},
             {"output_tokens": 129},
             {"active_requests": 0},
