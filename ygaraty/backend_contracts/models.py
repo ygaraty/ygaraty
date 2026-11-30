@@ -111,8 +111,10 @@ class EffectiveCapabilities:
     browser_contribution: bool
 
     def __post_init__(self) -> None:
-        for name in ("context_tokens", "output_tokens", "active_requests"):
+        for name in ("context_tokens", "active_requests"):
             integer(getattr(self, name), name, 1)
+        # Decision backends return scores rather than generated tokens.
+        integer(self.output_tokens, "output_tokens")
         integer(self.queued_requests, "queued_requests")
         if self.output_tokens > self.context_tokens:
             raise ValueError("Output limit exceeds context capacity")
