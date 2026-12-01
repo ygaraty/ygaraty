@@ -207,7 +207,9 @@ def serve(args):
         from .server import create_app
     except ImportError as error:
         raise ValueError(
-            "Install ygaraty-webgpu[server] in this environment"
+            f"Cannot load the coordinator ({error}). "
+            "Install the ygaraty[server] dependencies in the Python environment "
+            "running this command. From a checkout, see DEV.md."
         ) from error
     if not getattr(args, "announce", False):
         prepare_serve(args)

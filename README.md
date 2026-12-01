@@ -49,6 +49,8 @@ ygaraty update
 Restart with the same workspace. For older installations, see
 [update instructions](docs/quickstart.md#update-ygaraty).
 
+Developers can [run the CLI directly from a checkout](DEV.md#run-the-latest-code-from-a-checkout) to test local edits.
+
 ## Launch
 
 ```sh
