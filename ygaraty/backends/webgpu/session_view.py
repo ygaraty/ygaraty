@@ -81,6 +81,8 @@ def workers_view(status, now=None):
         if percent is not None:
             entry["percent"] = percent
         if record is not None:
+            entry["layers"] = (record.get("assignment") or {}).get("layers")
+            entry["backend"] = record.get("backend")
             seen = record.get("last_seen")
             if isinstance(seen, (int, float)) and now is not None:
                 age = max(0.0, now - seen)

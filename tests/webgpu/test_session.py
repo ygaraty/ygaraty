@@ -96,6 +96,22 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await collect(handle)
 
+    async def test_stream_failure_identifies_only_a_valid_disconnected_stage(self):
+        for index, (stage, expected) in enumerate([
+            ("B", "Stage B disconnected. Retry after a replacement is ready."),
+            ("private diagnostics", "Contributor response failed"),
+            (None, "Contributor response failed"),
+        ]):
+            with self.subTest(stage=stage):
+                def chat(**kwargs):
+                    yield {"text": "partial"}
+                    yield {"error": "internal details", "disconnected_stage": stage}
+                self.f.engine.chat = chat
+                events = await collect(await self.session.admit(request(f"loss-{index}"), self.grant))
+                self.assertEqual(events[-1].kind, EventKind.FAILED)
+                self.assertEqual(events[-1].failure.code, ErrorCode.EXECUTION_FAILED)
+                self.assertEqual(events[-1].failure.message, expected)
+
     async def test_unready_and_full_context_fail_before_dispatch(self):
         self.f.engine.state = "waiting"
         with self.assertRaises(BackendError) as caught:

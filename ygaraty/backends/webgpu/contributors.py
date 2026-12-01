@@ -1,9 +1,13 @@
 """Launch local contributor processes against a public invitation."""
 
+import argparse
+import getpass
 import os
+import platform
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -13,14 +17,26 @@ ROOT = Path(__file__).resolve().parent
 
 def add_parser(commands):
     parser = commands.add_parser(
-        "contribute", help="Join a session with Chromium or native WebGPU"
+        "contribute", help="Join a session as a GPU contributor",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=("Examples:\n"
+                "  ygaraty contribute --runtime native          # paste a session link\n"
+                "  ygaraty contribute --runtime native --check  # probe the GPU before joining"),
     )
-    parser.add_argument("url", nargs="?", help="Contributor link from launch")
+    parser.add_argument("url", nargs="?", help="Session contributor link from launch (native prompts in a terminal)")
     parser.add_argument(
         "--runtime",
-        choices=("headless", "deno", "wgpu", "node", "bun"),
+        choices=("headless", "deno", "wgpu", "native", "deno-native", "c", "kyse", "node", "bun"),
         default="headless",
+        help="Use native for a browser-free bundle contributor",
     )
+    parser.add_argument(
+        "--backend", choices=("auto", "specialized", "wgpu", "c-wgpu"),
+        help="Native execution: auto selects by assignment; specialized uses the dense 0.8B helper; wgpu uses Deno WebGPU; c-wgpu uses the local native WebGPU C library",
+    )
+    parser.add_argument("--webrtc-package", type=Path, help="Native Qwen: installed node-datachannel package directory for peer links")
+    parser.add_argument("--native-checkpoint", type=Path, help="Beta: local Kyse model.bin/tokenizer.bin directory")
+    parser.add_argument("--native-worker", type=Path, help="Beta: path to the Kyse Metal stage executable")
     parser.add_argument("--num-workers", type=int, default=1)
     parser.add_argument(
         "--check",
@@ -33,6 +49,8 @@ def add_parser(commands):
 
 
 def command(args):
+    if getattr(args, "backend", None) and args.runtime not in ("native", "deno-native"):
+        raise ValueError("--backend requires --runtime native")
     if not 1 <= args.num_workers <= 99:
         raise ValueError("--num-workers must be 1–99")
     if not args.check:
@@ -47,7 +65,32 @@ def command(args):
             raise ValueError("Use the contributor link with #key=...")
         if "pool" in parse_qs(url.fragment):
             raise ValueError("Use a session contributor link, not a pool link")
+    direct = platform.system() == "Linux" or (platform.system() == "Darwin" and platform.machine() == "arm64")
+    if (args.runtime == "native" and direct
+            and not args.backend and not args.webrtc_package):
+        if args.native_worker or args.native_checkpoint or args.webgpu_module or args.dawn_option:
+            raise ValueError("The standalone native agent accepts a session link; use --runtime kyse for Kyse options")
+        return [sys.executable, "-m", "ygaraty.backends.native.auto_agent", "--check" if args.check else args.url]
+    if args.runtime == "c":
+        if args.webrtc_package or args.native_worker or args.native_checkpoint or args.webgpu_module or args.dawn_option:
+            raise ValueError("The standalone C agent uses its compiled backend and coordinator relay")
+        exe = shutil.which("ygaraty-agent")
+        if not exe:
+            raise ValueError("Build ygaraty-agent and put it on PATH")
+        if args.check:
+            return [exe, "--check"]
+        image = Path(os.environ.get("YGARATY_AGENT_IMAGE", "")).expanduser()
+        if not image.is_file():
+            raise ValueError("Set YGARATY_AGENT_IMAGE to the compiled stage image")
+        return [exe, "--image", str(image.resolve()), args.url]
     runtime = "deno" if args.runtime == "wgpu" else args.runtime
+    if getattr(args, "webrtc_package", None) and runtime not in ("native", "deno-native"):
+        raise ValueError("--webrtc-package requires --runtime native")
+    if runtime in ("native","deno-native","kyse"):
+        from ..native.client import native_command
+        return native_command(args)
+    if getattr(args, "native_worker", None) or getattr(args, "native_checkpoint", None):
+        raise ValueError("Native checkpoint options require --runtime kyse")
     if runtime == "headless":
         if args.check or args.webgpu_module or args.dawn_option:
             raise ValueError(
@@ -78,6 +121,11 @@ def command(args):
 
 
 def run(args):
+    if args.runtime in ("native", "deno-native", "c") and not args.check and not args.url and sys.stdin.isatty():
+        try:
+            args.url = getpass.getpass("Paste the session contributor link (hidden): ").strip()
+        except (KeyboardInterrupt, EOFError):
+            return 130
     cmd = command(args)
     count = 1 if args.check or args.runtime == "headless" else args.num_workers
     processes = []
@@ -100,7 +148,7 @@ def run(args):
             codes = [process.poll() for process in processes]
             if any(code is not None for code in codes):
                 # One exit stops the group, including when its slot was full.
-                return next(code for code in codes if code is not None)
+                return next((code for code in codes if code), 0)
             time.sleep(0.2)
     except KeyboardInterrupt:
         return 0

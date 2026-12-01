@@ -10,7 +10,9 @@ model and to check a running server.
 | `ygaraty launch` | Everything for a session in one command: model, keys, server, sharing, a live console and a chat prompt. |
 | `ygaraty serve` | Only the server: no console, sharing or chat prompt. For services and scripts. |
 | `ygaraty status [URL]` | A running server's state, workers and statistics. |
-| `ygaraty contribute URL` | Run a contributor from the command line instead of a browser tab. |
+| `ygaraty contribute --runtime c [URL]` | Launch the standalone `ygaraty-agent` on PATH with the image set by `YGARATY_AGENT_IMAGE`. For direct Metal, use the [Metal build and image for your model](contributing-gpu.md#standalone-c-contributor-on-apple-metal). |
+| `ygaraty contribute --runtime native [URL]` | On Apple Silicon, resolve the assigned Metal stage and verify or build its cached image and C agent. On Linux, use the existing Deno-hosted worker. Omit the link to paste it privately. [GPU contributor options](contributing-gpu.md#native-contributor) |
+| `ygaraty contribute --runtime deno-native [URL]` | Start the Deno-hosted native helper or compiled-plan worker explicitly. `--runtime deno` runs the Deno WebGPU contributor. |
 | `ygaraty model …` | Inspect a checkpoint, prepare and validate bundles ([model bundles](model-bundles.md)). |
 | `ygaraty init` | Create an owner and a contributor key in a directory. |
 

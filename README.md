@@ -11,8 +11,7 @@ person or many collaborators.
 
 Our compiler, analyzer, Tape and execution engine turn that goal into reusable
 pieces for describing, planning and running computations. **Today, Ygaraty
-supports inference with or without distribution** through browser or native
-WebGPU workers. Chat from your terminal, browser, or an OpenAI-compatible app
+supports inference with or without distribution** through browser WebGPU workers and standalone native contributors on Apple Metal and Linux Vulkan. Chat from your terminal, browser, or an OpenAI-compatible app
 or SDK. [TESTED.md](TESTED.md) records measured configurations and limitations.
 
 **[Distributed training is ongoing open research](#training-diloco-open-research)**,
@@ -127,13 +126,21 @@ models need more workers or more GPU memory each (see [Tested models](#tested-mo
 
 ## Contributors from command line
 
-In another terminal, use the contributor link printed by launch:
+On Apple Silicon, the standalone C contributor runs inference directly on Metal without Dawn, Deno, WebGPU or wgpu-native. Join with the link printed by launch. The CLI resolves the stage and caches its locally built image and agent. See the [native Metal setup](docs/contributing-gpu.md#standalone-c-contributor-on-apple-metal).
+
+```sh
+ygaraty contribute --runtime native 'CONTRIBUTOR_LINK'
+```
+
+On Linux the same native command runs the standalone direct Vulkan contributor for pruned 9B and S5-nano and builds stage images locally from packaged SPIR-V kernels. [Linux setup](docs/contributing-gpu.md#standalone-c-contributor-on-linux)
+
+To run Chromium WebGPU from the terminal:
 
 ```sh
 ygaraty contribute 'CONTRIBUTOR_LINK' --runtime headless --num-workers 2
 ```
 
-Or choose a native runtime: `deno` (also called `wgpu`), `node`, or experimental
+Other command-line WebGPU runtimes include `deno` (also called `wgpu`), `node`, or experimental
 `bun`. For example:
 
 ```sh
@@ -141,8 +148,7 @@ ygaraty contribute 'CONTRIBUTOR_LINK' --runtime deno --num-workers 2
 ```
 
 Commands accept participation automatically. Workers on one GPU share its
-memory; Ctrl-C stops them. Chromium supports WebRTC and TURN; native workers
-currently use the coordinator relay.
+memory; Ctrl-C stops them. Chromium supports WebRTC and TURN. The standalone Metal and Vulkan agents use coordinator relay.
 
 See [runtime setup, GPU checks and per-runtime scripts](docs/contributing-gpu.md#contributors-from-command-line).
 

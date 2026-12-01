@@ -73,11 +73,15 @@ class WebGPUHandle:
                 if self._cancelled.is_set():
                     break
                 if "error" in event:
+                    stage = event.get("disconnected_stage")
+                    message = "Contributor response failed"
+                    if isinstance(stage, str) and len(stage) == 1 and "A" <= stage <= "Z":
+                        message = f"Stage {stage} disconnected. Retry after a replacement is ready."
                     terminal = dict(
                         kind=EventKind.FAILED,
                         failure=Failure(
                             ErrorCode.EXECUTION_FAILED,
-                            "Contributor response failed",
+                            message,
                         ),
                     )
                     break

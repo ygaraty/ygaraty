@@ -142,7 +142,7 @@ export const K_HEADS = 16, V_HEADS = 32, HEAD_K = 128, HEAD_V = 128;
 export const CONV_DIM = 2 * K_HEADS * HEAD_K + V_HEADS * HEAD_V; // 8192
 export const Q_HEADS = 16, KV_HEADS = 4, HEAD = 256, ROPE_DIMS = 64;
 export const ROPE_THETA = 10000000, EPS = 1e-6;
-const SPLIT = 512; // keys per attention workgroup (split-K, combined after)
+export const SPLIT = 512; // keys per attention workgroup (split-K, combined after)
 // A submission holds at most this many token-layers: decode steps submit a
 // whole stage at once, prefill chunks one layer at a time.
 
@@ -389,6 +389,8 @@ const combineShader = wgslMemo(combineShaderSource);
 
 // b[t, i] = silu(a[t, i]) * b[t, i], in place in b
 export class Gpu extends KernelGpu {
+  positionWord?(binding: GPUBuffer | GPUBufferBinding, index: number): void;
+  replayDecode?(stage: Stage, upload: () => void): Promise<boolean>;
   // `g`: the stage's geometry (the 9B's by default).
   conv(x: BufferBinding, weight: BufferBinding, state: BufferBinding, y: BufferBinding, tokens: number, g: QwenGeometry = DEFAULT_GEOMETRY) {
     const u = this.uniform([["u", tokens], ["u", g.conv], ["u", 0], ["u", 0]]);
@@ -404,11 +406,13 @@ export class Gpu extends KernelGpu {
 
   rope(x: BufferBinding, invFreq: BufferBinding, tokens: number, heads: number, stride: number, headStride: number, position: number) {
     const u = this.uniform([["u", tokens], ["u", heads], ["u", stride], ["u", headStride], ["u", position], ["u", 0], ["u", 0], ["u", 0]]);
+    this.positionWord?.(u, 4);
     this.dispatch("rope", ROPE, [x, invFreq, u], [tokens * heads, 1, 1]);
   }
 
   store(x: BufferBinding, cache: BufferBinding, tokens: number, position: number, capacity: number, kv: CachePrecision, g: QwenGeometry = DEFAULT_GEOMETRY) {
     const u = this.uniform([["u", tokens], ["u", position], ["u", capacity], ["u", 0]]);
+    this.positionWord?.(u, 1);
     const words = kv === "f16" ? g.kv / 2 : g.kv;
     this.dispatch(`store_${kv}`, storeShader(kv, g.kvHeads), [x, cache, u], [words / 256, tokens, 1]);
   }
@@ -417,6 +421,7 @@ export class Gpu extends KernelGpu {
   attention(q: BufferBinding, K: BufferBinding, V: BufferBinding, qg: BufferBinding, out: BufferBinding, tokens: number, position: number, capacity: number, kv: CachePrecision, part: BufferBinding, ml: BufferBinding, g: QwenGeometry = DEFAULT_GEOMETRY) {
     const splits = Math.ceil((position + tokens) / SPLIT);
     const u = this.uniform([["u", tokens], ["u", position], ["u", splits], ["u", capacity]]);
+    this.positionWord?.(u, 1);
     this.dispatch(`attention_${kv}`, attentionShader(kv, g.heads, g.kvHeads), [q, K, V, part, ml, u], [tokens * (g.heads / queryGroup(g.heads, g.kvHeads)) * splits, 1, 1]);
     const v = this.uniform([["u", tokens], ["u", splits], ["u", 0], ["u", 0]]);
     this.dispatch("combine", combineShader(g.heads), [part, ml, qg, out, v], [tokens * g.heads, 1, 1]);
@@ -547,7 +552,14 @@ export class Stage implements StageRunner<void> {
       const vectors: Record<string, GPUBuffer> = {};
       for (const [name, t] of Object.entries(L.tensors)) {
         if (t.kind === "F32" && t.shape.length === 1) vectors[name] = await floats(t);
-        else matrices[name] = await matrix(t);
+        else {
+          matrices[name] = await matrix(t);
+          if (L.type === "full" && name === "attn_k.weight") matrices[name].attentionProjection = "key";
+          if (L.type === "full" && name === "attn_v.weight") matrices[name].attentionProjection = "value";
+          if (L.type === "full" && name === "attn_output.weight") matrices[name].attentionProjection = "output";
+          if (L.type === "full" && name === "attn_q.weight") matrices[name].attentionQuery = true;
+          if (L.type === "linear" && name === "ssm_out.weight") matrices[name].deltaOutput = true;
+        }
       }
       const common = { index: L.index, matrices, vectors };
       if (L.type === "linear") {
@@ -652,7 +664,9 @@ export class Stage implements StageRunner<void> {
     else if (gemm) gpu.prefill = "gemm";
     try {
       await executePlan(this.plan, tokens, gpu, this.kernels(), this.submitMs, this.submitLayers,
-        this.planContext(tokens, false, [{slot, row:0, count:tokens, position:this.position}], heads), upload);
+        this.planContext(tokens, false, [{slot, row:0, count:tokens, position:this.position}], heads), upload,
+        gpu.replayDecode && tokens===1 && this.embed && this.output && this.slots===1 && this.layers.length===32 &&
+          this.hidden===4096 && heads==="last" && !exact && !gemm ? ()=>gpu.replayDecode!(this, upload) : undefined);
     } finally {
       gpu.prefill = saved;
     }

@@ -38,7 +38,9 @@ progress{width:100%}
 </div>
 <div class="card" id="workers-card" hidden>
   <h2>Workers</h2>
-  <table id="workers"><thead><tr><th>Worker</th><th>State</th><th>Coordinator</th><th>Links to other workers</th></tr></thead><tbody></tbody></table>
+  <p id="last-interruption" hidden></p>
+  <p id="last-refusal" hidden></p>
+  <table id="workers"><thead><tr><th>Worker</th><th>Layers [start, end)</th><th>Execution backend</th><th>State</th><th>Coordinator</th><th>Links to other workers</th></tr></thead><tbody></tbody></table>
 </div>
 <div class="card" id="owner" hidden>
   <h2>Share with contributors</h2>

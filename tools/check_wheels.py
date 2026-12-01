@@ -68,6 +68,8 @@ for module in pkgutil.walk_packages(package.__path__, 'ygaraty.'):
         optional = ('.training.convnet', '.training.convnet_growth',
                     '.reference.transformer', '.reference.translator',
                     '.verification.lstm_translation_oracle')
+        if module.name == 'ygaraty.backends.native.opencl_stage' and error.name == 'pyopencl':
+            continue
         if not module.name.endswith(optional) or error.name != 'torch':
             raise
 for name in ('convnet_webgpu', 'factorization_webgpu', 'factorization_memory',

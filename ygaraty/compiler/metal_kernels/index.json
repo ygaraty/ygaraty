@@ -1,0 +1,567 @@
+{
+  "06b13008297421dba2f3451998b4c238d0e3b9e074e958548977c72b2f862258": {
+    "entry": "main_",
+    "file": "tiled_Q4_K.metal",
+    "scratch": [
+      16384
+    ],
+    "sizes": [
+      0,
+      1,
+      2
+    ],
+    "threads": [
+      64,
+      1,
+      1
+    ]
+  },
+  "074844d77d558c02368c4e5a8c67106007bdcacf86e1e79b9ca632f52c41d219": {
+    "entry": "main_",
+    "file": "matvecC16x4_Q8_0.metal",
+    "scratch": [
+      1024
+    ],
+    "sizes": [
+      0,
+      1,
+      2
+    ],
+    "threads": [
+      64,
+      1,
+      1
+    ]
+  },
+  "090f133f426901ea9f1cc7fa47ab2699e1d9ba3aa625b16c0fbbadba67271779": {
+    "entry": "main_",
+    "file": "matvec4_Q6_K.metal",
+    "scratch": [
+      1024
+    ],
+    "sizes": [
+      0,
+      1,
+      2
+    ],
+    "threads": [
+      64,
+      1,
+      1
+    ]
+  },
+  "0b51428a1d289e58656be681aa8eeb147d12e94f8e3dadfc9e684606d7593b0f": {
+    "entry": "main_",
+    "file": "q4_0_prefill_down.metal",
+    "scratch": [
+      2048
+    ],
+    "sizes": [
+      0,
+      1,
+      2
+    ],
+    "threads": [
+      128,
+      1,
+      1
+    ]
+  },
+  "0f6789c7baaa1edd8172ecf13dabc68f05d1dd433d628216964b76ddb1c8d4db": {
+    "entry": "main_",
+    "file": "conv.metal",
+    "scratch": [],
+    "sizes": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "threads": [
+      256,
+      1,
+      1
+    ]
+  },
+  "209def8045bf729cfa361d562ab4cce7d023488a8aadc3895f2dbbe73ef56429": {
+    "entry": "main_",
+    "file": "conv_state.metal",
+    "scratch": [],
+    "sizes": [
+      0,
+      1
+    ],
+    "threads": [
+      256,
+      1,
+      1
+    ]
+  },
+  "265ffa3dbafaaca1c05213e416362a38db00a7fd01a099e9aa961bcdacb30b01": {
+    "entry": "main_",
+    "file": "q4_0_delta_out_residual.metal",
+    "scratch": [
+      512
+    ],
+    "sizes": [
+      0,
+      1,
+      2
+    ],
+    "threads": [
+      128,
+      1,
+      1
+    ]
+  },
+  "3957bd77fd92f670e70f0a6b9bc498e1268b95a6cf164476b15aac4e14187277": {
+    "entry": "main_",
+    "file": "q4_0_query.metal",
+    "scratch": [
+      512
+    ],
+    "sizes": [
+      0,
+      1,
+      2
+    ],
+    "threads": [
+      128,
+      1,
+      1
+    ]
+  },
+  "427a6ac3578287bb278bda56bb52bd4858946d97d65ed67626dd1568a5c6caa8": {
+    "entry": "main_",
+    "file": "matvecB16x4x8_Q8_0.metal",
+    "scratch": [
+      8192
+    ],
+    "sizes": [
+      0,
+      1,
+      2
+    ],
+    "threads": [
+      64,
+      1,
+      1
+    ]
+  },
+  "4301d0a276fa69fc37a41a7eb7be41f332e625bd7090cf57d47cc71f0ab1de60": {
+    "entry": "main_",
+    "file": "q4_0_gate_up_swiglu.metal",
+    "scratch": [
+      1024
+    ],
+    "sizes": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "threads": [
+      128,
+      1,
+      1
+    ]
+  },
+  "4a3dd5575f413bb612fa512a68b0a573349c500f9ee5514f124a37f382b71d1b": {
+    "entry": "main_",
+    "file": "gemm64x64_4x8_Q4_K.metal",
+    "scratch": [
+      8192,
+      8192
+    ],
+    "sizes": [
+      0,
+      1,
+      2
+    ],
+    "threads": [
+      128,
+      1,
+      1
+    ]
+  },
+  "4aa7a83b3555a4335224dd58199eac82b4c88a533d9b51f85d3bad7380810c3d": {
+    "entry": "main_",
+    "file": "matvec4_Q4_K.metal",
+    "scratch": [
+      1024
+    ],
+    "sizes": [
+      0,
+      1,
+      2
+    ],
+    "threads": [
+      64,
+      1,
+      1
+    ]
+  },
+  "4b867ae6e1a779dff821e456983845cf87f5f24f7e4c8538f0a4ea7674d3384a": {
+    "entry": "main_",
+    "file": "q4_0_down_residual.metal",
+    "scratch": [
+      512
+    ],
+    "sizes": [
+      0,
+      1,
+      2
+    ],
+    "threads": [
+      128,
+      1,
+      1
+    ]
+  },
+  "4ea851fe23536c9e5dd9c957a9b3e50a60711b31c7cc41b586ea0ad9cf99f98b": {
+    "entry": "main_",
+    "file": "conversion.metal",
+    "scratch": [],
+    "sizes": [
+      0,
+      1,
+      2
+    ],
+    "threads": [
+      256,
+      1,
+      1
+    ]
+  },
+  "5ca0ff86adbca4d087aab1a7e476c351696f720004f2afa2714b67d9ccfab49b": {
+    "entry": "main_",
+    "file": "delta.metal",
+    "scratch": [
+      512,
+      512,
+      1024
+    ],
+    "sizes": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "threads": [
+      128,
+      1,
+      1
+    ]
+  },
+  "637dc9b9341498d086f65fb772d133d6d770d1c9ac76dd3182d3badcbcc6115a": {
+    "entry": "main_",
+    "file": "q4_0_prefill_gate_up.metal",
+    "scratch": [
+      2048,
+      2048
+    ],
+    "sizes": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "threads": [
+      128,
+      1,
+      1
+    ]
+  },
+  "6bcee8502527a45b14d0eeb3050a5b6da5c826558be6814980a7f6372f77c2e5": {
+    "entry": "main_",
+    "file": "q4_0_attention_out.metal",
+    "scratch": [
+      512
+    ],
+    "sizes": [
+      0,
+      1,
+      2
+    ],
+    "threads": [
+      128,
+      1,
+      1
+    ]
+  },
+  "6d54b58b83456833d6e3f7546f446ece9e3484ceb403b9d85d35b398ae1d0bc0": {
+    "entry": "main_",
+    "file": "tiled_Q6_K.metal",
+    "scratch": [
+      16384
+    ],
+    "sizes": [
+      0,
+      1,
+      2
+    ],
+    "threads": [
+      64,
+      1,
+      1
+    ]
+  },
+  "6dd47d6f9a7459c4f51452602e56608d78b41a979156efdf50e9d9df80b30c1a": {
+    "entry": "main_",
+    "file": "store_f16.metal",
+    "scratch": [],
+    "sizes": [
+      0,
+      1
+    ],
+    "threads": [
+      256,
+      1,
+      1
+    ]
+  },
+  "7d0ac821cd8288f733c102c6eb79a0ad55aa33f6e0050622e21900b7f19d632d": {
+    "entry": "main_",
+    "file": "attention_f16.metal",
+    "scratch": [
+      4096,
+      4096,
+      1024,
+      1024
+    ],
+    "sizes": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "threads": [
+      256,
+      1,
+      1
+    ]
+  },
+  "9c016fa6e77fa22edacf570423e541fa763acf57f400c766402dd5049625dc5b": {
+    "entry": "main_",
+    "file": "rope.metal",
+    "scratch": [],
+    "sizes": [
+      0,
+      1
+    ],
+    "threads": [
+      32,
+      1,
+      1
+    ]
+  },
+  "9c9dfb0ac9520498c2ab0d4d43065d0cea77c1c9a741ae827fde48e852922be0": {
+    "entry": "main_",
+    "file": "gather_Q8_0.metal",
+    "scratch": [],
+    "sizes": [
+      0,
+      1,
+      2
+    ],
+    "threads": [
+      256,
+      1,
+      1
+    ]
+  },
+  "9fdf032b30b3968e1912381bba369665c065de3122fb068f368084d192d47a86": {
+    "entry": "main_",
+    "file": "q4_0_attention_kv.metal",
+    "scratch": [
+      1024
+    ],
+    "sizes": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "threads": [
+      128,
+      1,
+      1
+    ]
+  },
+  "ad8bf1a0dc4f9ad084194e2b6890f84adb581ba810ecd71f5e8f814819252b0e": {
+    "entry": "main_",
+    "file": "argmax.metal",
+    "scratch": [
+      1024,
+      1024
+    ],
+    "sizes": [
+      0,
+      1
+    ],
+    "threads": [
+      256,
+      1,
+      1
+    ]
+  },
+  "bdcded1effd8a1b615461c1a23269f907c9d18189b8a89e809e08751474c66c7": {
+    "entry": "main_",
+    "file": "silu_mul.metal",
+    "scratch": [],
+    "sizes": [
+      0,
+      1
+    ],
+    "threads": [
+      256,
+      1,
+      1
+    ]
+  },
+  "c10365362f66e0019b6683a52fb64bf20ec96d30beed47e9dda64bb867522d3d": {
+    "entry": "main_",
+    "file": "gather_Q6_K.metal",
+    "scratch": [],
+    "sizes": [
+      0,
+      1,
+      2
+    ],
+    "threads": [
+      256,
+      1,
+      1
+    ]
+  },
+  "c777514f3186e3f274acff577c2d48c1a71c2d0cf57bc0657c62464f16ad6609": {
+    "entry": "main_",
+    "file": "norm.metal",
+    "scratch": [
+      1024
+    ],
+    "sizes": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "threads": [
+      256,
+      1,
+      1
+    ]
+  },
+  "d1f89d7b65950bf8286942bfe089f9579044395266e5f402351a179756696f19": {
+    "entry": "main_",
+    "file": "matvec1_Q6_K.metal",
+    "scratch": [
+      1024
+    ],
+    "sizes": [
+      0,
+      1,
+      2
+    ],
+    "threads": [
+      64,
+      1,
+      1
+    ]
+  },
+  "d4fbfd49f2d2fa82f6516ceccb2c956d01d1320e1dd7c056d1cf6143db6c76df": {
+    "entry": "main_",
+    "file": "q4_0_delta_shared.metal",
+    "scratch": [
+      2048
+    ],
+    "sizes": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "threads": [
+      128,
+      1,
+      1
+    ]
+  },
+  "e1047b8ad45b269cc275e5b9137bb91264a0a23c89724a23454387cb85108bce": {
+    "entry": "main_",
+    "file": "gemm64x64_4x8_Q6_K.metal",
+    "scratch": [
+      8192,
+      8192
+    ],
+    "sizes": [
+      0,
+      1,
+      2
+    ],
+    "threads": [
+      128,
+      1,
+      1
+    ]
+  },
+  "e4f254f390e0333130f738ee701a46b93359c7bf73b14bfd8e5e31266b6a827d": {
+    "entry": "main_",
+    "file": "matvec1_Q4_K.metal",
+    "scratch": [
+      1024
+    ],
+    "sizes": [
+      0,
+      1,
+      2
+    ],
+    "threads": [
+      64,
+      1,
+      1
+    ]
+  },
+  "f0fa9a9a0f8fa45e0d3779e652cf27ef9bf3a986c08bf27a930f6dcbcc774c2a": {
+    "entry": "main_",
+    "file": "combine.metal",
+    "scratch": [],
+    "sizes": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "threads": [
+      256,
+      1,
+      1
+    ]
+  },
+  "fb0443c5fabcbe25980533490f646a87bf2fa1c25813416be88a4d05b51a9240": {
+    "entry": "main_",
+    "file": "matmul_Q4_0.metal",
+    "scratch": [
+      2048
+    ],
+    "sizes": [
+      0,
+      1,
+      2
+    ],
+    "threads": [
+      64,
+      1,
+      1
+    ]
+  }
+}

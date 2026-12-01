@@ -32,6 +32,18 @@ Every number below comes from a run, its log or its report. A dash (—) means
 - **Workers on one GPU** share it, so those speeds are lower than the same
   split on separate GPUs, and no network is involved.
 
+## Native contributors (2026-11-30)
+
+The standalone C contributor ran dense Qwen3.5-0.8B on Apple M1 and M5, and pruned Qwen3.5-9B and S5-nano on Apple M5 Metal and Radeon 680M Vulkan. Cold join and reconnect matched the reference token IDs for each model tested. During a mixed Chrome/Metal S5-nano request, the M5 disconnected and rejoined with the same link. The next request matched all 128 reference tokens. [Contributor setup](docs/contributing-gpu.md#native-contributor)
+
+For pruned 9B, one Linux coordinator served the same greedy 128-token request over LAN relay. Each row gives the median of three requests after one warmup with weights resident. Every request matched all 128 reference IDs and the streamed text.
+
+| Placement | TTFT (s) | Decode (tok/s) | Time to token 128 (s) |
+| --- | ---: | ---: | ---: |
+| M5 Metal, all 32 layers | 2.038 | 14.18 | 10.991 |
+| Radeon Vulkan, all 32 layers | 1.314 | 12.64 | 11.362 |
+| M5 Metal → Radeon Vulkan, 16 layers each | 1.949 | 11.40 | 13.100 |
+
 ## Current code (2026-11-16)
 
 The public presets (`ygaraty launch --model ...`), Chrome or headless Chromium

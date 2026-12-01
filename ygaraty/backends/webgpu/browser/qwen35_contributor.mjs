@@ -1,3 +1,4 @@
+import {INFERENCE_SCHEMA} from "./inference_schema.mjs";
 import {ChatSlots} from "./chat_slots.mjs";
 // DO-36 contributor page: one browser's part of a Qwen3.5-9B session served
 // by ygaraty/experiments/qwen35_session.py.
@@ -428,7 +429,38 @@ async function session(gpu, id, a) {
     return transportCall(...args);
   };
   try { sessionStorage.setItem("ygaraty-stage", String(a.stage)); } catch {}  // asked for again on a rejoin
-  const f = a.fixture;
+  let bundleFactory=globalThis.Deno && globalThis.ygaratyBundleStage;
+  if (bundleFactory) {
+    const {supportsSpecialized}=await import("./bundle_stage.mjs");
+    if (!supportsSpecialized(a)) {
+      if (globalThis.ygaratyNativeBackend==="specialized")
+        throw Error("Specialized backend requires a dense Qwen3.5-0.8B assignment. Use --backend auto or wgpu.");
+      bundleFactory=null;
+    }
+  }
+  const nativeFactory=globalThis.Deno && (bundleFactory || globalThis.ygaratyKyseStage);
+  if (globalThis.ygaratyNativeBackend) {
+    const info = gpu.adapter.info || {};
+    const device = info.description || [info.vendor, info.architecture].filter(Boolean).join(" ") || "GPU";
+    const backend = globalThis.ygaratyCStageLibrary ? `C wgpu-native on ${device}` : bundleFactory ? "specialized helper" : `Deno wgpu (compiled plan) on ${device}`;
+    const packed9b = !nativeFactory && a.manifest.plan?.family==="qwen35" &&
+      a.manifest.config?.hidden===4096 && a.manifest.config?.intermediate===12288;
+    gpu.q4DeltaShader = packed9b && a.manifest.layers.some(l=>l.tensors["attn_qkv.weight"]?.kind==="Q4_0") ? globalThis.ygaratyQ4Delta : undefined;
+    gpu.q4DeltaOutShader = packed9b && a.manifest.layers.some(l=>l.type==="linear" && l.tensors["ssm_out.weight"]?.kind==="Q4_0") ? globalThis.ygaratyQ4DeltaOut : undefined;
+    gpu.q4DownShader = packed9b && a.manifest.layers.some(l=>l.tensors["ffn_down.weight"]?.kind==="Q4_0") ? globalThis.ygaratyQ4Down : undefined;
+    gpu.q4GateUpShader = packed9b &&
+      a.manifest.layers.some(l=>l.tensors["ffn_gate.weight"]?.kind==="Q4_0") ? globalThis.ygaratyQ4GateUp : undefined;
+    console.log(`Inference backend: ${backend}, layers [${a.assignment.layers.join(",")})${gpu.q4GateUpShader ? ", fused Q4_0 gate/up" : ""}${gpu.q4DownShader ? ", compiled Q4_0 down" : ""}${gpu.q4DeltaShader ? ", fused Q4_0 DeltaNet" : ""}${gpu.q4DeltaOutShader ? ", compiled DeltaNet output" : ""}`);
+  }
+  if (!globalThis.Deno) {
+    const sources = a.compiled_kernels || {};
+    for (const key of ["q4GateUpShader", "q4DownShader", "q4DeltaShader", "q4DeltaOutShader", "q4QueryShader"])
+      gpu[key] = sources[key];
+    if (Object.keys(sources).length) gpu.configurePrunedQwen();
+    const info = gpu.adapter.info || {};
+    console.log("Inference backend: Browser WebGPU "+info.vendor+" "+info.architecture+" fallback="+info.isFallbackAdapter);
+  }
+  const f = nativeFactory ? {...a.fixture,batch:false} : a.fixture;
   let peers = null, chatEdge = null, lastNetworkReport = -Infinity, reportingNetwork = false;
   const network = f.route === 'webrtc' ? monitorContributorNetwork({
     element: document.getElementById('contributor-network'), stage: a.stage, stages: f.stages,
@@ -460,7 +492,7 @@ async function session(gpu, id, a) {
   if (f.batch_gemm) gpu.batchGemm = f.batch_gemm;
   if (f.q8_fast_up_to) gpu.q8FastUpTo = f.q8_fast_up_to;  // experiment 132
   // Experiments 141/142, DO-83: the exact repack where it pays on this GPU ("auto": measured here), or as listed.
-  if (f.repack === "auto") {
+  if (!nativeFactory && f.repack === "auto") {
     show("Checking this GPU", "repacked weights: measuring");
     repackChoice = await calibrateRepack(gpu);
     gpu.repack = repackChoice.repack;
@@ -469,43 +501,51 @@ async function session(gpu, id, a) {
   if (draft && (Stage !== QwenStage || f.batch)) throw new Error("speculative decoding needs Qwen3.5 stages and no --batch");
   const fingerprint=JSON.stringify([a.stage,a.manifest,a.hashes,a.file_bytes,f]);
   const reuse=residentStage && residentStage.fingerprint===fingerprint && !gpu.lost;
-  if(residentStage && !reuse)throw Error('Assignment changed; reload is required before loading a different stage.');
+  const budget=gpu.contributionBudget || f.memory_budget_bytes;
+  const changing=residentStage && !reuse;
+  if(changing && !(bundleFactory && residentStage.stage.reassign && !gpu.lost))throw Error('Assignment changed; reload is required before loading a different stage.');
   stageLoading=!reuse;
-  const s = reuse ? residentStage.stage : new Stage(gpu, a.manifest, f.max_tokens, f.max_positions, { kv: f.kv, slots: conversations, ...(draft ? { rows: draft.k + 1 } : {}) });
+  const s = residentStage ? residentStage.stage : nativeFactory ? nativeFactory(a,gpu.contributionBudget || f.memory_budget_bytes) : new Stage(gpu, a.manifest, f.max_tokens, f.max_positions, { kv: f.kv, slots: conversations, ...(draft ? { rows: draft.k + 1 } : {}) });
+  if(changing) await s.reassign(a,budget);
   if (!s.plan || s.plan.owner !== a.stage) throw Error('Compiled plan owner differs from assignment');
   if (!f.plan_route || !Number.isInteger(f.plan_route.next) || f.plan_route.next < 0 || f.plan_route.next >= f.stages ||
       f.plan_route.output !== (a.manifest.head ? 'token' : 'hidden')) throw Error('Invalid compiled transfer route');
   const t0 = performance.now();
-  let files = 0;
+  const loadedFiles = new Set();
   showAssignment(a.assignment);
   const totalBytes=a.total_bytes;
   if(!Number.isSafeInteger(totalBytes) || totalBytes<0 || !a.file_bytes)throw Error('Server did not provide exact weight sizes');
   if(Object.keys(a.hashes).reduce((n,key)=>n+a.file_bytes[key],0)!==totalBytes)throw Error('Inconsistent weight manifest sizes');
-  const requiredSizes = requiredWeightSizes(a.manifest, a.file_bytes);
+  const requiredSizes = nativeFactory && !globalThis.ygaratyBundleStage ? {} : requiredWeightSizes(a.manifest, a.file_bytes);
   const total = Object.keys(requiredSizes).length;
   const loadingTracker = weightProgress(requiredSizes, state => loadingProgress(state.loaded,state.total,stats,state.complete));
   const fetchOne = weights(a.hashes, a.file_bytes, stats, (name,bytes,verified)=>loadingTracker.update(name,bytes,verified), a.delivery);
   // DO-62 arms: `?prefetch=off` loads one piece at a time (the earlier behavior); `?prefetch=N` runs N speculative pieces.
   const prefetchParam = new URLSearchParams(location.search).get("prefetch") ?? new URLSearchParams(location.hash.slice(1)).get("prefetch");
   const prefetchLanes = /^[1-8]$/.test(prefetchParam ?? "") ? Number(prefetchParam) : 3;
-  const prefetch = !reuse && a.delivery === 'spaces' && prefetchParam !== "off" ? prefetchWeights(requiredSizes, fetchOne, {concurrency: prefetchLanes}) : null;
+  const prefetch = !nativeFactory && !reuse && a.delivery === 'spaces' && prefetchParam !== "off" ? prefetchWeights(requiredSizes, fetchOne, {concurrency: prefetchLanes}) : null;
   connectionEvent(`weights_prefetch_${prefetch ? prefetchLanes : "off"}`);
   if (MIN_RATE) console.log(`weights_min_rate ${MIN_RATE}`);
   setContributionPhase('loading');
   try { if(reuse){await s.reset();
     for(const [name,bytes] of Object.entries(requiredSizes))loadingTracker.update(name,bytes,true);
     connectionEvent("weights_reused");}
+  else if(nativeFactory) await s.load(fetchOne);
   else await s.load(async (name) => {
     await gpu.settleUploads?.();  // WS-56: release the staging of what was uploaded so far (bounded host memory)
-    files++;
-    show(`Loading stage ${stageLabel(a.stage)}`, `${files} of ${total} files, ${((stats.downloadedBytes + stats.cachedBytes) / 1e9).toFixed(2)} GB`);
-    return prefetch ? prefetch.get(name) : fetchOne(name);
+    const data = await (prefetch ? prefetch.get(name) : fetchOne(name));
+    loadedFiles.add(name);
+    show(`Loading stage ${stageLabel(a.stage)}`, `${loadedFiles.size} of ${total} files, ${((stats.downloadedBytes + stats.cachedBytes) / 1e9).toFixed(2)} GB`);
+    return data;
   }); } finally { prefetch?.close(); }
   stageLoading=false;
   residentStage={stage:s,fingerprint};
   loadingTracker.finish();
   const loadMs = performance.now() - t0;
-  await call(`ready/${id}`, { loadMs, allocated: gpu.allocated, peak: gpu.peak, ...stats, ...(repackChoice ? { repack: repackChoice } : {}) });
+  const backend = bundleFactory ? s.backend : globalThis.ygaratyKyseStage ? "Kyse Metal"
+    : globalThis.ygaratyCStageLibrary ? "wgpu-native" : globalThis.Deno ? "Deno WebGPU"
+    : globalThis.process?.versions?.node ? "Node WebGPU" : "Browser WebGPU";
+  await call(`ready/${id}`, { backend, ...(bundleFactory ? {reassign:true, client_pid:Deno.pid, helper_pid:s.child.pid} : {}), loadMs, allocated: gpu.allocated, peak: gpu.peak, ...stats, ...(repackChoice ? { repack: repackChoice } : {}) });
   setContributionPhase('ready');
   reportProgress({ ...lastProgress, phase: "ready" }, true);
   show(`Stage ${stageLabel(a.stage)} ready`, "waiting for the other contributors");
@@ -729,6 +769,10 @@ async function session(gpu, id, a) {
       reportDirect(kind === "tokens" ? items.map((item) => ({ ...top, ...item, epoch: kept })) : [{ ...meta, epoch: kept }]);
       return;
     }
+    if (f.relay_prefill && meta.prefill === true) {
+      send(kind, meta, body);
+      return;
+    }
     // WS-53: through the peers whether or not the link is open right now, so every message to that stage is numbered
     // and keeps its place behind the ones before it (the relay takes it when the link cannot).
     if (webrtc && !last && peers) {
@@ -765,25 +809,30 @@ async function session(gpu, id, a) {
   // hidden states from A to D.
   const forward = async (input, n, waitMs, emit, conv, msg = null) => {
     const start = performance.now(), runAt = hopTrace ? absNow() : 0;
+    // prompt() omits msg even for a one-token chunk. Hidden messages carry
+    // the phase onward; the first returned token starts decode at stage A.
+    const phase = f.relay_prefill && (msg === null || (msg.kind === "hidden" && msg.meta.prefill === true))
+      ? {prefill:true} : {};
     let digests, readAt = 0;
     if (COMPUTE_MS) await new Promise((resolve) => setTimeout(resolve, COMPUTE_MS));
-    await s.run({ ...input, tokens: n, slot: conv });
+    await s.run({ ...input, tokens: n, slot: conv },emit);
     const computeMs = performance.now() - start, ranAt = hopTrace ? absNow() : 0;
     if (s.output) {
       if (emit) {
         const token = await s.next();
         readAt = hopTrace ? absNow() : 0;
-        handOn("token", { token, conv, call: index }, "");
+        handOn("token", { token, conv, call: index, ...phase }, "");
         digests = await logitDigests(1);
       }
     } else {
-      const out = await gpu.read(s.x, n * s.hidden * 4);
+      const out = nativeFactory ? s.hiddenOutput : await gpu.read(s.x, n * s.hidden * 4);
       readAt = hopTrace ? absNow() : 0;
-      handOn("hidden", { call: index, tokens: n, emit, conv }, encodeHidden(out));
+      handOn("hidden", { call: index, tokens: n, emit, conv, ...phase }, encodeHidden(out));
     }
-    if (hopTrace) hopLog({ call: index, tokens: n, kind: msg?.kind ?? "prompt", peer: !!msg?.peer, from: msg?.meta?.call ?? null, pseq: msg?.meta?.pseq ?? null, sent: msg?.meta?.t0 ?? null,
-                           arrived: msg?.arrivedAt ?? null, run: runAt, ran: ranAt, read: readAt, handed: absNow() });
-    calls.push({ call: index, conv, tokens: n, waitMs, computeMs, ms: performance.now() - start, ...(digests ? { digests } : {}) });
+    const hop = hopTrace ? { call: index, tokens: n, kind: msg?.kind ?? "prompt", peer: !!msg?.peer, from: msg?.meta?.call ?? null, pseq: msg?.meta?.pseq ?? null, sent: msg?.meta?.t0 ?? null,
+                           arrived: msg?.arrivedAt ?? null, run: runAt, ran: ranAt, read: readAt, handed: absNow() } : null;
+    if (hop) hopLog(hop);
+    calls.push({ call: index, conv, tokens: n, ...(hop ? {hop} : {}), waitMs, computeMs, ms: performance.now() - start, ...(digests ? { digests } : {}) });
     index++;
     progress(emit);
   };
@@ -972,6 +1021,10 @@ async function session(gpu, id, a) {
       const item = f.batch && !solo ? decodeItem(m) : null;
       if (item && !batch.some((b) => b.conv === conv)) { batch.push(item); continue; }
       if (batch.length) { await forwardBatch(batch.splice(0), waitMs); waitMs = 0; }
+      if (m.kind === "reassign" && bundleFactory) {
+        await reportsIdle(); await sending;
+        return JSON.parse(new TextDecoder().decode(m.body));
+      }
       if (m.kind === "stop") { if(m.meta?.restarting)beatFailed(new Error("contributor_rejoin_required")); stopped = true; break; }
       if (item) { batch.push(item); continue; }  // a second token of the same conversation
       if (m.kind === "token" && draft) await draftToken(m.meta.token, conv, waitMs);
@@ -1065,9 +1118,9 @@ export let contributorError = null;
 export let contributorReloadRequired = false;
 try {
   await acceptance();
-  if (!navigator.gpu) throw new Error(window.isSecureContext ? "WebGPU is not available in this browser" : "WebGPU needs a secure (https) page");
+  if (!globalThis.ygaratyCreateGpu && !navigator.gpu) throw new Error(window.isSecureContext ? "WebGPU is not available in this browser" : "WebGPU needs a secure (https) page");
   show("Connecting to the GPU");
-  const gpu = await Gpu.create();
+  const gpu = globalThis.ygaratyCreateGpu ? globalThis.ygaratyCreateGpu() : await Gpu.create();
   const info = gpu.adapter.info || {};
   const limits = {};
   for (const k of ["maxBufferSize", "maxStorageBufferBindingSize", "maxComputeWorkgroupStorageSize", "maxComputeInvocationsPerWorkgroup", "maxStorageBuffersPerShaderStage"]) limits[k] = gpu.adapter.limits[k];
@@ -1076,11 +1129,20 @@ try {
   reconnectRequested=false;
   try {
   const joined = await call("join", {
+    ...(globalThis.Deno && (globalThis.ygaratyNativeBackend || globalThis.ygaratyKyseStage) ? {runtime:globalThis.ygaratyNativeBackend ? "native-ygaraty" : "native-kyse-beta"} : {}),
+    ...(!globalThis.Deno && !globalThis.ygaratyCreateGpu && gpu.device?.limits ? {capabilities: {
+      version: 1, profile: "webgpu", families: {qwen35:16, dense:16, kolibri1:16, qwen3moe:16, inkling2:1},
+      plans: [2, 3], contracts: [INFERENCE_SCHEMA.version],
+      ops: [...Object.keys(INFERENCE_SCHEMA.operations), ...INFERENCE_SCHEMA.loops],
+      routes: typeof RTCPeerConnection === "function" ? ["relay", "webrtc"] : ["relay"],
+      wire: ["f16", "f32"], kv: ["f16", "f32"], delivery: ["local", "spaces"],
+      buffer_bytes: Math.min(gpu.device.limits.maxBufferSize, gpu.device.limits.maxStorageBufferBindingSize),
+    }} : {}),
     adapter: { vendor: info.vendor, architecture: info.architecture, device: info.device, description: info.description },
     limits, features: [...gpu.adapter.features], userAgent: navigator.userAgent, nativeF16: NATIVE_F16,
     prefer: (() => { try { const v = sessionStorage.getItem("ygaraty-stage"); return v === null ? undefined : Number(v); } catch { return undefined; } })(),
   });
-  if(joined.accepted===false){setContributionPhase('stopped');showRoster(joined.roster);show('All contributor slots are filled',joined.reason);}
+  if(joined.accepted===false){setContributionPhase('stopped');showRoster(joined.roster);show('Contributor could not join',joined.reason);}
   else {
   if (joined.worker_key) headers["X-Worker-Key"] = joined.worker_key;
   else delete headers["X-Worker-Key"];
@@ -1107,7 +1169,8 @@ try {
   } else if (!result.assignment) {
     show("All contributor slots are filled", "this browser is not needed for this session");
   } else {
-    await session(gpu, id, result.assignment);
+    let assignment=result.assignment;
+    while(assignment) assignment=await session(gpu, id, assignment);
   }
   if(!ended)stopBeats();
   if(!ended&&result.ok&&result.assignment)setContributionPhase("finished");

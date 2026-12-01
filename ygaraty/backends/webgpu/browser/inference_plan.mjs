@@ -177,7 +177,7 @@ function resolve(value, ctx, task, part) {
 }
 // Admission freezes and validates every task once. Keep hostCache=false as the
 // diagnostic baseline that repeats contract checks without bypassing admission.
-export async function executePlan(plan, tokens, gpu, kernels, submitMs, submitLayers, context, upload) {
+export async function executePlan(plan, tokens, gpu, kernels, submitMs, submitLayers, context, upload, replay) {
     if (!plan)
         throw Error('A compiled inference plan is required');
     if (!admitted.has(plan))
@@ -207,6 +207,22 @@ export async function executePlan(plan, tokens, gpu, kernels, submitMs, submitLa
     if (nextRow !== tokens || context.variables.tokens !== tokens)
         throw Error('Sequence token count mismatch');
     assertStateReady(context.stateOwner, [...slots]);
+    if (replay) {
+        const state = lifecycle(context.stateOwner);
+        state.busy = true;
+        try {
+            if (await replay())
+                return;
+        }
+        catch (error) {
+            for (const slot of slots)
+                state.dirty.add(slot);
+            throw error;
+        }
+        finally {
+            state.busy = false;
+        }
+    }
     const expandStart = performance.now();
     const commands = [];
     function expand(tasks, ctx, part, inSequence = false) {
@@ -283,6 +299,18 @@ export async function executePlan(plan, tokens, gpu, kernels, submitMs, submitLa
                     continue;
                 }
             }
+            if (fuse && gpu.q4PrefillGateUpShader && command.op === 'matmul' && next?.op === 'matmul') {
+                const glu = commands[i + 2];
+                const [gate, x, a, n, gateOpts] = command.args;
+                const [up, input, b, m, upOpts] = next.args;
+                if (typeof n === 'number' && n > 1 && m === n && x === input && !gateOpts && !upOpts &&
+                    !command.layerEnd && !next.layerEnd && !glu?.layerEnd && glu?.op === 'silu_mul' &&
+                    glu.args?.[0] === a && glu.args?.[1] === b && glu.args?.[2] === n * 12288 &&
+                    gpu.q4PrefillGateUp?.(gate, up, x, a, b, n)) {
+                    i += 2;
+                    continue;
+                }
+            }
             // WS-36: consecutive one-token products of the same input (plain, or only an output offset) in one dispatch;
             // gate and up followed by silu_mul over the up output as one fused GLU dispatch. WS-49: a plain one-token
             // rms_norm whose output that group reads is folded into it (the norm output is still written).
@@ -316,6 +344,29 @@ export async function executePlan(plan, tokens, gpu, kernels, submitMs, submitLa
                     at = i + 1;
                 }
                 const first = plain(commands[at]);
+                if (first && !norm && gpu.q4DeltaShader && first.W.rows === 8192) {
+                    const items = [first, plain(commands[at + 1]), plain(commands[at + 2]), plain(commands[at + 3])];
+                    if (items.every(item => item && item.x === first.x) && gpu.q4Delta?.(items)) {
+                        i = at + 3;
+                        continue;
+                    }
+                }
+                if (first && !norm && gpu.q4AttentionKvShader && first.W.attentionProjection === "key") {
+                    const value = plain(commands[at + 1]);
+                    if (value && !commands[at].layerEnd && !commands[at + 1].layerEnd && gpu.q4AttentionKv?.(first, value)) {
+                        i = at + 1;
+                        continue;
+                    }
+                }
+                if (first && !norm && gpu.q4GateUpShader) {
+                    const up = plain(commands[at + 1]), next = commands[at + 2];
+                    if (up && up.x === first.x && first.y !== up.y && !first.yOffset && !up.yOffset &&
+                        next?.op === 'silu_mul' && next.args?.[0] === first.y && next.args?.[1] === up.y &&
+                        next.args?.[2] === 12288 && gpu.q4GateUp?.(first, up)) {
+                        i = at + 2;
+                        continue;
+                    }
+                }
                 const items = first ? [first] : [];
                 const limit = gpu.device?.limits?.maxStorageBuffersPerShaderStage ?? 8;
                 while (first && items.length < 4) {

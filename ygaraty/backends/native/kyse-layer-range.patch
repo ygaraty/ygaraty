@@ -1,0 +1,68 @@
+diff --git a/src/model.c b/src/model.c
+index 17cda1f..9048503 100644
+--- a/src/model.c
++++ b/src/model.c
+@@ -296,16 +296,18 @@ static void mlp(Model *m, const Layer *L) {
+     linear(m, s->xb2, L->w_down, s->hb);
+ }
+
+-float *model_forward(Model *m, int token, int pos, bool want_logits) {
++void model_forward_layers(Model *m, int first, int end, int pos) {
+     const Config *c = &m->c;
+     State *s = &m->s;
+     Backend *be = m->be;
+     int D = c->dim, n_full = 0, n_lin = 0;
+-
+-    if (token < 0 || token >= c->vocab_size || pos < 0 || pos >= m->seq_len)
+-        die("token or context position out of range");
+-    be->embed(s->x, m->embed, token);
+-    for (int l = 0; l < c->n_layers; l++) {
++    if (first < 0 || first >= end || end > c->n_layers || pos < 0 || pos >= m->seq_len)
++        die("invalid layer interval or position");
++    for (int l = 0; l < first; l++) {
++        if (m->full_attn[l]) n_full++;
++        else n_lin++;
++    }
++    for (int l = first; l < end; l++) {
+         const Layer *L = &m->layers[l];
+         be->rmsnorm(s->xb, s->x, L->ln1, D, c->eps);
+         if (m->full_attn[l]) full_attention(m, L, n_full++, pos);
+@@ -316,10 +318,21 @@ float *model_forward(Model *m, int token, int pos, bool want_logits) {
+         mlp(m, L);
+         be->add(s->x, s->xb2, D);
+     }
+-    if (!want_logits) return NULL;
++}
+
+-    be->rmsnorm(s->xb, s->x, m->final_norm, D, c->eps);
++float *model_logits(Model *m) {
++    State *s = &m->s;
++    Backend *be = m->be;
++    be->rmsnorm(s->xb, s->x, m->final_norm, m->c.dim, m->c.eps);
+     linear(m, s->logits, m->head, s->xb);
+     be->sync();
+     return s->logits;
+ }
++
++float *model_forward(Model *m, int token, int pos, bool want_logits) {
++    if (token < 0 || token >= m->c.vocab_size || pos < 0 || pos >= m->seq_len)
++        die("token or context position out of range");
++    m->be->embed(m->s.x, m->embed, token);
++    model_forward_layers(m, 0, m->c.n_layers, pos);
++    return want_logits ? model_logits(m) : NULL;
++}
+diff --git a/src/model.h b/src/model.h
+index bb90c82..e3a72d5 100644
+--- a/src/model.h
++++ b/src/model.h
+@@ -72,6 +72,10 @@ size_t model_snapshot_size(const Model *m);  // bytes
+ void model_snapshot(Model *m, void *buf);
+ void model_restore(Model *m, const void *buf);
+
++// Apply [first,end) in place to s.x using this model's layer-indexed state.
++void model_forward_layers(Model *m, int first, int end, int pos);
++float *model_logits(Model *m);  // normalize, project and synchronize
++
+ // runs one token at position pos. With want_logits the backend is synced and
+ // the logits are returned; otherwise the work is only queued and NULL returned.
+ float *model_forward(Model *m, int token, int pos, bool want_logits);

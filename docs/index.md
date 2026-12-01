@@ -10,7 +10,7 @@ describing, planning and running computations. The [Python API](python-api.md)
 lets you work with these pieces directly.
 
 Today, Ygaraty supports **inference with or without distribution** through
-browser or native WebGPU workers. **Distributed training is ongoing research**,
+browser WebGPU workers and [standalone native Metal contributors](contributing-gpu.md#standalone-c-contributor-on-apple-metal) on Apple Silicon. **Distributed training is ongoing research**,
 including [DiLoCo and other training experiments](distributed-training.md).
 These are current applications of the framework; support for arbitrary
 mathematical workloads remains a goal.

@@ -149,6 +149,12 @@ class BundleBuilder:
             chat_format=None,
         )
         session = prepare_session(args)
+        receipt = Path(self.checkpoint.gguf).with_name("import.json")
+        if receipt.is_file() and layers == 24:
+            record = read_json(receipt)
+            if record.get("format") == "kyse-qw35":
+                for stage in session.stages:
+                    stage["fixture"]["native_kyse"] = record["source_sha256"]
         session.chat_style = style
         output.mkdir(parents=True, exist_ok=False)
         try:

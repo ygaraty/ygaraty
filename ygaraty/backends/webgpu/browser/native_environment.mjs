@@ -65,11 +65,21 @@ export function installContributorEnvironment(value, {log = console.log, webrtc 
     Object.defineProperty(globalThis, name, {value:val, configurable:true, writable:true});
   }
   const storage = new Map();
-  const status = {set textContent(text) {log(String(text));}};
+  let phase = "", nextDetail = 0;
+  const status = {set textContent(text) {
+    if (text !== phase) { phase = text; nextDetail = 0; log(String(text)); }
+  }};
+  const detail = {set textContent(text) {
+    const now = performance.now();
+    if (text && now >= nextDetail) {
+      log(String(text));
+      nextDetail = /^(Loading stage|Stage .* running)/i.test(phase) ? now + 2000 : 0;
+    }
+  }};
   let reload = false;
   set('location', {origin:url.origin, pathname:url.pathname, search:url.search,
     hash:url.hash, reload() {reload=true;}});
-  set('document', {getElementById(id) {return ['status','detail'].includes(id) ? status : null;}});
+  set('document', {getElementById(id) {return id === 'status' ? status : id === 'detail' ? detail : null;}});
   set('window', {isSecureContext:true, addEventListener:events.addEventListener.bind(events),
     removeEventListener:events.removeEventListener.bind(events)});
   set('sessionStorage', {getItem:k=>storage.get(k) ?? null, setItem:(k,v)=>storage.set(k,String(v))});

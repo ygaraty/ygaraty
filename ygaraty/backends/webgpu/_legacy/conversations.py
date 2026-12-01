@@ -22,12 +22,15 @@ class Conversations:
         t = self.active.get(meta.get("conv", 0))
         return t if t and meta.get("generation") == t["generation"] else None
 
-    def abort(self, reason):
+    def abort(self, reason, *, disconnected_stage=None):
         with self.lock:
             for t in self.active.values():
                 if getattr(self.engine, "throughput", None):
                     self.engine.throughput.finish(t["slot"])
-                t["events"].put({"error": reason})
+                event = {"error": reason}
+                if disconnected_stage is not None:
+                    event["disconnected_stage"] = disconnected_stage
+                t["events"].put(event)
 
     def compare(self, t):
         n = min(len(t["fed"]), len(t["tokens"]))
@@ -77,6 +80,7 @@ class Conversations:
                         "token",
                         dict(
                             token=token,
+                            **{k: meta[k] for k in ("t0", "call") if type(meta.get(k)) in (int, float)},
                             conv=t["slot"],
                             generation=t["generation"],
                             epoch=e.epoch,

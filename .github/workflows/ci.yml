@@ -47,8 +47,8 @@ jobs:
           python tools/webgpu/inference_schema.py --check
       - name: Check installer
         run: python tools/test_installer.py
-      - name: Check package namespaces
-        run: python -m pytest tests/core tests/inference_support -q
+      - name: Test core, inference and WebGPU protocols
+        run: python -m pytest tests/core tests/inference_support tests/webgpu -q
       - name: Build runtime and research wheels
         run: python -m pip wheel --no-deps --no-build-isolation --wheel-dir dist . ./research
       - name: Test isolated wheels and browser modules
@@ -80,6 +80,42 @@ jobs:
         run: go test -race ./...
       - name: Build relay and latency proxy
         run: go build ./...
+
+  linux-vulkan:
+    name: Direct Vulkan compiler and agent build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the C agent and reproduce the portable shader library
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev libjson-c-dev libcurl4-openssl-dev libssl-dev spirv-tools
+          sh ygaraty/backends/native/agent/build_vulkan.sh "$RUNNER_TEMP/ygaraty-agent"
+          PYTHONPATH=. python3 tools/webgpu/build_vulkan_library.py --output "$RUNNER_TEMP/library.gz"
+          diff <(gzip -dc "$RUNNER_TEMP/library.gz") <(gzip -dc ygaraty/compiler/qwen9b_spirv.json.gz)
+
+  metal-wheel:
+    name: Apple Silicon native compiler wheel
+    needs: package
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ygaraty-wheels-${{ github.sha }}
+          path: dist
+      - name: Test packed Metal sources from the installed universal wheel
+        run: |
+          python -m pip install dist/ygaraty-*-py3-none-any.whl
+          cd "$RUNNER_TEMP"
+          python "$GITHUB_WORKSPACE/tools/check_metal_wheel.py"
 
   install:
     name: Clean install (${{ matrix.os }})
