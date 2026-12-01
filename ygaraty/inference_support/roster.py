@@ -32,18 +32,18 @@ class ContributorRoster:
         if self.database:
             with closing(sqlite3.connect(self.database)) as db, db:
                 db.execute("""INSERT INTO contributor_history VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET state=excluded.state, reason=excluded.reason""",
+                    ON CONFLICT(id) DO UPDATE SET state=excluded.state, reason=excluded.reason, assignment=excluded.assignment""",
                     (record['id'], record['slot'], record['state'], record['reason'],
                      json.dumps(record['assignment'])))
 
-    def reserve(self, ident, prefer=None, *, strict=False):
+    def reserve(self, ident, prefer=None, *, strict=False, eligible=None):
         """A free slot for `ident`: `prefer` if it is free (a browser coming back to the stage whose weights
         it has cached), else the first free one."""
         with self.lock:
             if ident in self.records:
                 return dict(self.records[ident])
             occupied = {r['slot'] for r in self.records.values() if r['state'] != 'former'}
-            free = [i for i in range(len(self.assignments)) if i not in occupied]
+            free = [i for i in range(len(self.assignments)) if i not in occupied and (eligible is None or i in eligible)]
             slot = prefer if prefer in free else (None if strict else next(iter(free), None))
             if slot is None:
                 return dict(id=ident, slot=None, state='rejected', reason='capacity reached', assignment=None)
@@ -66,6 +66,14 @@ class ContributorRoster:
             self.touch(ident)
             record = dict(self.records[ident], state='active')
             self._save(record)
+            self.records[ident] = record
+
+    def reassign(self, ident, assignment):
+        with self.lock:
+            self.touch(ident)
+            record = dict(self.records[ident], state="preparing", assignment=assignment)
+            self._save(record)
+            self.assignments[record["slot"]] = assignment
             self.records[ident] = record
 
     def retire(self, ident, reason):

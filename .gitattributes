@@ -1,0 +1,2 @@
+# These WGSL sources must match the recorder byte-for-byte for shader lookup.
+ygaraty/compiler/qwen9b_wgsl/*.wgsl -text whitespace=-blank-at-eol

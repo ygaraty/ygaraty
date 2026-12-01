@@ -10,6 +10,9 @@ export interface ProfileRecord { encodeMs: number; gpuMs: number | null; wallMs:
                                  expandMs?: number }
 export type PackedKind = "F32" | "F16" | "Q4_0" | "IQ4_NL" | "Q4_K" | "Q5_K" | "Q6_K" | "Q8_0" | "Q4_KR" | "Q5_KR" | "Q6_KR";  // *_KR: exact repacks (experiment 141, DO-80)
 export interface PackedMatrix {
+  deltaOutput?: boolean;
+  attentionQuery?: boolean;
+  attentionProjection?: "key" | "value" | "output";
   kind: PackedKind;
   rows: number;
   cols: number;
@@ -1453,6 +1456,37 @@ export class Gpu {
     if (!Object.hasOwn(DEQ, W.kind))
       throw new Error(`Unsupported packed matrix type: ${W.kind}`);
     rows = rows ?? W.rows;
+    if (this.q4PrefillDownShader && Number.isSafeInteger(tokens) && tokens >= 2 && tokens <= 64 &&
+        accumulate && W.kind === "Q4_0" && W.cols === 12288 && W.rows === 4096 && W.rowBytes === 6912 &&
+        rows === W.rows && rowBase === 0 && xOffset === 0 && yOffset === 0 &&
+        (xStride ?? W.cols) === W.cols && (yStride ?? rows) === rows && x !== y &&
+        !("buffer" in x) && !("buffer" in y)) {
+      const shape = this.uniform([["u", tokens], ["u", 0], ["u", 0], ["u", 0]]);
+      this.dispatch("q4_0_prefill_down", this.q4PrefillDownShader,
+        [W.buffer, x, y, shape], [2048, Math.ceil(tokens / 4), 1]);
+      return;
+    }
+    if (this.q4QueryShader && W.attentionQuery && tokens === 1 && W.kind === "Q4_0" &&
+        W.rows === 8192 && W.cols === 4096 && W.rowBytes === 2304 && rows === W.rows &&
+        !rowBase && !accumulate && !xOffset && !yOffset) {
+      this.dispatch("q4_0_query", this.q4QueryShader, [W.buffer, x, y], [rows / 2, 1, 1]);
+      return;
+    }
+    if (tokens === 1 && accumulate && W.kind === "Q4_0" && W.rows === 4096 && rows === W.rows &&
+        xOffset === 0 && yOffset === 0 && rowBase === 0) {
+      if (this.q4AttentionOutShader && W.attentionProjection === "output" && W.cols === 4096 && W.rowBytes === 2304) {
+        this.dispatch("q4_0_attention_out", this.q4AttentionOutShader, [W.buffer, x, y], [rows / 2, 1, 1]);
+        return;
+      }
+      if (this.q4DownShader && W.cols === 12288 && W.rowBytes === 6912) {
+        this.dispatch("q4_0_down_residual", this.q4DownShader, [W.buffer, x, y], [rows, 1, 1]);
+        return;
+      }
+      if (this.q4DeltaOutShader && W.deltaOutput && W.cols === 4096 && W.rowBytes === 2304) {
+        this.dispatch("q4_0_delta_out_residual", this.q4DeltaOutShader, [W.buffer, x, y], [rows, 1, 1]);
+        return;
+      }
+    }
     const groupsX = Math.min(rows, MAX_DISPATCH), groupsZ = Math.ceil(rows / MAX_DISPATCH);
     const u = this.uniform([
       ["u", rows], ["u", W.cols], ["u", tokens], ["u", W.rowBytes],
@@ -1539,6 +1573,68 @@ export class Gpu {
   argmax(x: BufferBinding, out: BufferBinding, n: number) {
     const u = this.uniform([["u", n], ["u", 0], ["u", 0], ["u", 0]]);
     this.dispatch("argmax", ARGMAX, [x, out, u], [1, 1, 1]);
+  }
+
+  q4DeltaShader?: string;
+  q4Delta(items: { W: PackedMatrix; x: BufferBinding; y: BufferBinding; yOffset: number }[]) {
+    if (!this.q4DeltaShader || items.length !== 4 || this.device.limits.maxStorageBuffersPerShaderStage < 8) return false;
+    const [qkv, gate, alpha, beta] = items;
+    const rows = [8192, 4096, 32, 32];
+    if (!items.every(({W, x, yOffset}, i) => W.kind === "Q4_0" && W.cols === 4096 &&
+        W.rowBytes === 2304 && W.rows === rows[i] && x === qkv.x && yOffset === (i === 3 ? 32 : 0)) ||
+        alpha.y !== beta.y || new Set([qkv.x, qkv.y, gate.y, alpha.y]).size !== 4) return false;
+    this.dispatch("q4_0_delta_shared", this.q4DeltaShader,
+      [...items.map(item => item.W.buffer), qkv.x, qkv.y, gate.y, alpha.y], [4128, 1, 1]);
+    return true;
+  }
+
+  configurePrunedQwen() {
+    this.matvec = {single:2, rows:4, tokens:8};
+    this.matvecC = {tpr:16, lanes:4};
+    this.matvecB = 8;
+    this.groupMatmul = true;
+    this.q8FastUpTo = 8;
+  }
+
+  q4AttentionKvShader?: string;
+  q4AttentionOutShader?: string;
+  q4AttentionKv(key: {W: PackedMatrix; x: BufferBinding; y: BufferBinding; yOffset: number},
+                value: {W: PackedMatrix; x: BufferBinding; y: BufferBinding; yOffset: number}) {
+    if (!this.q4AttentionKvShader || this.device.limits.maxStorageBuffersPerShaderStage < 5 ||
+        key.W.attentionProjection !== "key" || value.W.attentionProjection !== "value" ||
+        key.x !== value.x || key.yOffset || value.yOffset || new Set([key.x, key.y, value.y]).size !== 3 ||
+        ![key.W, value.W].every(w => w.kind === "Q4_0" && w.rows === 1024 && w.cols === 4096 && w.rowBytes === 2304))
+      return false;
+    this.dispatch("q4_0_attention_kv", this.q4AttentionKvShader,
+      [key.W.buffer, value.W.buffer, key.x, key.y, value.y], [512, 1, 1]);
+    return true;
+  }
+
+  q4QueryShader?: string;
+  q4DownShader?: string;
+  q4DeltaOutShader?: string;
+  q4PrefillDownShader?: string;
+  q4PrefillGateUpShader?: string;
+  q4PrefillGateUp(gate: PackedMatrix, up: PackedMatrix, x: BufferBinding,
+                 gateOut: BufferBinding, hidden: BufferBinding, tokens: number) {
+    if (!this.q4PrefillGateUpShader || !Number.isSafeInteger(tokens) || tokens < 2 || tokens > 64 ||
+        this.device.limits.maxStorageBuffersPerShaderStage < 5 ||
+        [x,gateOut,hidden].some(b => "buffer" in b) || new Set([x,gateOut,hidden]).size !== 3 ||
+        ![gate,up].every(w => w.kind === "Q4_0" && w.cols === 4096 && w.rows === 12288 && w.rowBytes === 2304))
+      return false;
+    const shape = this.uniform([["u", tokens], ["u", 0], ["u", 0], ["u", 0]]);
+    this.dispatch("q4_0_prefill_gate_up", this.q4PrefillGateUpShader,
+      [gate.buffer,up.buffer,x,gateOut,hidden,shape], [6144, Math.ceil(tokens/4), 1]);
+    return true;
+  }
+
+  q4GateUpShader?: string;
+  q4GateUp(gate: { W: PackedMatrix; x: BufferBinding; y: BufferBinding }, up: { W: PackedMatrix; y: BufferBinding }) {
+    if (!this.q4GateUpShader || ![gate.W, up.W].every(w =>
+      w.kind === "Q4_0" && w.cols === 4096 && w.rows === 12288 && w.rowBytes === 2304)) return false;
+    this.dispatch("q4_0_gate_up_swiglu", this.q4GateUpShader,
+      [gate.W.buffer, up.W.buffer, gate.x, gate.y, up.y], [3072, 1, 1]);
+    return true;
   }
 
   // WS-36: whether matmulGroup can take these one-token products (coalesced kernel, fast decoders, one shape).

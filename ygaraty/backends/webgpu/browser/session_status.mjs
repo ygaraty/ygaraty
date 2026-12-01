@@ -31,6 +31,8 @@ function renderWorkers(workers) {
     const row = document.createElement('tr');
     row.append(
       cell(worker.stage),
+      cell(worker.layers ? `[${worker.layers.join(", ")})` : "–"),
+      cell(worker.backend || (worker.state === "waiting" ? "–" : "Unreported")),
       cell(workerState(worker), worker.state === 'ready' ? 'ok' : worker.state === 'waiting' ? 'warn' : ''),
       cell(workerCoordinator(worker), worker.coordinator === 'late' ? 'warn' : ''),
       cell(workerLinks(worker)),
@@ -56,6 +58,10 @@ function render(status) {
     tile.append(strong, caption); return tile;
   }));
   renderWorkers(status.workers);
+  $('last-interruption').hidden = !status.last_interruption;
+  $('last-interruption').textContent = status.last_interruption || '';
+  $('last-refusal').hidden = !status.last_refusal;
+  $('last-refusal').textContent = status.last_refusal ? `Last join refusal: ${status.last_refusal}` : "";
   const last = status.stats?.last;
   $('session-network').textContent = last
     ? `Last answer: ${last.generated_tokens} tokens in ${last.seconds} s` + (last.ttft_s != null ? `, first token after ${last.ttft_s} s` : '') + (last.tokens_per_s ? `, ${last.tokens_per_s} tok/s.` : '.')

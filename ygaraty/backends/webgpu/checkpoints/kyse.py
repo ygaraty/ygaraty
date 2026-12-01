@@ -130,9 +130,9 @@ def convert_checkpoint(source, output):
         or untied not in (0, 1)
     ):
         raise ValueError("Invalid Kyse format flags")
-    if lk != lv or rot != 64 or not np.isclose(eps, 1e-6, rtol=0, atol=1e-12):
+    if lk < 1 or lv < lk or lv % lk or rot != 64 or not np.isclose(eps, 1e-6, rtol=0, atol=1e-12):
         raise ValueError(
-            "Kyse import currently requires the 0.8B head layout and RMSNorm epsilon"
+            "Kyse import currently requires grouped value heads, 64 rotary dimensions and RMSNorm epsilon 1e-6"
         )
     config = dict(
         model_type="qwen3_5_text",
@@ -187,7 +187,13 @@ def convert_checkpoint(source, output):
         writer.add_context_length(4096)
         quantization = {}
 
-        def matrix(name, rows, cols, default=matrix_kind):
+        # QW35 groups value heads by key. The GGUF kernels tile key heads.
+        heads_in_tile_order = np.arange(lv).reshape(lk, lv // lk).T.ravel()
+        v_channels = (heads_in_tile_order[:, None] * dv + np.arange(dv)).ravel()
+        qk_width = 2 * lk * dk
+        qkv_channels = np.concatenate((np.arange(qk_width), qk_width + v_channels))
+
+        def matrix(name, rows, cols, default=matrix_kind, *, row_order=None, value_columns=False):
             entry = next(formats) if formats is not None else default
             if entry not in (0, 1, 2):
                 raise ValueError(
@@ -202,8 +208,14 @@ def convert_checkpoint(source, output):
                 else (n if entry == 1 else n // 2) + n // 32 * 2
             )
             packed, kind = repack_matrix(reader.take(size), entry, rows, cols)
+            if lk != lv and row_order is not None:
+                packed = packed[row_order]
+            if lk != lv and value_columns:
+                # Each head spans whole Q4/Q8 blocks. Move scales with codes.
+                by_head = packed.reshape(rows, lv, -1)
+                packed = by_head[:, heads_in_tile_order, :].reshape(rows, -1)
             writer.add_tensor(
-                name, packed, raw_dtype=gguf.GGMLQuantizationType[kind]
+                name, np.ascontiguousarray(packed), raw_dtype=gguf.GGMLQuantizationType[kind]
             )
             quantization[kind] = quantization.get(kind, 0) + 1
 
@@ -242,10 +254,12 @@ def convert_checkpoint(source, output):
                         ("ssm_beta", lv, d),
                         ("ssm_out", d, lv * dv),
                     ]:
-                        matrix(p + name + ".weight", rows, cols)
-                    vector(p + "ssm_conv1d.weight", (width, conv))
-                    vector(p + "ssm_a", (lv,), lambda x: -np.exp(x))
-                    vector(p + "ssm_dt.bias", (lv,))
+                        order = {"attn_qkv": qkv_channels, "attn_gate": v_channels,
+                                 "ssm_alpha": heads_in_tile_order, "ssm_beta": heads_in_tile_order}.get(name)
+                        matrix(p + name + ".weight", rows, cols, row_order=order, value_columns=name == "ssm_out")
+                    vector(p + "ssm_conv1d.weight", (width, conv), lambda x: x[qkv_channels])
+                    vector(p + "ssm_a", (lv,), lambda x: -np.exp(x[heads_in_tile_order]))
+                    vector(p + "ssm_dt.bias", (lv,), lambda x: x[heads_in_tile_order])
                     vector(p + "ssm_norm.weight", (dv,))
                 matrix(p + "ffn_gate.weight", f, d)
                 matrix(p + "ffn_up.weight", f, d)
@@ -284,7 +298,7 @@ def convert_checkpoint(source, output):
             quantization=quantization,
             source_sha256=hashes,
             quantization_preserved=True,
-            max_workers=1,
+            max_workers=3 if (layers,d,f)==(24,1024,3584) else 1,
         )
         (temp / "import.json").write_text(json.dumps(record, indent=2))
         temp.rename(output)
@@ -299,8 +313,12 @@ def launch_checkpoint(source, workspace, workers):
     with (source / "model.bin").open("rb") as handle:
         if handle.read(4) != b"QW35":
             return source
-    if workers != 1:
-        raise ValueError("Kyse launch currently supports --num-workers 1 only")
+        if workers in (2, 3):
+            header = handle.read(16)
+            if len(header) != 16 or struct.unpack("<4i", header)[1:] != (1024, 3584, 24):
+                raise ValueError("Use --num-workers 1 outside the 0.8B multi-stage beta")
+    if workers not in (1, 2, 3):
+        raise ValueError("Kyse import supports one to three workers")
     hashes = {}
     for name in ("model.bin", "tokenizer.bin"):
         with (source / name).open("rb") as handle:

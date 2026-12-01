@@ -46,3 +46,12 @@ test('workers: state, coordinator heartbeat and links', () => {
   assert.equal(workersText([ready, loading, empty]), 'A ready, B 45% (late), C waiting');
   assert.match(barText({...status, workers: [ready, loading]}), /workers A ready, B 45% \(late\) · relay$/);
 });
+
+test('session headline identifies late stages and clears on fresh heartbeats', () => {
+  const workers = [{stage: 'A', coordinator: 'connected'}, {stage: 'B', coordinator: 'late'}];
+  assert.deepEqual(stateText({...status, workers}), ['Late heartbeat: stage B', 'waiting']);
+  workers[0].coordinator = 'late';
+  assert.deepEqual(stateText({...status, workers}), ['Late heartbeat: stages A, B', 'waiting']);
+  for (const worker of workers) worker.coordinator = 'connected';
+  assert.deepEqual(stateText({...status, workers}), ['Ready', 'ready']);
+});

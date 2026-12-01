@@ -13,9 +13,12 @@ export function duration(total) {
 
 export function stateText(status) {
   if (!status) return ['Server unavailable', ''];
-  if (status.state === 'ready') return ['Ready', 'ready'];
   if (status.state === 'closed') return ['Closed', ''];
+  const late = (status.workers || []).filter(worker => worker.coordinator === 'late').map(worker => worker.stage);
+  const warning = late.length ? `Late heartbeat: ${late.length === 1 ? 'stage' : 'stages'} ${late.join(', ')}` : '';
+  if (status.state === 'ready') return warning ? [warning, 'waiting'] : ['Ready', 'ready'];
   const need = status.workers_required, ready = status.workers_ready ?? 0;
+  if (warning) return [`Waiting for workers · ${warning}`, 'waiting'];
   return [need ? `Waiting for workers (${ready} of ${need} ready)` : 'Waiting for workers', 'waiting'];
 }
 

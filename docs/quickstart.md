@@ -110,8 +110,7 @@ workspaces. Set these on the `bash` side of a curl pipeline.
 
 `YGARATY_REF` selects a public Git branch, tag or commit on first install. For a
 pinned install, use the same commit in the script URL and that variable. Reruns
-reuse the installed version; for an upgrade, install into a new directory and
-pass the existing `--workspace`. See [public bundles](public-bundles.md) for
+reuse the installed version. To upgrade that installation, run `ygaraty update`. See [public bundles](public-bundles.md) for
 custom model URLs and [model preparation](model-bundles.md) for local checkpoints.
 
 ## Optional WebRTC

@@ -6,46 +6,46 @@ the [README](README.md); maintainer packaging checks are in
 
 ## Run the latest code from a checkout
 
-Use an editable install in the checkout. Code changes, including browser
-modules, take effect on the next launch without reinstalling:
+Run commands from the repository root using Python 3.12 or newer. If you already
+used the standard installer, its Python has the coordinator dependencies. Use
+it to run this checkout, including uncommitted changes:
 
 ```sh
-cd ygaraty                       # the repository root
-python3 -m venv .venv
-.venv/bin/pip install -e '.[server,prepare,test]'
-export PATH="$PWD/.venv/bin:$PATH"   # add to ~/.bashrc to keep it
+~/.local/share/ygaraty/venv/bin/python -m ygaraty launch --model s5-nano --num-workers 1
 ```
 
-To update, `git pull`. Re-run the `pip install` line when a `pyproject.toml`
-changes or modules move: the `ygaraty`
-command's entry point is written at install time, so after a move it fails
-with `ModuleNotFoundError` until you reinstall. Restart any running `ygaraty
-launch` after pulling too: it imports some modules lazily (the terminal chat
-when the model becomes ready) and fails if they moved underneath it.
+For an isolated development environment, install just the declared dependencies
+with [uv](https://docs.astral.sh/uv/). Ygaraty itself runs from the working tree:
 
-The runtime is one distribution, with implementations under `ygaraty/`.
-Do not also put another installation's `bin` directory (for
-example `~/.local/share/ygaraty/venv/bin`) on `PATH`, or `ygaraty` may resolve
-to an older copy.
+```sh
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -r pyproject.toml --extra server --extra prepare --extra test
+.venv/bin/python -m ygaraty launch --model s5-nano --num-workers 1
+```
 
-### Why not the curl installer?
+After an edit or branch update, restart the affected coordinator or contributor
+with the same command. Repeat the dependency install when requirements change.
+For generated browser modules, follow the rebuild instructions below. To check
+which copy Python imports, run `.venv/bin/python -c 'import ygaraty; print(ygaraty.__file__)'`.
 
-`curl -fsSL https://raw.githubusercontent.com/ygaraty/ygaraty/main/install.sh | bash`
-is the user path, but it does not suit development:
+If you prefer the `ygaraty` console command, create a venv with
+`python3 -m venv .venv`, run `.venv/bin/python -m pip install -e '.[server,prepare,test]'`
+and use `.venv/bin/ygaraty`. Refresh the editable install after changes to entry
+points or dependency declarations.
 
-- While the repository is private, the raw URL returns 404, and the installer's
-  own Git fetch fails the same way.
-- Reruns reuse the existing installation (the `.installed` marker in
-  `~/.local/share/ygaraty`) and never upgrade it.
+### Test a managed installation
 
-To test the installer itself from the checkout, install into a new directory:
+The release installer installs a snapshot. To exercise it from this checkout,
+choose a fresh installation directory:
 
 ```sh
 YGARATY_SOURCE_DIR="$PWD" YGARATY_INSTALL_DIR="$HOME/.local/share/ygaraty-test" \
   bash ./install.sh --install-only
 ```
 
-That copy is not editable; remove the directory to discard it.
+Use `ygaraty update` for installer-managed releases. For development, update
+the checkout with Git and restart the process. A managed update fetches a Git
+revision and does not include local edits.
 
 ## Launch for local testing
 
@@ -54,7 +54,7 @@ Contributors on this machine or network connect over WebRTC without TURN and
 fall back to the coordinator relay.
 
 ```sh
-ygaraty launch --model qwen3.5-0.8b --num-workers 2
+.venv/bin/python -m ygaraty launch --model qwen3.5-0.8b --num-workers 2
 ```
 
 - `qwen3.5-0.8b` is the fastest model to test with: about 0.37 GB per worker,
@@ -93,13 +93,11 @@ browser the script started. Set `CHROMIUM` to choose another browser.
 
 ## Tests
 
-From the repository root, with the editable install above:
+From the repository root, with the development environment above:
 
 ```sh
-.venv/bin/pip install httpx ruff==0.14.0 pytest   # once
-.venv/bin/python -m unittest discover -s tests/webgpu
+.venv/bin/python -m pytest tests/core tests/inference_support tests/webgpu
 node --test tests/webgpu/browser/*.test.mjs
-.venv/bin/python -m pytest tests/inference_support
 .venv/bin/python tools/test_installer.py
 .venv/bin/ruff check ygaraty/backends/webgpu
 ```

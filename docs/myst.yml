@@ -11,6 +11,7 @@ project:
         - file: quickstart.md
         - file: public-bundles.md
         - file: contributing-gpu.md
+        - file: relay-wire-protocol.md
         - file: api.md
     - title: Inference
       children:

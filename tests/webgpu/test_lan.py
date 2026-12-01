@@ -39,6 +39,7 @@ class LanTests(unittest.TestCase):
             ).stdout
             self.assertIn("IP Address:192.168.2.120", text)
             self.assertIn("IP Address:127.0.0.1", text)
+            self.assertIn("CA:FALSE", text)
             self.assertEqual(key.stat().st_mode & 0o777, 0o600)
             before = cert.read_bytes()
             self.assertEqual(lan_certificate(folder, "192.168.2.120")[0], cert)

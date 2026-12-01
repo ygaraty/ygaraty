@@ -282,11 +282,21 @@ class PreparedSession(SessionProtocol):
         )
         if kernels:
             self.selftest = dict(self.selftest, **kernels)
+        relay_prefill = os.environ.get("YGARATY_RELAY_PREFILL") == "1"
+        if relay_prefill and (
+            route != "webrtc" or chat_slots != 1 or not qwen
+            or len(self.stages) < 2 or os.environ.get("YGARATY_DRAFT")
+        ):
+            raise ValueError("Relay prefill requires a multi-stage single-slot Qwen WebRTC session without drafting")
         for stage in self.stages:
             fixture = stage["fixture"]
             fixture.pop("ice", None)
             fixture["matvec"] = matvec
             fixture.update(kernels)
+            if relay_prefill:
+                fixture["relay_prefill"] = True
+            else:
+                fixture.pop("relay_prefill", None)
             # DO-61: a one-stage plan keeps its token loop on the contributor (the first stage's stop rule needs
             # `stop_ids` and `generate`); YGARATY_LOCAL_LOOP=off sends every token through the coordinator again.
             # DO-87: batched slots, plus a resident burst (experiment 129) while one chat is the only one decoding;
@@ -299,6 +309,7 @@ class PreparedSession(SessionProtocol):
             )
             fixture.update(
                 local_loop=os.environ.get("YGARATY_LOCAL_LOOP") != "off",
+                local_feedback_ack=len(self.stages) == 1 and chat_slots == 1 and route == "relay",
                 generate=options["capacity"],
                 stop_ids=sorted(self.stop_ids),
             )
@@ -321,6 +332,53 @@ class PreparedSession(SessionProtocol):
                     generate=options["capacity"],
                     stop_ids=sorted(self.stop_ids),
                 )
+
+    def repartition(self, counts):
+        """Move contiguous Qwen ranges between idle resident native relay contributors."""
+        from ..distribution import compile_distribution
+        from itertools import accumulate
+
+        roster = self.contributor_roster()
+        with self.lock, self.concurrent_chat.lock, roster.lock:
+            if (self.state != "running" or self.concurrent_chat.active or self.conversations != 1
+                    or self.args.route != "relay" or any(not cid or
+                    not self.contributors[cid].get("ready", {}).get("reassign") for cid in self.owner)):
+                raise RuntimeError("An idle single-slot relay with reassignment-capable contributors is required")
+            if any(s["manifest"]["plan"]["family"] != "qwen35" for s in self.stages):
+                raise ValueError("Reassignment requires Qwen3.5 stages")
+            if (not isinstance(counts, list) or len(counts) != len(self.stages)
+                    or any(type(n) is not int or n < 1 for n in counts) or sum(counts) != self.splits[-1]):
+                raise ValueError("Provide one positive layer count per worker covering the model")
+            bounds = list(accumulate(counts, initial=0))
+            if bounds == self.splits:
+                return bounds
+            stages = copy.deepcopy(self.stages)
+            layers = [layer for s in stages for layer in s["manifest"]["layers"]]
+            for i, stage in enumerate(stages):
+                m = stage["manifest"]
+                # The endpoints stay with their owners. Replace only the layer tensor files.
+                old = {t["file"] for layer in m["layers"] for t in layer["tensors"].values()}
+                m.pop("plan")
+                stage["layers"] = bounds[i:i+2]
+                m["layers"] = layers[bounds[i]:bounds[i+1]]
+                new = {t["file"] for layer in m["layers"] for t in layer["tensors"].values()}
+                stage["names"] = sorted((set(stage["names"]) - old) | new)
+                if sum(self.files[n][2] for n in stage["names"]) > stage["fixture"]["memory_budget_bytes"]:
+                    raise ValueError("Requested stage exceeds the contributor memory budget")
+            plan = compile_distribution(stages)
+            self.stages, self.distribution_plan, self.splits = stages, plan, bounds
+            self.state = "waiting"
+            self.epoch += 1
+            for k, cid in enumerate(self.owner):
+                c = self.contributors[cid]
+                previous = c.pop("ready")
+                c.pop("started", None)
+                c["reassigning"] = (previous["client_pid"], previous["helper_pid"])
+                reservation = dict(roster.assignments[k], layers=stages[k]["layers"])
+                roster.reassign(cid, reservation)
+                descriptor = self.stage_assignment(k, reservation)
+                self.inbox[k].put(("reassign", {}, json.dumps(descriptor).encode()))
+            return bounds
 
     def ice_servers(self, session, slot):
         """Short-lived TURN credentials for one slot of a direct session (user_webrtc.md, section 3)."""

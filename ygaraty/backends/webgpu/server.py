@@ -4,6 +4,7 @@ import asyncio
 import gzip
 import hashlib
 import hmac
+import json
 import secrets
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict
@@ -161,6 +162,18 @@ def create_app(
     async def health():
         return {"status": "ok"}
 
+    @app.post("/v1/session/repartition")
+    async def repartition(request: Request):
+        owner(request)
+        try:
+            counts = await request.json()
+            bounds = await asyncio.to_thread(app.state.session.engine.repartition, counts)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+        except RuntimeError as error:
+            raise HTTPException(409, str(error)) from error
+        return {"boundaries": bounds}
+
     @app.get("/v1/session")
     async def session_status(request: Request):
         owner(request)
@@ -201,6 +214,8 @@ def create_app(
         else:
             network = network_summary(status)
         details.update(
+            last_refusal=status.get("last_refusal"),
+            last_interruption=status.get("last_interruption"),
             workers=workers,
             state=session.snapshot().state.value,
             workers_required=roster.get("required") or details["workers"],
@@ -282,6 +297,22 @@ def create_app(
         if handle is None or handle.grant.principal_id != grant.principal_id:
             raise HTTPException(404, "Request not found")
         return asdict(await handle.cancel(CancelReason.CLIENT_REQUEST))
+
+    @app.get("/api/native-stage")
+    def native_stage(request: Request):
+        from ..native.resolution import stage_recipe
+
+        if not access.is_contributor(request.headers.get("x-key", "")):
+            raise HTTPException(401, "Contributor credential required")
+        try:
+            recipe = stage_recipe(app.state.session.engine, request.query_params.get("backend", "metal"))
+        except ValueError as error:
+            app.state.session.engine.last_refusal = str(error)
+            raise HTTPException(409, str(error)) from None
+        data = json.dumps(recipe, sort_keys=True, separators=(",", ":")).encode()
+        return Response(data, media_type="application/json", headers={
+            "X-Recipe-SHA256": hashlib.sha256(data).hexdigest(), "Cache-Control": "no-store",
+        })
 
     @app.api_route("/api/{path:path}", methods=["GET", "POST"])
     @app.get("/f/{path:path}")

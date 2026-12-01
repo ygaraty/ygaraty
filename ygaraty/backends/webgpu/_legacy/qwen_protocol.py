@@ -4,15 +4,16 @@ No model execution, model preparation, compiler, experiment launcher or sockets.
 Prepared web deployments and source-distribution jobs share these methods.
 """
 
+from ygaraty.compiler.packed_matvec import pruned_qwen_kernels
 from ygaraty.inference_support.http import reply, stream
 
+import hashlib
 import json
 import os
 import queue
 import secrets
 import threading
 import time
-from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
@@ -386,6 +387,10 @@ def clean_route(route, stages):
     return out
 
 
+REPORTED_BACKENDS = {"direct Metal", "wgpu-native", "Browser WebGPU", "Deno WebGPU", "Node WebGPU",
+                     "Kyse Metal", "Metal", "OpenCL", "NumPy CPU", "CuPy CUDA"}
+
+
 # Per-stage backlog, including metadata. Reject rather than block coordinator
 # threads when a receiver stalls. Retried receive batches are bounded by this too.
 class BoundedMailbox(queue.Queue):
@@ -614,22 +619,45 @@ class SessionProtocol:
         roster = self.contributor_roster()
         with self.lock:
             prefer = slot if slot is not None else body.get("prefer")
-            reservation = roster.reserve(
-                cid,
-                prefer if type(prefer) is int else None,
-                strict=slot is not None,
-            )
+            def decline(reason):
+                self.last_refusal = reason
+                return dict(id=cid, accepted=False, reason=reason, roster=roster.snapshot())
+
             if self.state != "waiting":
-                roster.retire(cid, "session is not accepting contributors")
-                reservation["state"] = "former"
-        if reservation["state"] not in {"preparing", "active"}:
-            return dict(
-                id=cid,
-                accepted=False,
-                reason="All required contributor slots are occupied",
-                roster=roster.snapshot(),
+                return decline("Session is not accepting contributors")
+            eligible = None
+            if "capabilities" in body:
+                from .join_capabilities import matching_stages
+
+                caps = body["capabilities"]
+                reasons = {}
+                try:
+                    eligible = matching_stages(self.stages, caps, "spaces" if getattr(self, "storage", None) else "local", self.files, reasons=reasons)
+                except ValueError as error:
+                    raise SignalRejected(400, str(error)) from error
+                if slot is not None:
+                    eligible.intersection_update([slot])
+                if not eligible:
+                    index = slot if slot is not None else next((i for i, stage in enumerate(self.stages)
+                        if stage["layers"] == caps.get("layers")), next(iter(reasons), 0))
+                    return decline(reasons.get(index, "The requested stage is unavailable"))
+                if caps["profile"] == "image":
+                    # One contiguous image range identifies exactly one stage. No reservation
+                    # exists while the agent compares the offered descriptors with its image.
+                    k, = eligible
+                    offer = self.stage_assignment(k, roster.assignments[k], kernels=False)
+                    identity = hashlib.sha256(json.dumps([offer, self.selftest["cases"]],
+                        sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                    if "confirm" not in body:
+                        return dict(offer=offer, cases=self.selftest["cases"], confirm=identity)
+                    if body["confirm"] != identity:
+                        return decline("Stage offer changed before confirmation")
+            reservation = roster.reserve(
+                cid, prefer if type(prefer) is int else None, strict=slot is not None, eligible=eligible
             )
-        with self.lock:
+            if reservation["state"] not in {"preparing", "active"}:
+                return decline("All compatible contributor slots are occupied" if eligible is not None
+                               else "All required contributor slots are occupied")
             self.contributors[cid] = dict(
                 body,
                 id=cid,
@@ -775,24 +803,20 @@ class SessionProtocol:
                 )
                 if free and self.state == "waiting":
                     k = free[0]
+                    if self.epoch:
+                        # A new owner starts at go. The old owner's outstanding
+                        # poll, pending reset, and replay batch belong together.
+                        self.inbox[k] = BoundedMailbox(
+                            max_bytes=mailbox_bytes(self.stages[k])
+                        )
+                        self.handed[k] = None
                     self.owner[k] = cid
                     c["stage"] = k
                     self.signal_boxes[cid] = queue.Queue(SIGNAL_QUEUE)
-                    s = self.stages[k]
-                    assignment = dict(
-                        stage=k,
-                        manifest=s["manifest"],
-                        fixture=s["fixture"],
-                        delivery="spaces"
-                        if getattr(self, "storage", None)
-                        else "local",
-                        hashes={n: self.hashes[n] for n in s["names"]},
-                        assignment=reservation["assignment"],
-                        file_bytes={n: self.files[n][2] for n in s["names"]},
-                        total_bytes=sum(self.files[n][2] for n in s["names"]),
-                    )
+                    assignment = self.stage_assignment(k, reservation["assignment"])
         if not ok or assignment is None:
-            roster.retire(cid, reason or "no assignment available")
+            self.last_refusal = reason or "No assignment available after GPU self-test"
+            roster.retire(cid, self.last_refusal)
         verdict = "passed" if ok else f"FAILED ({reason})"
         where = (
             f", stage {STAGE_NAMES[c['stage']]}"
@@ -803,6 +827,22 @@ class SessionProtocol:
             f"self-test {cid}: {verdict}; worst kernel {worst:.1e}{where}"
         )
         return dict(ok=ok, reason=reason, assignment=assignment)
+
+    def stage_assignment(self, k, reservation, *, kernels=True):
+        s = self.stages[k]
+        return dict(
+            stage=k,
+            manifest=s["manifest"],
+            compiled_kernels=pruned_qwen_kernels(s["manifest"]) if kernels else {},
+            fixture=s["fixture"],
+            delivery="spaces"
+            if getattr(self, "storage", None)
+            else "local",
+            hashes={n: self.hashes[n] for n in s["names"]},
+            assignment=reservation,
+            file_bytes={n: self.files[n][2] for n in s["names"]},
+            total_bytes=sum(self.files[n][2] for n in s["names"]),
+        )
 
     def ready(self, cid, body):
         self.expire_contributors()
@@ -815,12 +855,22 @@ class SessionProtocol:
                 or self.state != "waiting"
             ):
                 raise ValueError("No available assigned stage")
+            if c.get("reassigning"):
+                if (body.get("client_pid"), body.get("helper_pid")) != c["reassigning"]:
+                    raise ValueError("Native process changed during reassignment")
+                del c["reassigning"]
+                self.handed[c["stage"]] = None
+                c.pop("sent", None)
+            if body.get("reassign") and any(type(body.get(key)) is not int or body[key] <= 0
+                                             for key in ("client_pid", "helper_pid")):
+                raise ValueError("Native reassignment requires process IDs")
             roster.activate(cid)
             c["ready"] = dict(body, at=time.time() - self.started)
         self.say(
             f"ready {cid} (stage {STAGE_NAMES[c['stage']]}): load {body['loadMs'] / 1e3:.1f} s, "
             f"downloaded {body['downloadedBytes'] / 1e9:.2f} GB, cached {body['cachedBytes'] / 1e9:.2f} GB, "
             f"allocated {body['allocated'] / 1e9:.2f} GB"
+            + (f", native PIDs {body['client_pid']}/{body['helper_pid']}" if body.get("reassign") else "")
             + (
                 f"; repack {body['repack'].get('repack')}"
                 if isinstance(body.get("repack"), dict)
@@ -897,11 +947,17 @@ class SessionProtocol:
             if not self.inbox[route["next"]].wait_room(size, items):
                 self.backpressure = getattr(self, "backpressure", 0) + 1
                 raise SendBusy()
-        if n is not None:  # taken: a retry of the same number is dropped from here on
-            with self.lock:
-                if n <= c.get("sent", -1):
-                    return
+        with self.lock:
+            # Waiting for room can overlap a reset or a replay of the same request.
+            if c.get("stage") != k or int(meta.get("epoch", 0)) < self.epoch:
+                return
+            if n is not None and n <= c.get("sent", -1):
+                return
+            self._accept_output(k, route, kind, meta, body)
+            if n is not None:
                 c["sent"] = n
+
+    def _accept_output(self, k, route, kind, meta, body):
         if kind in ("hidden", "hiddens") and route["output"] != "hidden":
             raise ValueError(
                 "Plan does not allow hidden output from this stage"
@@ -991,31 +1047,26 @@ class SessionProtocol:
             raise ValueError(
                 "only a direct session or a one-stage session (DO-61) reports tokens it fed itself"
             )
-        # A context switch can advance the epoch after the admission check above.
-        # Recheck while holding the same lock as cache reset before touching a turn.
-        with self.lock if self.args.chat else nullcontext():
-            if int(meta.get("epoch", 0)) < self.epoch:
-                return
-            for item in (
-                items
-            ):  # `direct`: the last stage also sent tokens to the first
-                if getattr(self, "concurrent_chat", None):
-                    self.concurrent_chat.token(
-                        dict(meta, **item),
-                        item["token"],
-                        forward=not meta.get("direct"),
-                    )
-                    continue
-                pool = getattr(self, "concurrent_chats", None)
-                if pool is not None and not pool.accepts(dict(meta, **item)):
-                    continue
-                self.on_token(
-                    item.get("conv", 0),
+        for item in (
+            items
+        ):  # `direct`: the last stage also sent tokens to the first
+            if getattr(self, "concurrent_chat", None):
+                self.concurrent_chat.token(
+                    dict(meta, **item),
                     item["token"],
                     forward=not meta.get("direct"),
                 )
-                if meta.get("direct"):
-                    self.compare_fed(item.get("conv", 0))
+                continue
+            pool = getattr(self, "concurrent_chats", None)
+            if pool is not None and not pool.accepts(dict(meta, **item)):
+                continue
+            self.on_token(
+                item.get("conv", 0),
+                item["token"],
+                forward=not meta.get("direct"),
+            )
+            if meta.get("direct"):
+                self.compare_fed(item.get("conv", 0))
 
     def recorded_tokens(self, conv):
         if self.args.chat:  # the turn in progress, or the one that just ended (its last report may come late)
@@ -1649,10 +1700,9 @@ class SessionProtocol:
         is ready the next message brings the conversation so far (`history`) through every stage."""
         with self.lock:
             self.state = "waiting"
+            self.last_interruption = f"Stage {STAGE_NAMES[stage]} disconnected. Retry interrupted requests after a replacement is ready."
             if getattr(self, "concurrent_chat", None):
-                self.concurrent_chat.abort(
-                    "A contributor disconnected. Retry after reconnection."
-                )
+                self.concurrent_chat.abort(self.last_interruption, disconnected_stage=STAGE_NAMES[stage])
             self.restarts += 1
             self.epoch += 1
             lost = self.owner[stage]
@@ -1783,7 +1833,11 @@ class SessionProtocol:
         for record in roster[
             "contributors"
         ]:  # loading progress the browsers reported
-            progress = self.contributors.get(record["id"], {}).get("progress")
+            contributor = self.contributors.get(record["id"], {})
+            backend = (contributor.get("ready") or {}).get("backend") or contributor.get("backend")
+            if isinstance(backend, str) and backend in REPORTED_BACKENDS:
+                record["backend"] = backend
+            progress = contributor.get("progress")
             if progress:
                 record["progress"] = dict(
                     progress, age_s=round(time.time() - progress["at"], 1)
@@ -1799,6 +1853,8 @@ class SessionProtocol:
                 and bool(self.args.chat)
                 and getattr(self, "concurrent_chats", None) is None,
                 roster=roster,
+                last_refusal=getattr(self, "last_refusal", None),
+                last_interruption=getattr(self, "last_interruption", None),
                 state=self.state,
                 error=self.error,
                 tokens=sum(map(len, self.conv_tokens)),
@@ -2249,15 +2305,24 @@ def session_post(h, session, path, query, data):
             delay = (getattr(session.args, "send_delay", 0) or 0) / 2e3
             if delay:
                 time.sleep(delay)
+            meta = json.loads(query.get("meta", ["{}"])[0])
             session.send(
                 cid,
                 query["kind"][0],
-                json.loads(query.get("meta", ["{}"])[0]),
+                meta,
                 data,
                 int(query["n"][0]) if "n" in query else None,
             )
             if delay:
                 time.sleep(delay)
+            if meta.get("local_feedback") and meta.get("direct") and query["kind"] == ["token"]:
+                chats = getattr(session, "concurrent_chat", None)
+                if chats is None:
+                    return respond(h, 200, {"continue": False})
+                with chats.lock:
+                    turn = chats.current(meta)
+                    more = bool(turn and not turn["complete"] and meta.get("epoch") == session.epoch)
+                return respond(h, 200, {"continue": more})
             return respond(h, 200, {})
         if parts[2] == "done":
             session.done(cid, json.loads(data))

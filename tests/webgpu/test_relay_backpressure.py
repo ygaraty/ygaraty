@@ -7,6 +7,8 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import numpy as np
+
 from ygaraty.backends.webgpu._legacy.qwen_protocol import (
     BoundedMailbox,
     SendBusy,
@@ -30,6 +32,35 @@ def session(bound):
 
 
 class RelayBackpressureTest(unittest.TestCase):
+    def test_replacement_gets_fresh_delivery_state(self):
+        value = session(bound=300)
+        value.state = "waiting"
+        value.epoch = 1
+        value.owner = [None, None]
+        value.stages[0].update(manifest={}, names=[])
+        old = value.inbox[0]
+        reset = ("reset", {"epoch": 1}, b"")
+        old.put(reset)
+        value.handed = [(7, [reset]), None]
+        value.signal_boxes = {}
+        value.say = mock.Mock()
+        value.expire_contributors = mock.Mock()
+        roster = mock.Mock(lock=threading.RLock())
+        roster.reserve.return_value = dict(state="preparing", slot=0, assignment={})
+        value.contributor_roster = lambda: roster
+        value.expected = [np.ones(1, dtype=np.float32)]
+        value.f16_want = np.zeros(1, dtype=np.float16)
+        value.contributors["new"] = {"blobs": {
+            "y0": value.expected[0].tobytes(),
+            "bits": bytes(2), "wire": bytes(2), "back": bytes(4), "unwire": bytes(4),
+        }}
+
+        self.assertTrue(value.check("new")["ok"])
+        self.assertEqual(value.owner[0], "new")
+        self.assertIsNone(value.handed[0])
+        self.assertTrue(value.inbox[0].empty())
+        self.assertIsNot(old, value.inbox[0])
+
     def test_empty_mailbox_takes_one_oversized_call(self):
         box = BoundedMailbox(max_bytes=10)
         box.put(("hidden", {}, b"x" * 100))
@@ -60,6 +91,16 @@ class RelayBackpressureTest(unittest.TestCase):
         self.assertEqual(value.inbox[1].qsize(), 1)
         value.send("a", "hidden", {"epoch": 0}, b"x" * 100, n=0)  # a duplicate is still dropped
         self.assertEqual(value.inbox[1].qsize(), 1)
+
+    def test_epoch_changes_while_numbered_activation_waits_for_room(self):
+        value = session(bound=300)
+        def reset_before_delivery(size, items):
+            value.epoch += 1
+            return True
+        with mock.patch.object(value.inbox[1], "wait_room", side_effect=reset_before_delivery):
+            value.send("a", "hidden", {"epoch": 0}, b"old", n=0)
+        self.assertTrue(value.inbox[1].empty())
+        self.assertNotIn("sent", value.contributors["a"])
 
     def test_sender_waits_for_room_instead_of_failing(self):
         value = session(bound=300)

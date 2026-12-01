@@ -87,6 +87,8 @@ def lan_certificate(directory, address, *, openssl=None):
             "/CN=Ygaraty LAN",
             "-addext",
             f"subjectAltName={names}",
+            "-addext",
+            "basicConstraints=critical,CA:FALSE",
             "-keyout",
             str(key),
             "-out",

@@ -94,12 +94,13 @@ main() {
         "$python" -m venv "$root/venv"
         "$root/venv/bin/python" -m pip install \
             "$source[server,prepare]"
+        "$root/venv/bin/python" -I -c 'import uvicorn; from ygaraty.backends.webgpu.server import create_app'
         "$executable" --help >/dev/null
         printf '%s\n' "$ref" > "$root/.installed"
     fi
     local installed_ref
     installed_ref=$(cat "$root/.installed")
-    [[ "$installed_ref" == "$ref" ]] || fail "Installed version is $installed_ref, requested $ref. Choose another YGARATY_INSTALL_DIR to install a different version."
+    [[ -z "${YGARATY_REF:-}" || "$installed_ref" == "$ref" ]] || fail "Installed version is $installed_ref, requested $ref. Choose another YGARATY_INSTALL_DIR to install a different version."
     [[ -x "$executable" ]] || fail 'Installation is incomplete: missing venv/bin/ygaraty'
     printf 'Ygaraty installed: %s\n' "$executable"
     printf '\nFor this terminal, run:\n  export PATH=%q:"$PATH"\n' "$root/venv/bin"

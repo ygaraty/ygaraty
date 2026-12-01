@@ -59,6 +59,12 @@ for name in ('python', 'ygaraty'):
         self.assertIn('/model with spaces', new_calls)
         self.assertIn('9000', new_calls)
 
+    def test_reuse_after_managed_update(self):
+        self.assertEqual(self.run_installer('--install-only').returncode, 0)
+        (self.root / '.installed').write_text('main\n')
+        result = self.run_installer('--install-only')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_failed_install_never_launches_or_marks_complete(self):
         self.env['FAIL_PIP'] = '1'
         result = self.run_installer('--num-workers', '2', '--checkpoint', '/model')

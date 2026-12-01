@@ -173,6 +173,18 @@ class StatusEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.json(), {"key": CONTRIBUTOR})
         self.assertEqual(response.headers["cache-control"], "no-store")
 
+    async def test_session_screen_receives_backend_layers_and_latest_refusal(self):
+        reason = "This image supports 256 positions; the session requires 512"
+        self.f.engine.status = Mock(return_value=dict(last_refusal=reason, roster=dict(required=1, contributors=[
+            dict(state="active", backend="direct Metal", assignment=dict(stage="A", layers=[0, 24]))
+        ])))
+        status = (await self.status()).json()
+        worker, = status["workers"]
+        self.assertEqual((worker["backend"], worker["layers"], status["last_refusal"]), ("direct Metal", [0, 24], reason))
+        page = (await self.client.get("/")).text
+        for label in ("Execution backend", "Layers [start, end)", 'id="last-refusal"'):
+            self.assertIn(label, page)
+
     async def test_session_page_has_status_and_contributor_controls(self):
         page = (await self.client.get("/")).text
         for marker in ('id="session-stats"', 'id="owner"', 'id="accept"'):

@@ -10,7 +10,7 @@ from unittest.mock import Mock
 
 from ygaraty.backends.webgpu._legacy.conversations import Conversations
 from ygaraty.backends.webgpu._legacy.prepared import PreparedSession
-from ygaraty.backends.webgpu._legacy.qwen_protocol import BoundedMailbox
+from ygaraty.backends.webgpu._legacy.qwen_protocol import BoundedMailbox, SessionProtocol
 
 
 def engine():
@@ -111,6 +111,51 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(
                 replacement.result(timeout=1)[-1]["full_text"], "C"
             )
+
+    def test_worker_loss_during_decode_then_replacement_serves_next_request(self):
+        # Exercise leave, restart, replacement readiness, numbered sends, and the
+        # same Conversations instance the session uses to stream both requests.
+        e = SessionProtocol.__new__(SessionProtocol)
+        e.__dict__.update(vars(engine()))
+        e.concurrent_chat = chats = Conversations(e, slots=1)
+        e.throughput = None
+        e.args.chat, e.args.route, e.args.generate = True, "relay", 4
+        e.lock, e.started, e.say = threading.RLock(), 0, Mock()
+        e.history, e.restarts, e.turn, e.prompt = [], 0, None, []
+        e.owner, e.handed, e.inbox = ["old"], [None], [BoundedMailbox()]
+        e.stages = [dict(layers=[0, 24], fixture=dict(plan_route=dict(output="token", next=0)))]
+        e.contributors = {"old": dict(stage=0, ready={}, started=True)}
+        roster = e.contributor_roster()
+        roster.clock = Mock(return_value=0)
+        roster.reserve("old")
+        roster.activate("old")
+        def request():
+            return list(chats.chat("", prompt_tokens=[0], conversation_id="same", max_tokens=2))
+        with ThreadPoolExecutor(1) as pool:
+            first = pool.submit(request)
+            old = prompt(e)
+            e.send("old", "token", dict(old, token=1, direct=True), b"", 0)
+            roster.clock.return_value = roster.timeout + 1
+            e.expire_contributors()
+            failed = first.result(timeout=2)
+            self.assertIn("disconnected", failed[-1]["error"])
+            self.assertFalse(any(event.get("done") for event in failed))
+            self.assertFalse(chats.active)
+            self.assertEqual(e.state, "waiting")
+            reservation = roster.reserve("replacement")
+            e.owner[0] = "replacement"
+            e.contributors["replacement"] = dict(stage=reservation["slot"])
+            e.ready("replacement", dict(loadMs=0, downloadedBytes=0, cachedBytes=0, allocated=0))
+            second = pool.submit(request)
+            new = prompt(e)
+            self.assertEqual(new["conv"], old["conv"])
+            self.assertGreater(new["epoch"], old["epoch"])
+            e.send("old", "token", dict(old, token=9, direct=True), b"", 1)
+            for n, token in enumerate([2, 3]):
+                e.send("replacement", "token", dict(new, token=token, direct=True), b"", n)
+            answer = second.result(timeout=2)[-1]
+            self.assertEqual((answer["full_text"], answer["generated"]), ("CD", 2))
+        self.assertFalse(chats.active)
 
     def test_shutdown_drains_full_mailbox_and_closes_resources(self):
         value = PreparedSession.__new__(PreparedSession)

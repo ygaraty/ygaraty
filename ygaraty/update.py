@@ -58,6 +58,7 @@ def update(root, ref="main", run=subprocess.run):
                 # Never relocate this environment: console-script shebangs are absolute.
                 run([python, "-m", "pip", "install", str(source) + "[server,prepare]"], check=True)
                 run([python, "-m", "pip", "check"], check=True)
+                run([python, "-I", "-c", "import uvicorn; from ygaraty.backends.webgpu.server import create_app"], check=True)
                 for args in (["--help"], ["launch", "--help"], ["update", "--help"]):
                     run([str(candidate / "bin/ygaraty"), *args], check=True, stdout=subprocess.DEVNULL)
             link.symlink_to(candidate, target_is_directory=True)
