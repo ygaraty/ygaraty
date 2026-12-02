@@ -55,6 +55,7 @@ def update(root, ref="main", run=subprocess.run):
                 run(["git", "-C", str(source), "checkout", "-q", "--detach", "FETCH_HEAD"], check=True)
                 run([str(active / "bin/python"), "-m", "venv", str(candidate)], check=True)
                 python = str(candidate / "bin/python")
+                run([python, "-m", "pip", "install", "--upgrade", "--only-binary=:all:", "pip>=26.2"], check=True)
                 # Never relocate this environment: console-script shebangs are absolute.
                 run([python, "-m", "pip", "install", str(source) + "[server,prepare]"], check=True)
                 run([python, "-m", "pip", "check"], check=True)

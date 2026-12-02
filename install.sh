@@ -92,6 +92,7 @@ main() {
             git -C "$source" checkout -q --detach FETCH_HEAD
         fi
         "$python" -m venv "$root/venv"
+        "$root/venv/bin/python" -m pip install --upgrade --only-binary=:all: 'pip>=26.2'
         "$root/venv/bin/python" -m pip install \
             "$source[server,prepare]"
         "$root/venv/bin/python" -I -c 'import uvicorn; from ygaraty.backends.webgpu.server import create_app'

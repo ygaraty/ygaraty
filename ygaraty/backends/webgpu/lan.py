@@ -100,3 +100,19 @@ def lan_certificate(directory, address, *, openssl=None):
     key.chmod(0o600)
     marker.write_text(address + "\n")
     return cert, key
+
+
+def certificate_pin(cert):
+    """Base64 SHA-256 of SubjectPublicKeyInfo for a trusted local certificate."""
+    import base64
+    import hashlib
+
+    public_key = subprocess.run(
+        ["openssl", "x509", "-in", str(cert), "-pubkey", "-noout"],
+        check=True, capture_output=True,
+    ).stdout
+    der = subprocess.run(
+        ["openssl", "pkey", "-pubin", "-outform", "DER"],
+        input=public_key, check=True, capture_output=True,
+    ).stdout
+    return base64.b64encode(hashlib.sha256(der).digest()).decode("ascii")
