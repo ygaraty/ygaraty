@@ -59,6 +59,15 @@ for name in ('python', 'ygaraty'):
         self.assertIn('/model with spaces', new_calls)
         self.assertIn('9000', new_calls)
 
+    def test_pip_bootstrap_precedes_project_install(self):
+        import json
+        result = self.run_installer('--install-only')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        installs = [json.loads(line) for line in self.log.read_text().splitlines()
+                    if '"pip"' in line]
+        self.assertEqual(installs[0], ["-m", "pip", "install", "--upgrade", "--only-binary=:all:", "pip>=26.2"])
+        self.assertTrue(installs[1][-1].endswith("[server,prepare]"))
+
     def test_reuse_after_managed_update(self):
         self.assertEqual(self.run_installer('--install-only').returncode, 0)
         (self.root / '.installed').write_text('main\n')

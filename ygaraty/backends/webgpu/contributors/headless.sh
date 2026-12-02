@@ -21,7 +21,7 @@ Environment:
                 display (Xvfb) on NVIDIA GPUs when there is no display, and
                 headless mode otherwise.
 
-WebGPU uses the real GPU through Vulkan. Without these flags headless Chromium
+WebGPU uses Metal on macOS and Vulkan on Linux. Without these flags headless Chromium
 has no adapter or falls back to SwiftShader on the CPU. Headless mode needs
 the Vulkan extension VK_EXT_headless_surface, which Mesa drivers (AMD, Intel)
 have and NVIDIA's driver does not: there Chromium runs on an Xvfb display
@@ -37,11 +37,20 @@ count=${2:-1}
     { echo "Expected the contributor link with #key=..." >&2; exit 2; }
 [[ $count =~ ^[1-9][0-9]?$ ]] || { echo "COUNT must be 1-99" >&2; exit 2; }
 [[ $url == *autostart=1* ]] || url+='&autostart=1'
-# `ygaraty launch --lan` serves a self-signed certificate on a private
-# address: accept it there (and only there) instead of a warning page.
-insecure=()
-if [[ $url =~ ^https://(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|127\.|localhost[:/]) ]]; then
-    insecure=(--ignore-certificate-errors)
+# Validate the invitation before launching anything. Only a certificate pin
+# explicitly carried by the trusted share link may bypass normal CA validation.
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+pin=$(python3 "$script_dir/../contributor_tls.py" "$url")
+tls_flags=()
+curl_tls=()
+if [[ -n $pin ]]; then
+    tls_flags=("--ignore-certificate-errors-spki-list=$pin")
+    # curl still verifies the exact public key, even for a self-signed cert.
+    curl_tls=(--insecure --pinnedpubkey "sha256//$pin")
+fi
+if [[ $EUID -eq 0 ]]; then
+    echo "Run contributors as an unprivileged user; Chromium's sandbox must stay enabled." >&2
+    exit 2
 fi
 
 browser=${CHROMIUM:-}
@@ -70,6 +79,10 @@ xvfb | headless) ;;
 *) echo "YGARATY_BROWSER_DISPLAY must be auto, xvfb or headless" >&2; exit 2;;
 esac
 mode_flags=(--headless=new)
+gpu_flags=(--enable-features=Vulkan --use-angle=vulkan)
+if [[ $(uname -s) == Darwin ]]; then
+    gpu_flags=(--use-angle=metal)
+fi
 xvfb_pid=''
 if [[ $display_mode == xvfb ]]; then
     command -v Xvfb >/dev/null || { echo "Xvfb not found" >&2; exit 1; }
@@ -83,20 +96,13 @@ if [[ $display_mode == xvfb ]]; then
     echo "Using a virtual display ($DISPLAY) for WebGPU on the NVIDIA GPU."
 fi
 
-# Chromium refuses to run as root with its sandbox (containers often run as
-# root); there the only way is without it.
-if [[ $EUID -eq 0 ]]; then
-    mode_flags+=(--no-sandbox)
-    echo "Running as root: Chromium starts without its sandbox." >&2
-fi
-
 root=${PROFILE_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/ygaraty/contributors}
 mkdir -p "$root"
 pids=()
 stop() {
     trap - INT TERM EXIT
     [[ ${#pids[@]} -gt 0 ]] && kill "${pids[@]}" 2>/dev/null || true
-    wait "${pids[@]}" 2>/dev/null || true
+    [[ ${#pids[@]} -gt 0 ]] && wait "${pids[@]}" 2>/dev/null || true
     [[ -n $xvfb_pid ]] && kill "$xvfb_pid" 2>/dev/null || true
     echo "Stopped ${#pids[@]} contributor(s)."
 }
@@ -121,10 +127,10 @@ for ((i = 1; i <= count; i++)); do
     done
     taken="${taken:-} $slot"
     "$browser" "${mode_flags[@]}" \
-        --enable-unsafe-webgpu --enable-features=Vulkan --use-angle=vulkan \
+        --enable-unsafe-webgpu "${gpu_flags[@]}" \
         --disable-background-timer-throttling --no-first-run \
         --no-default-browser-check \
-        --user-data-dir="$profile" "${insecure[@]}" \
+        --user-data-dir="$profile" ${tls_flags[@]+"${tls_flags[@]}"} \
         --enable-logging=stderr --v=0 \
         "$url" 2>"$profile.log" &
     pids+=("$!")
@@ -139,7 +145,7 @@ key=${key%%&*}
 status_url=${url%%#*}
 status_url=${status_url%/}/api/status
 progress() {
-    curl -fsS ${insecure:+-k} --max-time 8 -H "X-Key: $key" "$status_url" 2>/dev/null |
+    curl -fsS ${curl_tls[@]+"${curl_tls[@]}"} --max-time 8 -H "X-Key: $key" "$status_url" 2>/dev/null |
         python3 -c '
 import json, sys
 try:

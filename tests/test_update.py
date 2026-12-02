@@ -50,6 +50,12 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual((self.root / ".installed").read_text(), "feature/test\n")
         self.check_data()
 
+    def test_pip_bootstrap_precedes_project_install(self):
+        update(self.root, run=self.run_command)
+        installs = [c for c in self.calls if c[1:4] == ["-m", "pip", "install"]]
+        self.assertEqual(installs[0][4:], ["--upgrade", "--only-binary=:all:", "pip>=26.2"])
+        self.assertTrue(installs[1][-1].endswith("[server,prepare]"))
+
     def test_failures_leave_original_active(self):
         for predicate in (
             lambda c: "fetch" in c,

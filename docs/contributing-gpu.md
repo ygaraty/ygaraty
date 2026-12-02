@@ -51,6 +51,15 @@ do not create more capacity. A worker exiting stops the rest of its group.
 | `node` | Dawn | Node and `webgpu@0.6.2` | Coordinator relay |
 | `bun` | Dawn, experimental | Bun and `webgpu@0.6.2` | Coordinator relay |
 
+Headless contributors must run as an **unprivileged user**; the launcher refuses
+root execution so Chromium's sandbox stays enabled. For `launch --lan`, copy
+the complete, newly printed contributor link: its `tls-spki` fingerprint lets
+the launcher trust only that coordinator's self-signed certificate. Old LAN
+links without a fingerprint need to be copied again after restarting launch.
+Do not edit the fingerprint or obtain it from an unverified network connection.
+Public HTTPS links continue to use normal certificate validation. Interactive
+browsers still require accepting the LAN certificate warning once.
+
 On a server with an NVIDIA GPU and no display, `headless` needs Xvfb
 (`apt install xvfb`). It then runs Chromium on a virtual display, because
 NVIDIA's driver lacks the Vulkan extension headless mode needs; without it,

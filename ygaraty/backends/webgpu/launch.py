@@ -51,8 +51,13 @@ def connection_details(args):
     origin = public_origin(args.public_url, args.host, args.port)
     contributor = (args.keys / "contributor.key").read_text().strip()
     owner = (args.keys / "owner.key").read_text().strip()
+    invitation = {"key": contributor}
+    if tls := getattr(args, "tls", None):
+        from .lan import certificate_pin
+
+        invitation["tls-spki"] = certificate_pin(tls[0])
     return {
-        "contribute": origin + "/#" + urlencode({"key": contributor}),
+        "contribute": origin + "/#" + urlencode(invitation),
         "session": origin + "/#" + urlencode({"owner": owner}),
         "chat": origin + "/chat#" + urlencode({"key": owner}),
         "api": origin + "/v1",
