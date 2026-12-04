@@ -1,0 +1,62 @@
+[
+  {
+    "split": 16,
+    "completionSeconds": [
+      40.93228894300046,
+      41.19650397000078
+    ],
+    "decodeTokensPerSecond": [
+      0.9640523154838603,
+      0.9488209061155505
+    ],
+    "linuxPeakMiB": 2041.6258850097656,
+    "m5PeakMiB": 3048.826202392578,
+    "meanCompletionSeconds": 41.06439645650062,
+    "meanDecodeTokensPerSecond": 0.9564366107997053
+  },
+  {
+    "split": 20,
+    "completionSeconds": [
+      38.59414011699846,
+      38.18485757400049
+    ],
+    "decodeTokensPerSecond": [
+      1.0269750599240228,
+      1.0467640535457237
+    ],
+    "linuxPeakMiB": 2290.075469970703,
+    "m5PeakMiB": 2800.3766174316406,
+    "meanCompletionSeconds": 38.389498845499475,
+    "meanDecodeTokensPerSecond": 1.0368695567348731
+  },
+  {
+    "split": 24,
+    "completionSeconds": [
+      37.294670766998024,
+      37.230861831001675
+    ],
+    "decodeTokensPerSecond": [
+      1.0676447810747154,
+      1.0808605990400662
+    ],
+    "linuxPeakMiB": 2538.5250549316406,
+    "m5PeakMiB": 2551.927032470703,
+    "meanCompletionSeconds": 37.26276629899985,
+    "meanDecodeTokensPerSecond": 1.0742526900573908
+  },
+  {
+    "split": 28,
+    "completionSeconds": [
+      35.46671151400005,
+      35.57182959600323
+    ],
+    "decodeTokensPerSecond": [
+      1.1173318221563042,
+      1.124740745350155
+    ],
+    "linuxPeakMiB": 2786.974639892578,
+    "m5PeakMiB": 2303.4774475097656,
+    "meanCompletionSeconds": 35.51927055500164,
+    "meanDecodeTokensPerSecond": 1.1210362837532295
+  }
+]

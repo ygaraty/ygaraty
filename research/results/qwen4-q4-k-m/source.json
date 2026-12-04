@@ -1,0 +1,25 @@
+{
+  "base_commit": "c8d0255fc16b2299505c23bf8b29223b0b8054ef",
+  "uncommitted_package_patch_sha256": "a9dda84ff2cac3302cc60d1117d3f32c4a5aa87f536f78e4b9a92e057592c967",
+  "final_deployment_archive_sha256": "1315cb5b0d3f70d7a4c98e6f7d98a33955783513a370b8c76519323bc659c0f7",
+  "optimized_single_archive_sha256": "8b6c20df7d8c7f3a8a103ab5422a2119978bd13c10bd445e537e35ba22840f7d",
+  "initial_distributed_archive_sha256": "b86794129d367c204a21ede9dd1a9d080943ea6177934869e55ca5f21a29054f",
+  "files": {
+    "ygaraty/backends/webgpu/browser/qwen4_gpu.mjs": "920869a29da30b18e43fd4cc9edca3601b09bffc31d75b1ab9fb320db5b1c0e0",
+    "ygaraty/backends/webgpu/browser/qwen4_gpu.mts": "8e1cd986f800e537baa912d81ad5d6328354af8418ac114f8b54a6f21b76e986",
+    "ygaraty/backends/webgpu/browser/qwen4_host.mjs": "aab230b8f4a049a02508192e693021d4de57c234d80adbf38196e92e66c52020",
+    "ygaraty/backends/webgpu/browser/qwen4_host.mts": "990270e20f932f3592fc0d1808aed99ef9caeeaf145a9fc85adaa894408f728e",
+    "ygaraty/backends/webgpu/browser/qwen4_lan.ts": "aa313e779021c9898c98df888b9f0167f105469e4182bf59f71646878b5947f3",
+    "ygaraty/backends/webgpu/browser/qwen4_native.ts": "23f40fb31c25c6c23fce26c8fd7900cccca0b3827d15de492ba5567a3764e9a0",
+    "ygaraty/backends/webgpu/browser/qwen4_probe.ts": "332640a316d159a717e0c7e4889a45e6898ac81ea2d967a819d27b0a049e8082",
+    "ygaraty/backends/webgpu/checkpoints/qwen4_gguf.py": "be69e69d8a08cf170b03fb8986efe7066791f46a7705ce61e532feaff7580c9c",
+    "ygaraty/backends/webgpu/checkpoints/qwen4_ple.py": "a689dd7a14147254fa58209b714bee38812197b9049b60f183a80c78e85dca2d",
+    "ygaraty/backends/webgpu/checkpoints/qwen4_tokenizer.py": "2075c6a1ec29fc2e7e69292f0fa980fee21d6241b9e1a8b9a001b91dc4247d72",
+    "ygaraty/backends/webgpu/qwen4.py": "70eef0d0123b68688ee4d7582f369253659a0bd3a98984aa4cb487153d3f80d7",
+    "ygaraty/cli.py": "571d211d6560adf69d0768f1840582eb02e3c249760a21e561a046744ef8b20a",
+    "pyproject.toml": "a6b1d4b612de1c44151e4af2424631aa212121a4ea774eeb51187d612105c5dc",
+    "ygaraty/backends/webgpu/checkpoints/families.py": "8472dd99d42086a0b54acaba0e8ba804b733ccb29c264d9cffdd1de25432af5a",
+    "ygaraty/backends/webgpu/checkpoints/gguf_remote.py": "4f654e5eede18f25f542a36fb0ee8b5ead8c53446bd13afb8f76dede46cc94cd",
+    "tools/webgpu/qwen4_llama_logits.cpp": "cb28083db5c76d9e48ec1cf9f5ffb0f9b49397479d29d50b7acca9990278a975"
+  }
+}

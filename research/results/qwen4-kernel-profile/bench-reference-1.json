@@ -1,0 +1,428 @@
+{
+  "adapter": {
+    "vendor": "4098",
+    "architecture": "",
+    "device": "5761",
+    "description": "AMD Radeon Graphics (RADV REMBRANDT)",
+    "isFallbackAdapter": false
+  },
+  "kernels": "reference",
+  "profile": null,
+  "remoteProfile": null,
+  "responseFormat": "token",
+  "receivedBytes": 148,
+  "expertCache": {
+    "limitBytes": 1073741824,
+    "residentBytes": 1073479680,
+    "peakBytes": 1073479680,
+    "hits": 12104,
+    "misses": 5656,
+    "evictions": 3836,
+    "uploadedBytes": 3336044544
+  },
+  "remoteExpertCache": {
+    "limitBytes": 1073741824,
+    "residentBytes": 1073479680,
+    "peakBytes": 1073479680,
+    "hits": 12471,
+    "misses": 5289,
+    "evictions": 3469,
+    "uploadedBytes": 3119579136
+  },
+  "remotePeakBytes": 2936407712,
+  "promptTokens": 30,
+  "processedTokens": [
+    248045,
+    8678,
+    198,
+    24342,
+    286,
+    4879,
+    369,
+    716,
+    310,
+    974,
+    13,
+    248046,
+    198,
+    248045,
+    846,
+    198,
+    44240,
+    23066,
+    303,
+    799,
+    2716,
+    11316,
+    13,
+    248046,
+    198,
+    248045,
+    74455,
+    198,
+    248068,
+    248069,
+    9419,
+    0,
+    2500,
+    628,
+    353,
+    1438,
+    488
+  ],
+  "generated": [
+    9419,
+    0,
+    2500,
+    628,
+    353,
+    1438,
+    488,
+    3242
+  ],
+  "seconds": 48.749392480999994,
+  "samples": [
+    {
+      "position": 1,
+      "top": 25,
+      "logitsSha256": "9cef4b706494c27ddf4194479e44d28c75d33482e248bd32008b5a359791a451",
+      "firstSeconds": 0.818220761,
+      "secondSeconds": 0.9488058330000003,
+      "roundTripSeconds": 1.062572202,
+      "totalSeconds": 1.8808234400000001
+    },
+    {
+      "position": 2,
+      "top": 271,
+      "logitsSha256": "696a51afeaf935cb3b1a7e38001d1e8f2278d26ad69ccf367cab3d431bf731f0",
+      "firstSeconds": 0.3891326589999999,
+      "secondSeconds": 0.75826775,
+      "roundTripSeconds": 0.8145739489999996,
+      "totalSeconds": 1.2037218969999999
+    },
+    {
+      "position": 3,
+      "top": 6065,
+      "logitsSha256": "fefbf467b70fd96cd9cc8857da0843825a0169896ae55d8df2624443d074cf4c",
+      "firstSeconds": 0.3682244420000002,
+      "secondSeconds": 0.8989202080000005,
+      "roundTripSeconds": 0.9971897620000004,
+      "totalSeconds": 1.3654226209999998
+    },
+    {
+      "position": 4,
+      "top": 3296,
+      "logitsSha256": "47e51699d5f33b463d7b4e0451575b60e4572fe27091d8292e506912bae5a16e",
+      "firstSeconds": 0.35403352499999985,
+      "secondSeconds": 0.8349930830000003,
+      "roundTripSeconds": 0.9133660180000006,
+      "totalSeconds": 1.2674071359999999
+    },
+    {
+      "position": 5,
+      "top": 198,
+      "logitsSha256": "0ba077268a4f4d36f30bab9785ccf98b68823b9f378f5952f1020f12becad63a",
+      "firstSeconds": 0.38121028899999965,
+      "secondSeconds": 0.9592710000000007,
+      "roundTripSeconds": 1.0776510099999996,
+      "totalSeconds": 1.4588697039999998
+    },
+    {
+      "position": 6,
+      "top": 198,
+      "logitsSha256": "f5bdfa7291806f7af3e153b7b4a727debee41e5520aac86fad1673d2d6079cd8",
+      "firstSeconds": 0.4028537980000001,
+      "secondSeconds": 0.7534971250000017,
+      "roundTripSeconds": 0.7666679780000004,
+      "totalSeconds": 1.1695296610000006
+    },
+    {
+      "position": 7,
+      "top": 198,
+      "logitsSha256": "6fb34327cac9faa80bf53c06306c24451f2cf3182e06524ec661eec6ab8dae08",
+      "firstSeconds": 0.36075619600000025,
+      "secondSeconds": 0.7581222909999997,
+      "roundTripSeconds": 0.8311178820000005,
+      "totalSeconds": 1.1918815329999997
+    },
+    {
+      "position": 8,
+      "top": 198,
+      "logitsSha256": "8a68781fe77d034607756027e85e7f34915f2c13492d0a8065489f83b546282f",
+      "firstSeconds": 0.3662993630000001,
+      "secondSeconds": 0.9778505000000005,
+      "roundTripSeconds": 0.993317004999999,
+      "totalSeconds": 1.3596244239999997
+    },
+    {
+      "position": 9,
+      "top": 198,
+      "logitsSha256": "a119ab3d391d7c793f6bd350d6d6199c07c121bf25009d8d81d28f0c485cecea",
+      "firstSeconds": 0.36994001100000057,
+      "secondSeconds": 0.9451620840000015,
+      "roundTripSeconds": 0.9615479450000003,
+      "totalSeconds": 1.3314978940000002
+    },
+    {
+      "position": 10,
+      "top": 198,
+      "logitsSha256": "0ac8e3e0c1fc5bea9b2598f04e5c68a544f996c91c17c854838ae11c6eda4ecf",
+      "firstSeconds": 0.3780329600000005,
+      "secondSeconds": 0.8771178749999999,
+      "roundTripSeconds": 0.8926085370000001,
+      "totalSeconds": 1.2706479490000002
+    },
+    {
+      "position": 11,
+      "top": 82,
+      "logitsSha256": "a02b0186d8fa36018da071f88f8d84252c71a512e0de3485e7ccd33a55224ac2",
+      "firstSeconds": 0.3669305220000006,
+      "secondSeconds": 0.955226333999999,
+      "roundTripSeconds": 0.9836802770000013,
+      "totalSeconds": 1.3506178519999994
+    },
+    {
+      "position": 12,
+      "top": 198,
+      "logitsSha256": "61e88bb5cd64d4f551debe5928a63631bf1a2782978da1d0d1b0beaec2c7d131",
+      "firstSeconds": 0.37599015400000096,
+      "secondSeconds": 0.8068541670000013,
+      "roundTripSeconds": 0.9083402979999992,
+      "totalSeconds": 1.284336894
+    },
+    {
+      "position": 13,
+      "top": 10492,
+      "logitsSha256": "57a23d20ecb2e6c74dc14a51e79bbbf7f6fff2fa6184d57699478d580d350ebf",
+      "firstSeconds": 0.37352222500000243,
+      "secondSeconds": 0.852705750000001,
+      "roundTripSeconds": 0.8998506820000002,
+      "totalSeconds": 1.2733801810000023
+    },
+    {
+      "position": 14,
+      "top": 248069,
+      "logitsSha256": "9af95705b051d640d328432b91c14c902e5abb1059c018ea88b5f0f38bfc932b",
+      "firstSeconds": 0.3619280650000001,
+      "secondSeconds": 0.8931030409999985,
+      "roundTripSeconds": 0.907899218999999,
+      "totalSeconds": 1.2698346079999974
+    },
+    {
+      "position": 15,
+      "top": 248069,
+      "logitsSha256": "2bf6ef45aa3b617520d3e2508ec84636fc94bf3478cf7b49fcba14191d7e7e31",
+      "firstSeconds": 0.3723789460000007,
+      "secondSeconds": 0.7649228750000002,
+      "roundTripSeconds": 0.7808118049999976,
+      "totalSeconds": 1.1531971630000006
+    },
+    {
+      "position": 16,
+      "top": 6065,
+      "logitsSha256": "b60ba0ec626e8f6ff3d2577ca4d78363aa3adb26b75678c6e88cdbcf5d92e298",
+      "firstSeconds": 0.36809886099999856,
+      "secondSeconds": 0.7556867920000004,
+      "roundTripSeconds": 0.7987256019999986,
+      "totalSeconds": 1.1668332190000001
+    },
+    {
+      "position": 17,
+      "top": 424,
+      "logitsSha256": "b0b4de7730f59e0be46d3015a430c2a5467e2339ddaca57c09137b50e1d670d7",
+      "firstSeconds": 0.3908500779999995,
+      "secondSeconds": 0.7853690410000017,
+      "roundTripSeconds": 0.8666578910000026,
+      "totalSeconds": 1.257515413000001
+    },
+    {
+      "position": 18,
+      "top": 310,
+      "logitsSha256": "e7553cbefbe666a9290628c8ebbf2902dcd5ed8e5046e606b58a97489a71333d",
+      "firstSeconds": 0.3826203170000008,
+      "secondSeconds": 0.8841072090000016,
+      "roundTripSeconds": 0.895430472,
+      "totalSeconds": 1.2780575419999987
+    },
+    {
+      "position": 19,
+      "top": 220,
+      "logitsSha256": "9d0287a08f219f1f42519cbcd35dc56f817acc2f11d324a04bf418d2975576f8",
+      "firstSeconds": 0.3823378290000001,
+      "secondSeconds": 0.9311759579999999,
+      "roundTripSeconds": 0.9429186219999974,
+      "totalSeconds": 1.3252649179999971
+    },
+    {
+      "position": 20,
+      "top": 3299,
+      "logitsSha256": "c0e23d8496b84cda4db586569efcbc9ed4ffd6737737d9f95f517ba22645fb5e",
+      "firstSeconds": 0.37588640200000006,
+      "secondSeconds": 0.9715564589999994,
+      "roundTripSeconds": 0.9945695300000007,
+      "totalSeconds": 1.370463606000001
+    },
+    {
+      "position": 21,
+      "top": 11316,
+      "logitsSha256": "2b9398be9a9f7910bc140d52eb8c2a6cd9d77a6705f77ea7ee58f8d1f8d36cae",
+      "firstSeconds": 0.3756562229999981,
+      "secondSeconds": 0.7523111669999999,
+      "roundTripSeconds": 0.839047126999998,
+      "totalSeconds": 1.214709952000001
+    },
+    {
+      "position": 22,
+      "top": 13,
+      "logitsSha256": "3c519504687495c2d769953e0888255d0c7ca7fa99a8d829ea7080504a04ff51",
+      "firstSeconds": 0.37428063499999914,
+      "secondSeconds": 0.9068899579999997,
+      "roundTripSeconds": 0.9224729340000013,
+      "totalSeconds": 1.2967630270000008
+    },
+    {
+      "position": 23,
+      "top": 198,
+      "logitsSha256": "3384b0157fd1dbfbe0b40bebd14a02ae261ead4143f042c006500082ee3b26f6",
+      "firstSeconds": 0.3830404219999982,
+      "secondSeconds": 0.9868456659999975,
+      "roundTripSeconds": 1.003106154000001,
+      "totalSeconds": 1.386154211000001
+    },
+    {
+      "position": 24,
+      "top": 248044,
+      "logitsSha256": "e50151ced1f2f4b32d546bd329d5302e68976ddd1262fda1db590a254022a7a2",
+      "firstSeconds": 0.37003938199999903,
+      "secondSeconds": 0.797895749999996,
+      "roundTripSeconds": 0.809164420000001,
+      "totalSeconds": 1.1792103449999995
+    },
+    {
+      "position": 25,
+      "top": 248044,
+      "logitsSha256": "1bbcae7895338d92bbb5218b69563c7a2794cb3f4d14a0a15e1b91ad626c4abc",
+      "firstSeconds": 0.3755416030000015,
+      "secondSeconds": 1.0201089159999974,
+      "roundTripSeconds": 1.0478163619999978,
+      "totalSeconds": 1.4233641359999964
+    },
+    {
+      "position": 26,
+      "top": 248044,
+      "logitsSha256": "37285032935521aea6b5d3bfc1e269b1042a348662c1641a26f10fe998a3a736",
+      "firstSeconds": 0.3721632489999975,
+      "secondSeconds": 0.9859774160000015,
+      "roundTripSeconds": 1.028960543999994,
+      "totalSeconds": 1.4011307469999956
+    },
+    {
+      "position": 27,
+      "top": 9,
+      "logitsSha256": "72b724f3ab0861185346bf481dbe41b386011b41998a129c30263a8c1f45c39e",
+      "firstSeconds": 0.37441212899999665,
+      "secondSeconds": 0.8780223330000008,
+      "roundTripSeconds": 0.9494019689999986,
+      "totalSeconds": 1.3238211509999964
+    },
+    {
+      "position": 28,
+      "top": 248068,
+      "logitsSha256": "b010692feb02cc48da742eeacd2117df781de277cc7be32d6a24c74bf775164f",
+      "firstSeconds": 0.36842839899999674,
+      "secondSeconds": 0.7936591249999984,
+      "roundTripSeconds": 0.8786873059999998,
+      "totalSeconds": 1.2471228479999992
+    },
+    {
+      "position": 29,
+      "top": 248069,
+      "logitsSha256": "c5831060ae012393fb2564232e077d60aeb567c94bddd35a00367cb30e42bfd3",
+      "firstSeconds": 0.38107862500000195,
+      "secondSeconds": 0.9220371669999949,
+      "roundTripSeconds": 0.9322305839999971,
+      "totalSeconds": 1.3133165320000044
+    },
+    {
+      "position": 30,
+      "top": 9419,
+      "logitsSha256": "f978d530771ab07fc5ae70c3171a328a2efe1ea1408aadc76b5ff5ead285b26a",
+      "firstSeconds": 0.3697222990000009,
+      "secondSeconds": 0.9196324999999997,
+      "roundTripSeconds": 0.9346553550000026,
+      "totalSeconds": 1.3043856989999987
+    },
+    {
+      "position": 31,
+      "top": 0,
+      "logitsSha256": "d64646313df62a8157933a9e88f1192a6787085497df6713364e3c43e5f04ba1",
+      "firstSeconds": 0.38262049999999725,
+      "secondSeconds": 0.9685468330000003,
+      "roundTripSeconds": 1.030631362,
+      "totalSeconds": 1.4132584849999985
+    },
+    {
+      "position": 32,
+      "top": 2500,
+      "logitsSha256": "ccc4f55e767be274c840e7ba115a122caadf5e1de0fbcf55cab1d47365c0311c",
+      "firstSeconds": 0.37194218499999987,
+      "secondSeconds": 0.8362821670000048,
+      "roundTripSeconds": 0.8485262090000033,
+      "totalSeconds": 1.2204770900000004
+    },
+    {
+      "position": 33,
+      "top": 628,
+      "logitsSha256": "cc2484cf462891449406a606431f5abae3dc6d77cde1e72ec9d7aef9d285217b",
+      "firstSeconds": 0.3779978439999977,
+      "secondSeconds": 0.896710874999997,
+      "roundTripSeconds": 0.9126891139999934,
+      "totalSeconds": 1.2906946119999994
+    },
+    {
+      "position": 34,
+      "top": 353,
+      "logitsSha256": "b1c97354b66cc8715a35ebd533f2481b847e7ffc1221fced029a6fecd56f10ea",
+      "firstSeconds": 0.36935254200000056,
+      "secondSeconds": 0.9935315829999963,
+      "roundTripSeconds": 1.0708538800000025,
+      "totalSeconds": 1.440213444000001
+    },
+    {
+      "position": 35,
+      "top": 1438,
+      "logitsSha256": "f2ff20cf2aede44842a11b7b663d879e6c5e1b80730ec512a1bb2ab0d9c322fb",
+      "firstSeconds": 0.37075841099999524,
+      "secondSeconds": 0.9352509590000045,
+      "roundTripSeconds": 1.0043354359999939,
+      "totalSeconds": 1.3751014119999962
+    },
+    {
+      "position": 36,
+      "top": 488,
+      "logitsSha256": "6f4489c41cc79c905576052bc6f497304e1a740dadb595c3d5d8e182636dffdc",
+      "firstSeconds": 0.3748957210000008,
+      "secondSeconds": 0.9496807079999998,
+      "roundTripSeconds": 0.9703057310000004,
+      "totalSeconds": 1.3452079539999977
+    },
+    {
+      "position": 37,
+      "top": 3242,
+      "logitsSha256": "8e9efd2e93c84e87f31d0f48b5383736852b66ab3be40868a3ff7a6b762fcba2",
+      "firstSeconds": 0.36594140100000366,
+      "secondSeconds": 0.9631233340000035,
+      "roundTripSeconds": 0.9753440839999966,
+      "totalSeconds": 1.341292598
+    }
+  ],
+  "peakBytes": 2401318176,
+  "pleBytesRead": 39744,
+  "completionSeconds": 50.1908940530011,
+  "text": "Hello! How can I help you today",
+  "arm": "reference",
+  "repetition": 1,
+  "sshWallSeconds": 50.5047120420204,
+  "rxErrorsBefore": 0,
+  "rxErrorsAfter": 0
+}

@@ -1,0 +1,286 @@
+[
+  {
+    "split": 16,
+    "generated": [
+      9419,
+      0,
+      2500,
+      628,
+      353,
+      1438,
+      488,
+      3242
+    ],
+    "steps": [
+      {
+        "step": 0,
+        "maxAbs": 1.5497207641601562e-05,
+        "relativeL2": 1.1944990368023095e-06,
+        "referenceTop": 9419,
+        "candidateTop": 9419
+      },
+      {
+        "step": 1,
+        "maxAbs": 9.5367431640625e-06,
+        "relativeL2": 5.492493253821138e-07,
+        "referenceTop": 0,
+        "candidateTop": 0
+      },
+      {
+        "step": 2,
+        "maxAbs": 9.059906005859375e-06,
+        "relativeL2": 5.628883414200867e-07,
+        "referenceTop": 2500,
+        "candidateTop": 2500
+      },
+      {
+        "step": 3,
+        "maxAbs": 9.5367431640625e-06,
+        "relativeL2": 4.901571970088964e-07,
+        "referenceTop": 628,
+        "candidateTop": 628
+      },
+      {
+        "step": 4,
+        "maxAbs": 6.9141387939453125e-06,
+        "relativeL2": 3.965796516947626e-07,
+        "referenceTop": 353,
+        "candidateTop": 353
+      },
+      {
+        "step": 5,
+        "maxAbs": 6.67572021484375e-06,
+        "relativeL2": 3.902341729364306e-07,
+        "referenceTop": 1438,
+        "candidateTop": 1438
+      },
+      {
+        "step": 6,
+        "maxAbs": 6.198883056640625e-06,
+        "relativeL2": 3.6735641071227776e-07,
+        "referenceTop": 488,
+        "candidateTop": 488
+      },
+      {
+        "step": 7,
+        "maxAbs": 5.9604644775390625e-06,
+        "relativeL2": 5.121405884015179e-07,
+        "referenceTop": 3242,
+        "candidateTop": 3242
+      }
+    ]
+  },
+  {
+    "split": 20,
+    "generated": [
+      9419,
+      0,
+      2500,
+      628,
+      353,
+      1438,
+      488,
+      3242
+    ],
+    "steps": [
+      {
+        "step": 0,
+        "maxAbs": 0.0,
+        "relativeL2": 0.0,
+        "referenceTop": 9419,
+        "candidateTop": 9419
+      },
+      {
+        "step": 1,
+        "maxAbs": 0.0,
+        "relativeL2": 0.0,
+        "referenceTop": 0,
+        "candidateTop": 0
+      },
+      {
+        "step": 2,
+        "maxAbs": 0.0,
+        "relativeL2": 0.0,
+        "referenceTop": 2500,
+        "candidateTop": 2500
+      },
+      {
+        "step": 3,
+        "maxAbs": 0.0,
+        "relativeL2": 0.0,
+        "referenceTop": 628,
+        "candidateTop": 628
+      },
+      {
+        "step": 4,
+        "maxAbs": 0.0,
+        "relativeL2": 0.0,
+        "referenceTop": 353,
+        "candidateTop": 353
+      },
+      {
+        "step": 5,
+        "maxAbs": 0.0,
+        "relativeL2": 0.0,
+        "referenceTop": 1438,
+        "candidateTop": 1438
+      },
+      {
+        "step": 6,
+        "maxAbs": 0.0,
+        "relativeL2": 0.0,
+        "referenceTop": 488,
+        "candidateTop": 488
+      },
+      {
+        "step": 7,
+        "maxAbs": 0.0,
+        "relativeL2": 0.0,
+        "referenceTop": 3242,
+        "candidateTop": 3242
+      }
+    ]
+  },
+  {
+    "split": 24,
+    "generated": [
+      9419,
+      0,
+      2500,
+      628,
+      353,
+      1438,
+      488,
+      3242
+    ],
+    "steps": [
+      {
+        "step": 0,
+        "maxAbs": 1.430511474609375e-05,
+        "relativeL2": 8.982656434188308e-07,
+        "referenceTop": 9419,
+        "candidateTop": 9419
+      },
+      {
+        "step": 1,
+        "maxAbs": 7.62939453125e-06,
+        "relativeL2": 4.887255953994547e-07,
+        "referenceTop": 0,
+        "candidateTop": 0
+      },
+      {
+        "step": 2,
+        "maxAbs": 7.510185241699219e-06,
+        "relativeL2": 4.976230234691269e-07,
+        "referenceTop": 2500,
+        "candidateTop": 2500
+      },
+      {
+        "step": 3,
+        "maxAbs": 7.3909759521484375e-06,
+        "relativeL2": 4.6242793624876936e-07,
+        "referenceTop": 628,
+        "candidateTop": 628
+      },
+      {
+        "step": 4,
+        "maxAbs": 6.198883056640625e-06,
+        "relativeL2": 3.6725805858681216e-07,
+        "referenceTop": 353,
+        "candidateTop": 353
+      },
+      {
+        "step": 5,
+        "maxAbs": 9.5367431640625e-06,
+        "relativeL2": 3.9381616842217116e-07,
+        "referenceTop": 1438,
+        "candidateTop": 1438
+      },
+      {
+        "step": 6,
+        "maxAbs": 6.198883056640625e-06,
+        "relativeL2": 3.401706858603036e-07,
+        "referenceTop": 488,
+        "candidateTop": 488
+      },
+      {
+        "step": 7,
+        "maxAbs": 5.304813385009766e-06,
+        "relativeL2": 3.6182367399476357e-07,
+        "referenceTop": 3242,
+        "candidateTop": 3242
+      }
+    ]
+  },
+  {
+    "split": 28,
+    "generated": [
+      9419,
+      0,
+      2500,
+      628,
+      353,
+      1438,
+      488,
+      3242
+    ],
+    "steps": [
+      {
+        "step": 0,
+        "maxAbs": 1.2874603271484375e-05,
+        "relativeL2": 1.0386527757504716e-06,
+        "referenceTop": 9419,
+        "candidateTop": 9419
+      },
+      {
+        "step": 1,
+        "maxAbs": 9.5367431640625e-06,
+        "relativeL2": 5.143596536874091e-07,
+        "referenceTop": 0,
+        "candidateTop": 0
+      },
+      {
+        "step": 2,
+        "maxAbs": 7.62939453125e-06,
+        "relativeL2": 4.745105840606168e-07,
+        "referenceTop": 2500,
+        "candidateTop": 2500
+      },
+      {
+        "step": 3,
+        "maxAbs": 6.67572021484375e-06,
+        "relativeL2": 4.1618411276437693e-07,
+        "referenceTop": 628,
+        "candidateTop": 628
+      },
+      {
+        "step": 4,
+        "maxAbs": 7.152557373046875e-06,
+        "relativeL2": 3.8844090980165487e-07,
+        "referenceTop": 353,
+        "candidateTop": 353
+      },
+      {
+        "step": 5,
+        "maxAbs": 6.67572021484375e-06,
+        "relativeL2": 3.651578610463986e-07,
+        "referenceTop": 1438,
+        "candidateTop": 1438
+      },
+      {
+        "step": 6,
+        "maxAbs": 5.543231964111328e-06,
+        "relativeL2": 3.1038989103394415e-07,
+        "referenceTop": 488,
+        "candidateTop": 488
+      },
+      {
+        "step": 7,
+        "maxAbs": 5.7220458984375e-06,
+        "relativeL2": 3.480563611699738e-07,
+        "referenceTop": 3242,
+        "candidateTop": 3242
+      }
+    ]
+  }
+]

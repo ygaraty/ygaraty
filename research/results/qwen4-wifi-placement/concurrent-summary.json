@@ -1,0 +1,72 @@
+[
+  {
+    "split": 24,
+    "trials": [
+      {
+        "pairCompletionSeconds": 38.96819140500156,
+        "completionTokensPerSecond": 0.41059129056593585,
+        "perChatCompletionSeconds": [
+          38.780775346000155,
+          38.78981290000229
+        ],
+        "perChatDecodeTokensPerSecond": [
+          1.0325651693826348,
+          1.030514531187137
+        ],
+        "minimumM5FreePercent": 36,
+        "sumLinuxPeakMiB": 5077.050109863281,
+        "sumM5PeakMiB": 5103.854064941406
+      },
+      {
+        "pairCompletionSeconds": 39.56119104500249,
+        "completionTokensPerSecond": 0.404436761820425,
+        "perChatCompletionSeconds": [
+          39.362069260998396,
+          39.34616898600143
+        ],
+        "perChatDecodeTokensPerSecond": [
+          1.0120117993636304,
+          1.0119036754678423
+        ],
+        "minimumM5FreePercent": 36,
+        "sumLinuxPeakMiB": 5077.050109863281,
+        "sumM5PeakMiB": 5103.854064941406
+      }
+    ]
+  },
+  {
+    "split": 28,
+    "trials": [
+      {
+        "pairCompletionSeconds": 36.862726790001034,
+        "completionTokensPerSecond": 0.4340427687606653,
+        "perChatCompletionSeconds": [
+          36.64557329700256,
+          36.58497816199815
+        ],
+        "perChatDecodeTokensPerSecond": [
+          1.0854627008910602,
+          1.0898544133162087
+        ],
+        "minimumM5FreePercent": 38,
+        "sumLinuxPeakMiB": 5573.949279785156,
+        "sumM5PeakMiB": 4606.954895019531
+      },
+      {
+        "pairCompletionSeconds": 36.357441944997845,
+        "completionTokensPerSecond": 0.44007496523559253,
+        "perChatCompletionSeconds": [
+          36.19606577800005,
+          36.1459524239981
+        ],
+        "perChatDecodeTokensPerSecond": [
+          1.1364126797655902,
+          1.1384622356958451
+        ],
+        "minimumM5FreePercent": 37,
+        "sumLinuxPeakMiB": 5573.949279785156,
+        "sumM5PeakMiB": 4606.954895019531
+      }
+    ]
+  }
+]

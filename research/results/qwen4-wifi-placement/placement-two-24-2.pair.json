@@ -1,0 +1,10 @@
+{
+  "pairCompletionSeconds": 39.56119104500249,
+  "startOffsetsSeconds": [
+    0.0002979790006065741,
+    0.0005596800001512747
+  ],
+  "split": 24,
+  "repetition": 2,
+  "minimumM5FreePercent": 36
+}

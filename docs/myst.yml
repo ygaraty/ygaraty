@@ -18,6 +18,7 @@ project:
         - file: commands.md
         - file: advanced.md
         - file: kyse.md
+        - file: qwen4.md
         - file: model-bundles.md
         - file: turn.md
         - file: troubleshooting.md
