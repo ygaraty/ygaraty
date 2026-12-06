@@ -16,7 +16,7 @@ Starting from the previous [performance development baseline](qwen4-performance-
 | 4. Native `Q4_0` MTP head + `PAIR.Q4_0` + `VT=2` verify | 16 / 24 | 1 chat (greedy, 64 tok) | **12.94–13.03 tok/s** (+52%) | 8.9 ms/draft, 88% draft-1 acceptance, **100% exact 64-token greedy parity** |
 | 5. FP16 KV + 32K QSA sparse attention + `ygaraty launch` | 16 / 24 | 1 chat, 32K context | **11.54 tok/s** (short) / **10.05 tok/s** (3,579-tok needle) | Ready in 24.3 s; exact `'BLUE-FALCON-7429'` needle recall; M5 pressure 1 (1.74 GiB RSS), Linux 2.91 GiB RSS |
 
-Structured results and a reproducible benchmark script live in [summary.json](results/qwen4-hybrid-moe-mtp-32k/summary.json) and [bench_qwen4.py](results/qwen4-hybrid-moe-mtp-32k/bench_qwen4.py).
+Raw JSON run logs and the reproducible OpenAI API benchmark script are archived in `mess-ledger/public-qwen4-benchmarks-2026-12-06/`.
 
 ---
 
@@ -77,9 +77,9 @@ Live verification of `ygaraty launch qwen4-35B-A3B` on M5 + Linux over Wi-Fi:
    ygaraty launch qwen4-35B-A3B --gguf /path/to/Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf
    ```
 2. Connect Linux as `--slot 0` and Apple M5 as `--slot 1` using the printed contributor invitation URL (`ygaraty contribute --runtime native ...`).
-3. Run the benchmark script against the OpenAI-compatible API:
+3. Run the benchmark script (archived in `mess-ledger/public-qwen4-benchmarks-2026-12-06/results/qwen4-hybrid-moe-mtp-32k/bench_qwen4.py`) against the OpenAI-compatible API:
    ```bash
-   python3 research/results/qwen4-hybrid-moe-mtp-32k/bench_qwen4.py \
+   python3 bench_qwen4.py \
      --base-url http://<host>:<port>/v1 \
      --api-key <owner-key> \
      --mode all

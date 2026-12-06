@@ -1392,9 +1392,9 @@ class Qwen4(Family):
     """Keep the new architecture separate from the Qwen3.5 DeltaNet path."""
 
     def check(self, config, header):
-        return [finding("error", "Qwen4 uses the experimental text-only native WebGPU path: "
-                        "ygaraty qwen4 --help. Normal launch bundles and browser "
-                        "contributors are not supported for this family yet.")]
+        return [finding("error", "Qwen4 uses native WebGPU contributors: "
+                        "run 'ygaraty launch qwen4-35B-A3B'. Browser launch "
+                        "bundles are not supported for this family yet.")]
 
 
 FAMILIES = {
@@ -1455,8 +1455,8 @@ def load_model(gguf, config_path, *, tensor_only=False):
     name = detect(config).name
     if name == "qwen4":
         raise ValueError(
-            "Qwen4 requires the experimental native WebGPU command "
-            "(ygaraty qwen4 --help), not the normal launch bundle loader."
+            "Qwen4 uses native WebGPU contributors ('ygaraty launch qwen4-35B-A3B'), "
+            "not the browser launch bundle loader."
         )
     if name == "inkling2":
         raise ValueError(
