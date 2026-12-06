@@ -56,6 +56,12 @@ def connection_details(args):
         from .lan import certificate_pin
 
         invitation["tls-spki"] = certificate_pin(tls[0])
+    if getattr(args, "native_qwen4", False):
+        return {
+            "contribute": origin + "/qwen4#" + urlencode(dict(family="qwen4", key=contributor)),
+            "chat": origin + "/chat#" + urlencode({"key": owner}),
+            "api": origin + "/v1",
+        }
     return {
         "contribute": origin + "/#" + urlencode(invitation),
         "session": origin + "/#" + urlencode({"owner": owner}),
@@ -309,6 +315,11 @@ def add_parser(commands):
         help="Cache and keys (default: runs/MODEL/N-workers)",
     )
     parser.add_argument(
+        "model_pos",
+        nargs="?",
+        help="Optional positional model name, e.g. qwen4-35B-A3B",
+    )
+    parser.add_argument(
         "--model",
         "--model-id",
         help="Model: a name from 'ygaraty models list' (downloads its public "
@@ -444,6 +455,14 @@ def require_model_and_workers(args, workers_dest):
 
 
 def run(args):
+    if getattr(args, "model_pos", None) and not args.model:
+        args.model = args.model_pos
+    if (
+        getattr(args, "model", None)
+        and args.model.lower() in {"qwen4", "qwen4-35b-a3b"}
+        and args.contributors is None
+    ):
+        args.contributors = 2
     # As given (flags and config file), before preparation fills in paths
     # and defaults: what --save-config writes.
     args.given = dict(vars(args))
@@ -467,6 +486,10 @@ def _run(args, quiet_json=False):
     from .bundles import inspect_checkpoint, validate_bundle
     from .cli import ensure_keys, serve
     from .networking import resolve_network
+
+    if args.model.lower() in {"qwen4", "qwen4-35b-a3b"} and not (args.bundle or args.bundle_url):
+        from ..native.qwen4_launch import run
+        return run(args)
 
     route, turn_config = resolve_network(
         args,

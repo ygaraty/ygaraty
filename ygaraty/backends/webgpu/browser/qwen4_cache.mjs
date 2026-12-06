@@ -1,7 +1,7 @@
-/** Byte-bounded LRU. New buffers are admitted only after their first submission.
- * Evicting while assembling an expert's gate/up/down operands could destroy an
- * operand before it is submitted. pending buffers are temporary working memory,
- * additional to the retained cache budget; submitted work owns its GPU lifetime.
+/** Byte-bounded logical LRU with submission-safe buffer lifetimes.
+ * Admission can advance after each encoded expert, preserving cache decisions
+ * across batch sizes. Evicted and oversized buffers stay alive until submission.
+ * Pending/retired buffers are temporary memory beyond the retained cache budget.
  */
 export class ExpertCache {
     limit;
@@ -9,6 +9,9 @@ export class ExpertCache {
     entries = new Map();
     pending = [];
     bytes = 0;
+    retired = [];
+    deferredBytes = 0;
+    peakDeferredBytes = 0;
     peak = 0;
     hits = 0;
     misses = 0;
@@ -36,11 +39,13 @@ export class ExpertCache {
         this.uploaded += value.buffer.size;
         this.pending.push([key, value]);
     }
-    submitted() {
+    // Advance the logical LRU after encoding each expert, but retain evicted
+    // buffers until all commands referencing them have been submitted.
+    admit() {
         for (const [key, value] of this.pending) {
             const size = value.buffer.size;
             if (size > this.limit) {
-                this.release(value.buffer);
+                this.retire(value.buffer);
                 continue;
             }
             while (this.bytes + size > this.limit) {
@@ -48,13 +53,25 @@ export class ExpertCache {
                 this.entries.delete(oldKey);
                 this.bytes -= old.buffer.size;
                 this.evictions++;
-                this.release(old.buffer);
+                this.retire(old.buffer);
             }
             this.entries.set(key, value);
             this.bytes += size;
             this.peak = Math.max(this.peak, this.bytes);
         }
         this.pending = [];
+    }
+    retire(buffer) {
+        this.retired.push(buffer);
+        this.deferredBytes += buffer.size;
+        this.peakDeferredBytes = Math.max(this.peakDeferredBytes, this.deferredBytes);
+    }
+    submitted() {
+        this.admit();
+        for (const buffer of this.retired)
+            this.release(buffer);
+        this.retired = [];
+        this.deferredBytes = 0;
     }
     snapshot() {
         return {
@@ -65,6 +82,8 @@ export class ExpertCache {
             misses: this.misses,
             evictions: this.evictions,
             uploadedBytes: this.uploaded,
+            deferredBytes: this.deferredBytes,
+            peakDeferredBytes: this.peakDeferredBytes,
         };
     }
     clear() {
@@ -72,6 +91,10 @@ export class ExpertCache {
             this.release(value.buffer);
         for (const [, value] of this.pending)
             this.release(value.buffer);
+        for (const buffer of this.retired)
+            this.release(buffer);
+        this.retired = [];
+        this.deferredBytes = 0;
         this.entries.clear();
         this.pending = [];
         this.bytes = 0;

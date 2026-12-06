@@ -1,0 +1,142 @@
+"""Join Qwen4 sessions using verified local weights and C/wgpu."""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from .qwen4_session import model_identity
+
+
+def invitation(value):
+    url = urlsplit(value)
+    fragment = parse_qs(url.fragment)
+    if (
+        url.scheme != "https"
+        or not url.hostname
+        or url.username
+        or url.password
+        or url.query
+        or url.path != "/qwen4"
+        or fragment.get("family") != ["qwen4"]
+        or len(fragment.get("key", [])) != 1
+        or len(fragment["key"][0]) < 32
+    ):
+        raise ValueError("Expected an HTTPS Qwen4 contributor invitation")
+    return url._replace(fragment="", path="").geturl(), fragment["key"][0]
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("url")
+    p.add_argument("--gguf", type=Path, required=True)
+    p.add_argument("--cpu-expert-layer-batch", action="store_true")
+    p.add_argument("--cpu-expert-library", type=Path)
+    p.add_argument("--cpu-expert-threads", type=int, choices=range(1, 65), metavar="N")
+    p.add_argument("--native-library", type=Path, required=True)
+    p.add_argument(
+        "--profile-host",
+        action="store_true",
+        help="Print host timing counters per token",
+    )
+    p.add_argument(
+        "--tensor-io",
+        choices=("auto", "async", "sync"),
+        default="auto",
+        help="Local tensor reads; auto uses sync with C/wgpu",
+    )
+    p.add_argument(
+        "--moe-batch-size",
+        type=int,
+        choices=(1, 2, 4, 8),
+        default=1,
+        help="Selected experts per GPU submission",
+    )
+    p.add_argument("--slot", type=int, default=0)
+    p.add_argument("--expert-cache-mib", type=int, default=1024)
+    p.add_argument(
+        "--kernels", choices=("reference", "fast-q8"), default="fast-q8"
+    )
+    args = p.parse_args(argv)
+    if args.cpu_expert_layer_batch and not args.cpu_expert_library:
+        p.error("--cpu-expert-layer-batch requires --cpu-expert-library")
+    if args.cpu_expert_threads is not None and not args.cpu_expert_library:
+        p.error("--cpu-expert-threads requires --cpu-expert-library")
+    url, key = invitation(args.url)
+    if (
+        not args.native_library.is_file()
+        or (args.cpu_expert_library and not args.cpu_expert_library.is_file())
+        or not 0 <= args.expert_cache_mib <= 65536
+        or args.slot not in (0, 1)
+    ):
+        p.error("Invalid native library, expert cache or slot")
+    deno = shutil.which("deno")
+    if not deno:
+        p.error("Deno 2 is required for Qwen4 host scheduling")
+    from ..webgpu.checkpoints.qwen4_gguf import Model
+
+    with Model(args.gguf) as model:
+        manifest = model.manifest()
+    print("Verifying local Qwen4 shards…", flush=True)
+    identity = model_identity(manifest)
+    with tempfile.TemporaryDirectory(
+        prefix="ygaraty-qwen4-contributor-"
+    ) as temporary:
+        root = Path(temporary)
+        manifest_file = root / "manifest.json"
+        manifest_file.write_text(json.dumps(manifest))
+        config = root / "contributor.json"
+        config.write_text(
+            json.dumps(
+                dict(
+                    url=url,
+                    key=key,
+                    identity=identity,
+                    slot=args.slot,
+                    manifest=str(manifest_file),
+                    cpuExpertLayerBatch=args.cpu_expert_layer_batch,
+                    cpuExpertThreads=args.cpu_expert_threads or 4,
+                    cpuExpertLibrary=str(args.cpu_expert_library.resolve()) if args.cpu_expert_library else None,
+                    nativeLibrary=str(args.native_library.resolve()),
+                    expertCacheBytes=args.expert_cache_mib * 2**20,
+                    kernels=args.kernels,
+                    profileHost=args.profile_host,
+                    tensorIO=args.tensor_io,
+                    moeBatchSize=args.moe_batch_size,
+                )
+            )
+        )
+        config.chmod(0o600)
+        script = (
+            Path(__file__).parents[1] / "webgpu/browser/qwen4_contributor.ts"
+        )
+        host = urlsplit(url)
+        hostname = (
+            f"[{host.hostname}]" if ":" in host.hostname else host.hostname
+        )
+        libraries = [args.native_library.resolve()]
+        if args.cpu_expert_library:
+            libraries.append(args.cpu_expert_library.resolve())
+        command = [
+            deno,
+            "run",
+            "--unstable-webgpu",
+            "--allow-read",
+            f"--allow-net={hostname}:{host.port or 443}",
+            "--allow-ffi=" + ",".join(map(str, libraries)),
+        ]
+        certificate = os.getenv("YGARATY_LAN_CERT")
+        if certificate:
+            ca = Path(certificate).resolve()
+            if not ca.is_file():
+                p.error("YGARATY_LAN_CERT must name an existing certificate")
+            command.append(f"--cert={ca}")
+        return subprocess.call([*command, str(script), str(config)])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

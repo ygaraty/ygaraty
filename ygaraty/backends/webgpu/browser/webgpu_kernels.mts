@@ -26,6 +26,8 @@ export interface MatmulOptions {
   accumulate?: boolean; rows?: number; rowBase?: number;
 }
 export interface NormOptions {
+  /** Weight offset per group, in floats. Zero shares one scale vector. */
+  weightGroupStride?: number;
   size: number; groups?: number; inStride?: number; inGroup?: number;
   inOffset?: number; outStride?: number; outGroup?: number; outOffset?: number;
   gate?: BufferBinding | null; gateStride?: number; gateGroup?: number;
@@ -219,6 +221,20 @@ const matmulShader = wgslMemo(matmulShaderSource);  // WS-33: one source string 
 // the scales and the units' first elements el, eh; `word` (given i in 0..7)
 // decodes elements el+4i..+3 into `lo` and eh+4i..+3 into `hi`.
 export const PAIR = {
+  Q4_0: {
+    block: 144,
+    setup: `
+      let qa = b + 36u * g;
+      let sl = half_at(qa); let sh = half_at(qa + 18u);
+      let qo = qa + 2u; let ho = qa + 20u;
+      let el = 64u * g; let eh = el + 32u;`,
+    word: `
+      let bi = i & 3u; let shft = (i >> 2u) * 4u;
+      let lv = (bytes4(word_at(qo + 4u * bi)) >> vec4<u32>(shft)) & vec4<u32>(15u);
+      let hv = (bytes4(word_at(ho + 4u * bi)) >> vec4<u32>(shft)) & vec4<u32>(15u);
+      let lo = sl * (vec4<f32>(lv) - 8.0);
+      let hi = sh * (vec4<f32>(hv) - 8.0);`,
+  },
   // WS-46: Q8_0 in the same shape: a 256-element "block" is 8 Q8_0 blocks of 34 bytes (f16 scale, 32 int8);
   // pair g is Q8_0 blocks 2g (elements el..el+31) and 2g+1 (eh..eh+31).
   Q8_0: {
@@ -318,7 +334,7 @@ export const PAIR = {
 export type FastKind = keyof typeof PAIR;
 const FAST = new Set(Object.keys(PAIR));
 export function fastKind(kind: PackedKind): FastKind {
-  if (kind === "Q4_K" || kind === "Q5_K" || kind === "Q6_K" || kind === "Q8_0" || kind === "Q4_KR" || kind === "Q5_KR" || kind === "Q6_KR") return kind;
+  if (kind === "Q4_0" || kind === "Q4_K" || kind === "Q5_K" || kind === "Q6_K" || kind === "Q8_0" || kind === "Q4_KR" || kind === "Q5_KR" || kind === "Q6_KR") return kind;
   throw new Error(`No vectorized decoder for ${kind}`);
 }
 
@@ -724,7 +740,7 @@ const NORM = /* wgsl */ `
 struct P { size: u32, groups: u32, in_stride: u32, in_group: u32,
            out_stride: u32, out_group: u32, gate_stride: u32, gate_group: u32,
            in_offset: u32, out_offset: u32, gate_offset: u32, use_gate: u32,
-           eps: f32, p0: u32, p1: u32, p2: u32 };
+           eps: f32, weight_group_stride: u32, p1: u32, p2: u32 };
 @group(0) @binding(0) var<storage, read> x: array<f32>;
 @group(0) @binding(1) var<storage, read> wt: array<f32>;
 @group(0) @binding(2) var<storage, read> gate: array<f32>;
@@ -747,7 +763,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: 
   let yi = t * p.out_stride + g * p.out_group + p.out_offset;
   let gi = t * p.gate_stride + g * p.gate_group + p.gate_offset;
   for (var e = li.x; e < p.size; e += 256u) {
-    var v = x[xi + e] * r * wt[e];
+    var v = x[xi + e] * r * wt[g * p.weight_group_stride + e];
     if (p.use_gate == 1u) { let z = gate[gi + e]; v = v * (z / (1.0 + exp(-z))); }
     y[yi + e] = v;
   }
@@ -841,22 +857,26 @@ struct P { n: u32, p0: u32, p1: u32, p2: u32 };
 @group(0) @binding(2) var<uniform> p: P;
 var<workgroup> bv: array<f32, 256>;
 var<workgroup> bi: array<u32, 256>;
+var<workgroup> bad: array<u32, 256>;
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_id) li: vec3<u32>) {
-  var v = -3.0e38; var i = 0xffffffffu;
+  var v = bitcast<f32>(0xff7fffffu); var i = 0xffffffffu;
+  var invalid = 0u;
   for (var e = li.x; e < p.n; e += 256u) {
-    if (x[e] > v) { v = x[e]; i = e; }
+    if ((bitcast<u32>(x[e]) & 0x7f800000u) == 0x7f800000u) { invalid = 1u; }
+    if (x[e] > v || (x[e] == v && e < i)) { v = x[e]; i = e; }
   }
-  bv[li.x] = v; bi[li.x] = i;
+  bv[li.x] = v; bi[li.x] = i; bad[li.x] = invalid;
   workgroupBarrier();
   for (var s = 128u; s > 0u; s >>= 1u) {
     if (li.x < s) {
+      bad[li.x] |= bad[li.x + s];
       let ov = bv[li.x + s]; let oi = bi[li.x + s];
       if (ov > bv[li.x] || (ov == bv[li.x] && oi < bi[li.x])) { bv[li.x] = ov; bi[li.x] = oi; }
     }
     workgroupBarrier();
   }
-  if (li.x == 0u) { out[0] = bi[0]; }
+  if (li.x == 0u) { out[0] = select(bi[0], 0xffffffffu, bad[0] != 0u); }
 }`;
 
 // WS-36: one decode token through several matrices that read the same input, in one dispatch: segment s (its own
@@ -1080,6 +1100,7 @@ export class Gpu {
   matvec?: { rows: number; tokens: number; single?: number };
   // DO-74: wg = threads per workgroup (default 64); kinds = per-format overrides, e.g. { Q4_K: { tpr: 8, lanes: 2, wg: 256 } }
   matvecC?: MatvecC & { kinds?: Partial<Record<string, MatvecC>> };  // WS-34 diagnostic: the coalesced one-token kernel
+  q8DecodeShape?: MatvecC;  // Optional coalesced Q8_0 geometry for single-token projections.
   batchKernel?: "tiled" | "gemm";
   batchGemm?: { from: number; tile: GemmTile };  // experiment 127: batches of `from` or more through the GEMM with this tile  // WS-45: decode batches through a many-token kernel instead of the matrix-vector ones
   repackQ4K = false;  // experiment 141 (opt-in): layer Q4_K matrices repacked at load into Q4_KR (exact)
@@ -1438,16 +1459,27 @@ export class Gpu {
     if (this.errors.length) throw new Error(`WebGPU errors: ${this.errors.slice(0, 5).join(" | ")}`);
   }
 
-  async read(buffer: GPUBuffer, bytes: number) {
-    const staging = this.device.createBuffer({ size: bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    const encoder = this.device.createCommandEncoder();
-    encoder.copyBufferToBuffer(buffer, 0, staging, 0, bytes);
-    { const t = this.hostAt(); this.device.queue.submit([encoder.finish()]); this.host.submit += this.hostAt() - t; this.host.submits++; }
-    { const t = this.hostAt(); await staging.mapAsync(GPUMapMode.READ); this.host.map += this.hostAt() - t; this.host.maps++; }
-    const out = new Float32Array(staging.getMappedRange().slice(0));
-    staging.unmap();
-    staging.destroy();
-    return out;
+  async read(buffer: GPUBuffer, bytes: number, tail?: { buffer: GPUBuffer; bytes: number }) {
+    const size = bytes + (tail?.bytes ?? 0);
+    const staging = this.device.createBuffer({ size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    try {
+      const encoder = this.device.createCommandEncoder();
+      encoder.copyBufferToBuffer(buffer, 0, staging, 0, bytes);
+      if (tail) encoder.copyBufferToBuffer(tail.buffer, 0, staging, bytes, tail.bytes);
+      const start = this.hostAt();
+      this.device.queue.submit([encoder.finish()]);
+      this.host.submit += this.hostAt() - start;
+      this.host.submits++;
+      const submitted = this.hostAt();
+      await staging.mapAsync(GPUMapMode.READ);
+      this.host.map += this.hostAt() - submitted;
+      this.host.maps++;
+      const out = new Float32Array(staging.getMappedRange().slice(0));
+      staging.unmap();
+      return out;
+    } finally {
+      staging.destroy();
+    }
   }
 
   // --- operations -------------------------------------------------------
@@ -1497,17 +1529,25 @@ export class Gpu {
       : tokens <= (this.matvec?.tokens ?? VT) ? "matvec" : this.prefill || (tokens >= GEMM_MIN ? "gemm" : "tiled");
     // WS-46: the GEMM has no Q8_0 decoder (its matrices are 32 rows in Qwen3.5): the tiled kernel instead.
     const many = kernel === "gemm" && !Object.hasOwn(UNIT, W.kind) ? "tiled" : kernel;
+    const singleShape = (W.kind === "Q8_0" ? this.q8DecodeShape : undefined)
+      ?? this.matvecC?.kinds?.[W.kind] ?? this.matvecC;
     if (many === "gemm") {
       const g = this.gemm || GEMM, key = `${g.GR}x${g.GT}_${g.RR}x${g.RT}${g.V ? "v" : ""}`;
       this.dispatch(`gemm${key}_${W.kind}`, gemmShader(fastKind(W.kind) as keyof typeof UNIT, g), [W.buffer, x, y, u],
         [Math.ceil(rows / g.GR), Math.ceil(tokens / g.GT), 1]);
-    } else if (many === "matvec" && tokens === 1 && this.matvecC && ((this.matvecC.kinds?.[W.kind] ?? this.matvecC).rows ?? 1) > 1) {
+    } else if (many === "matvec" && tokens === 1 && singleShape && (singleShape.rows ?? 1) > 1) {
       // DO-76: several rows per thread through the grouped kernel (one product; same sums as matvecC)
-      this.groupDispatch(this.matvecC.kinds?.[W.kind] ?? this.matvecC, [{ W, y, yOffset: yOffset + rowBase, rows }], x, false, null, xOffset, accumulate);
-    } else if (many === "matvec" && tokens === 1 && this.matvecC) {
-      const { tpr, lanes, wg = 64 } = this.matvecC.kinds?.[W.kind] ?? this.matvecC, groups = Math.ceil(rows / (wg / tpr));
+      this.groupDispatch(singleShape, [{ W, y, yOffset: yOffset + rowBase, rows }], x, false, null, xOffset, accumulate);
+    } else if (many === "matvec" && tokens === 1 && singleShape) {
+      const { tpr, lanes, wg = 64 } = singleShape, groups = Math.ceil(rows / (wg / tpr));
       this.dispatch(`matvecC${tpr}x${lanes}${wg === 64 ? "" : `w${wg}`}_${W.kind}`, matvecCShader(fastKind(W.kind), tpr, lanes, wg), [W.buffer, x, y, u],
         [Math.min(groups, MAX_DISPATCH), 1, Math.ceil(groups / MAX_DISPATCH)]);
+    } else if ((many === "matvec" || (tokens > 4 && tokens <= 32)) && tokens >= 2 && W.kind === "Q8_0" && this.q8DecodeShape) {
+      // Preserve the single-token reduction order for recurrent prompt projections.
+      const { tpr, lanes, wg = 64 } = this.q8DecodeShape, T = tokens <= 2 ? 2 : 4;
+      const groups = Math.ceil(rows / (wg / tpr));
+      this.dispatch(`matvecB${tpr}x${lanes}x${T}w${wg}_Q8_0`, matvecBShader("Q8_0", tpr, lanes, T, wg),
+        [W.buffer, x, y, u], [Math.min(groups, MAX_DISPATCH), 1, Math.ceil(groups / MAX_DISPATCH)]);
     } else if (many === "matvec" && tokens > 1 && this.matvecC && this.matvecB) {
       if (![2, 4, 8].includes(this.matvecB)) throw new Error("matvecB tokens per pass 2, 4 or 8");
       // The smallest pass that holds the batch (unused token lanes would still cost their arithmetic).
@@ -1522,7 +1562,7 @@ export class Gpu {
       this.dispatch(`matvecR${R}x${vt}_${W.kind}`, matvecRowsShader(fastKind(W.kind), vt, R), [W.buffer, x, y, u],
         [Math.min(groups, MAX_DISPATCH), Math.ceil(tokens / vt), Math.ceil(groups / MAX_DISPATCH)]);
     } else if (many === "matvec") {
-      const vt = tokens === 1 ? 1 : VT, groups = Math.ceil(rows / MR);
+      const vt = tokens === 1 ? 1 : tokens === 2 ? 2 : VT, groups = Math.ceil(rows / MR);
       this.dispatch(`matvec${vt}_${W.kind}`, matvecShader(fastKind(W.kind), vt), [W.buffer, x, y, u],
         [Math.min(groups, MAX_DISPATCH), Math.ceil(tokens / vt), Math.ceil(groups / MAX_DISPATCH)]);
     } else if (many === "tiled") {
@@ -1544,12 +1584,12 @@ export class Gpu {
   }
 
   norm(x: BufferBinding, weight: BufferBinding, y: BufferBinding, tokens: number, { size, groups = 1, inStride, inGroup = 0, inOffset = 0, outStride, outGroup = 0, outOffset = 0,
-    gate = null, gateStride = 0, gateGroup = 0, gateOffset = 0, eps = 1e-6 }: NormOptions) {
+    weightGroupStride = 0, gate = null, gateStride = 0, gateGroup = 0, gateOffset = 0, eps = 1e-6 }: NormOptions) {
     const u = this.uniform([
       ["u", size], ["u", groups], ["u", inStride ?? size * groups], ["u", inGroup || size],
       ["u", outStride ?? size * groups], ["u", outGroup || size], ["u", gateStride], ["u", gateGroup || size],
       ["u", inOffset], ["u", outOffset], ["u", gateOffset], ["u", gate ? 1 : 0],
-      ["f", eps], ["u", 0], ["u", 0], ["u", 0],
+      ["f", eps], ["u", weightGroupStride], ["u", 0], ["u", 0],
     ]);
     this.dispatch("norm", NORM, [x, weight, gate ?? weight, y, u], [tokens * groups, 1, 1]);
   }

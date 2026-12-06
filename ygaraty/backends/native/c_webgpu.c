@@ -8,6 +8,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <time.h>
+#endif
 
 typedef struct {
     void **slots;
@@ -209,21 +212,40 @@ static void mapped(WGPUMapAsyncStatus status, WGPUStringView msg, void *user, vo
     *(int *)user = status == WGPUMapAsyncStatus_Success;
     if (!*(int *)user) message(msg);
 }
-static int read_mapped(Stage *s, WGPUBuffer b, void *dst, uint32_t size) {
-    int ok = 0;
+static int read_mapped(Stage *s, WGPUBuffer b, void *dst, uint32_t size, bool short_wait) {
+    int ok = -1;
     WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
     cb.callback = mapped; cb.userdata1 = &ok; cb.mode = WGPUCallbackMode_AllowProcessEvents;
     wgpuBufferMapAsync(b, WGPUMapMode_Read, 0, size, cb);
-    wgpuDevicePoll(s->device, true, NULL);
-    if (!ok) return 0;
+#ifdef __APPLE__
+    // wgpu-native Metal's blocking fence checks at millisecond intervals.
+    // Yield between short polls for the latency-sensitive router handoff.
+    if (short_wait) {
+        const uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 4000000;
+        const struct timespec pause = { .tv_nsec = 50000 };
+        do {
+            wgpuDevicePoll(s->device, false, NULL);
+            if (ok >= 0 || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) break;
+            nanosleep(&pause, NULL);
+        } while (true);
+    }
+#else
+    (void)short_wait;
+#endif
+    if (ok < 0) wgpuDevicePoll(s->device, true, NULL);
+    if (ok != 1) return 0;
     const void *ptr = wgpuBufferGetConstMappedRange(b, 0, size);
     if (ptr) memcpy(dst, ptr, size);
     wgpuBufferUnmap(b);
     return ptr && !s->failed;
 }
+int yg_map_handoff(Stage *s, uint32_t id, void *out, uint32_t bytes) {
+    WGPUBuffer b = get(&s->buffers, id);
+    return b && bytes <= wgpuBufferGetSize(b) && read_mapped(s,b,out,bytes,true);
+}
 int yg_map(Stage *s, uint32_t id, void *out, uint32_t bytes) {
     WGPUBuffer b = get(&s->buffers, id);
-    return b && bytes <= wgpuBufferGetSize(b) && read_mapped(s,b,out,bytes);
+    return b && bytes <= wgpuBufferGetSize(b) && read_mapped(s,b,out,bytes,false);
 }
 int yg_wait(Stage *s) { wgpuDevicePoll(s->device, true, NULL); return !s->failed; }
 
@@ -281,7 +303,7 @@ int yg_execute(Stage *s, const uint32_t *words, uint32_t count, int timed, doubl
     wgpuCommandEncoderRelease(e);
     if (timed && ok && !s->failed) {
         uint64_t ticks[2];
-        if (!read_mapped(s,s->timestamps,ticks,16)) return 0;
+        if (!read_mapped(s,s->timestamps,ticks,16,false)) return 0;
         *ms = ticks[1] > ticks[0] ? (ticks[1]-ticks[0])*wgpuQueueGetTimestampPeriod(s->queue)/1e6 : 0;
     }
     return ok && !s->failed;

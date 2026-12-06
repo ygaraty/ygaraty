@@ -1,7 +1,7 @@
 """Experimental text-only Qwen4 Q4_K_M native WebGPU commands.
 
-One conversation per worker process; this does not implement the production
-coordinator, browser invitation flow, batching or an OpenAI API server.
+The experimental serve command runs native contributors and supports streamed
+and buffered OpenAI-compatible text chat.
 """
 
 import argparse
@@ -21,11 +21,27 @@ def parser():
         description=__doc__,
     )
     commands = p.add_subparsers(dest="command", required=True)
+    from ..native.qwen4_session import add_parser
+
+    add_parser(commands)
     run = commands.add_parser("run", help="Generate text with one or two GPUs")
     worker = commands.add_parser(
         "worker", help="Serve the final layers for one conversation over HTTPS"
     )
     for sub in (run, worker):
+        sub.add_argument(
+            "--moe-batch-size",
+            type=int,
+            choices=(1, 2, 4, 8),
+            default=1,
+            help="Selected experts per GPU submission",
+        )
+        sub.add_argument(
+            "--tensor-io",
+            choices=("auto", "async", "sync"),
+            default="auto",
+            help="Local tensor reads; auto uses sync with C/wgpu",
+        )
         sub.add_argument(
             "--gguf",
             type=Path,
@@ -34,6 +50,11 @@ def parser():
         )
         sub.add_argument(
             "--deno", default="deno", help="Deno 2 WebGPU executable"
+        )
+        sub.add_argument(
+            "--native-library",
+            type=Path,
+            help="Local C/wgpu library; retains TypeScript model scheduling",
         )
         sub.add_argument(
             "--expert-cache-mib",
@@ -95,6 +116,13 @@ def parser():
 
 
 def validate(args, manifest):
+    if args.native_library:
+        if not args.native_library.is_file():
+            raise ValueError("Missing local C/wgpu library")
+        if args.profile_token is not None:
+            raise ValueError(
+                "--profile-token is not supported with --native-library"
+            )
     if not 0 <= args.expert_cache_mib <= 65536:
         raise ValueError(
             "--expert-cache-mib must be 0–65536; "
@@ -155,6 +183,10 @@ def validate(args, manifest):
 
 
 def execute(args):
+    if args.command == "serve":
+        from ..native.qwen4_session import serve
+
+        return serve(args)
     started = time.perf_counter()
     from .checkpoints.qwen4_gguf import Model
 
@@ -183,8 +215,15 @@ def execute(args):
             "--allow-read",
             f"--allow-write={root}",
         ]
+        if args.native_library:
+            command.append(f"--allow-ffi={args.native_library.resolve()}")
         if args.command == "worker":
             config = {
+                "nativeLibrary": str(args.native_library.resolve())
+                if args.native_library
+                else None,
+                "tensorIO": args.tensor_io,
+                "moeBatchSize": args.moe_batch_size,
                 "expertCacheBytes": args.expert_cache_mib * 2**20,
                 "profileToken": args.profile_token,
                 "kernels": args.kernels,
@@ -231,15 +270,29 @@ def execute(args):
                 str(manifest["config"]["layers"]),
                 "--kernels",
                 args.kernels,
+                "--tensor-io",
+                args.tensor_io,
+                "--moe-batch-size",
+                str(args.moe_batch_size),
                 "--generate",
                 str(args.max_tokens),
                 "--expert-cache-mib",
                 str(args.expert_cache_mib),
             ]
+            if args.native_library:
+                command += [
+                    "--native-library",
+                    str(args.native_library.resolve()),
+                ]
             if args.profile_token is not None:
                 command += ["--profile-token", str(args.profile_token)]
         else:
             config = {
+                "nativeLibrary": str(args.native_library.resolve())
+                if args.native_library
+                else None,
+                "tensorIO": args.tensor_io,
+                "moeBatchSize": args.moe_batch_size,
                 "expertCacheBytes": args.expert_cache_mib * 2**20,
                 "profileToken": args.profile_token,
                 "kernels": args.kernels,

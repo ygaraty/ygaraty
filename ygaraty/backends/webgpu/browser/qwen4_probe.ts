@@ -19,6 +19,15 @@ const kernels = kernelFlag < 0 ? "reference" : Deno.args[kernelFlag + 1];
 if (kernels !== "reference" && kernels !== "fast-q8") {
   throw Error("Unknown kernel mode");
 }
+const nativeFlag = Deno.args.indexOf("--native-library");
+const nativeLibrary = nativeFlag < 0 ? undefined : Deno.args[nativeFlag + 1];
+const ioFlag = Deno.args.indexOf("--tensor-io");
+const tensorIO = ioFlag < 0 ? "auto" : Deno.args[ioFlag + 1];
+if (tensorIO !== "auto" && tensorIO !== "async" && tensorIO !== "sync") {
+  throw Error("Unknown tensor IO mode");
+}
+const batchFlag = Deno.args.indexOf("--moe-batch-size");
+const moeBatchSize = batchFlag < 0 ? 1 : Number(Deno.args[batchFlag + 1]);
 const model = await openStage(
   manifestPath,
   Number(firstArg ?? 0),
@@ -26,6 +35,10 @@ const model = await openStage(
   cacheBytes,
   profileToken,
   kernels,
+  nativeLibrary,
+  false,
+  tensorIO,
+  moeBatchSize,
 );
 const { stage, gpu, ple } = model;
 const info = gpu.adapter!.info;
@@ -57,7 +70,12 @@ try {
     for (let i = 1; i < result.length; i++) {
       if (result[i] > result[top]) top = i;
     }
+    const logitsSha256 = Array.from(
+      new Uint8Array(await crypto.subtle.digest("SHA-256", result)),
+    )
+      .map((x) => x.toString(16).padStart(2, "0")).join("");
     const sample = {
+      logitsSha256,
       position: stage.position,
       top,
       stepSeconds: (performance.now() - before) / 1000,
@@ -100,6 +118,7 @@ try {
     expertCache: stage.expertCache.snapshot(),
     profile: model.profile,
     kernels,
+    executor: nativeLibrary ? "c-wgpu" : "deno-webgpu",
     pleBytesRead: ple.bytesRead,
   };
   await Deno.writeTextFile(output + ".json", JSON.stringify(report, null, 2));

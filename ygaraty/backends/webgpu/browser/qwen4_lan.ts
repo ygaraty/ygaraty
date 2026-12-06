@@ -24,6 +24,10 @@ const model = await openStage(
   config.expertCacheBytes ?? 0,
   config.profileToken,
   config.kernels ?? "reference",
+  config.nativeLibrary,
+  false,
+  config.tensorIO,
+  config.moeBatchSize,
 );
 const { stage, gpu, manifest } = model;
 if (config.server) {
@@ -235,6 +239,7 @@ if (config.server) {
         {
           adapter: model.adapter,
           kernels: config.kernels ?? "reference",
+          executor: config.nativeLibrary ? "c-wgpu" : "deno-webgpu",
           profile: model.profile,
           remoteProfile,
           responseFormat: format,

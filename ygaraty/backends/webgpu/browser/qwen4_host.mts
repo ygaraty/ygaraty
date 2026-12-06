@@ -148,6 +148,17 @@ export class Qwen4NgramLookup {
     this.position++;
     return result;
   }
+  copyHistory(source: Qwen4NgramLookup) {
+    this.previous = [...source.previous];
+    this.position = source.position;
+  }
+  snapshot() {
+    return { previous: [...this.previous], position: this.position };
+  }
+  restore(snap: { previous: number[]; position: number }) {
+    this.previous = [...snap.previous];
+    this.position = snap.position;
+  }
   reset() {
     this.previous = [];
     this.position = 0;

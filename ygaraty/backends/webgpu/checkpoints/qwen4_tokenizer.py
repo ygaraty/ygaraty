@@ -107,5 +107,8 @@ class TextTokenizer:
             result += [self.special["</think>"]]
         return result
 
+    def token_bytes(self, token):
+        return self.encoding.decode_single_token_bytes(token)
+
     def decode(self, ids):
         return self.encoding.decode(ids)
