@@ -150,3 +150,5 @@ The [Wi-Fi placement comparison](../research/qwen4-wifi-placement.md) measures
 16/24, 20/20, 24/16 and 28/12 splits, including two independent concurrent
 worker pairs for the best placements. Those pairs duplicate model allocations;
 they are not a shared-weight multi-chat worker.
+
+[Qwen4 performance development, measured gains and current implementation](../research/qwen4-performance-development.md)

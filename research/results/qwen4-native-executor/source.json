@@ -1,0 +1,23 @@
+{
+  "base_commit": "7090dd3",
+  "tested_files": {
+    "ygaraty/backends/webgpu/browser/qwen4_cwgpu.ts": "a3212a9c0551e63de8efd61e834eb96d4cc4756abe014734eb6ab888dc475e9a",
+    "ygaraty/backends/webgpu/browser/qwen4_native.ts": "5a31d80b338b0245f72be6efafe54af516c6e97efc6594e1b4c2dd070d7157f1",
+    "ygaraty/backends/webgpu/browser/qwen4_lan.ts": "5b94717a90044e4202de751a98f3ff125cad54e65b2c4d7334a2c1d696cb862b",
+    "ygaraty/backends/webgpu/qwen4.py": "33ced9e45b6f03900c1878228fa2c297601313bfddf8006496384bd9608909e3"
+  },
+  "native_library_sha256": {
+    "macos_arm64": "aaa2109418f8dc65bf3fdfb59164664590eb0f7ddfdc5c1258aa5c20ecfe3c95",
+    "linux_x86_64": "18a235c59f45e5e57af1efefbaccf1df0498433d15c1e787d8932bce21ed5615"
+  },
+  "sdk_version": "v29.0.1.1",
+  "sdk_archive_sha256": {
+    "macos_aarch64": "a5797a37b1adf720bcd5dcffb291edbbd5b7b14be0a3874c28e6393a655a7a3e",
+    "linux_x86_64": "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
+  },
+  "post_run_changes": [
+    "Reject intrusive C profiling before opening files",
+    "Add executor name to one-worker reports",
+    "Clarify CLI help"
+  ]
+}

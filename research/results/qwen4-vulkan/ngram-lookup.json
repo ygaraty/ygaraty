@@ -1,0 +1,612 @@
+{
+  "baseCommit": "7090dd335e4f357ea9d73c8865d489fcb985d571",
+  "ggufRevision": "06c1bf24df22f0045948928730f4ac8169a81f30",
+  "sourceArchiveSHA256": {
+    "baseline": "e79422dfb9436798ef0617a989dfb96c45c949c2601b1b4a8d80f50828f7fc37",
+    "profile": "7be7c59770db6e8851860cef1fcca4d23a7421600a84b375fcd6a7c9f93d4922",
+    "large": "d5cfc7aa9c4260c0c4e67892731e8295bb3b66e891cea13dba7d5a5420d5c427"
+  },
+  "profilePatchSha256": "f6c96ee6560c4a3a9522e05c9c9dff9f0537b56f7b8eb8de42e2ec3d09254b43",
+  "runs": {
+    "stock": {
+      "waves": [
+        {
+          "wave": 0,
+          "clients": [
+            {
+              "topic": "planetary geology",
+              "reused": 38,
+              "tokens": 256,
+              "tokenIDsSha256": "ed08e69eb0d36493d542028f7ec0511fc630f33d67005cc54ac80fe232babfc3",
+              "ttft": 3.201176166010555,
+              "intervalMs": 260.65400898817234,
+              "completion": 69.66836937499465
+            },
+            {
+              "topic": "ocean navigation",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "ea60bf1a034422e3e5ae9c32232e1b213b9ef760677904a94d73f21d7f2c841d",
+              "ttft": 2.8977844170003664,
+              "intervalMs": 260.8463972235126,
+              "completion": 69.414273375005
+            },
+            {
+              "topic": "forest ecology",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "43a343546dd26a2aa3733d5fdc84917768c5b274dfa70db44b410ed113f8aa1e",
+              "ttft": 2.963101207977161,
+              "intervalMs": 261.1418086627964,
+              "completion": 69.55465704199742
+            },
+            {
+              "topic": "solar astronomy",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "2971d13cd7344f599f855aeacaa2c6f277ca0f022439ab3c70f81ea601636495",
+              "ttft": 2.921112334006466,
+              "intervalMs": 260.7553271216103,
+              "completion": 69.41452000002027
+            }
+          ],
+          "aggregate": 15.276297735626654
+        },
+        {
+          "wave": 1,
+          "clients": [
+            {
+              "topic": "planetary geology",
+              "reused": 38,
+              "tokens": 256,
+              "tokenIDsSha256": "ed08e69eb0d36493d542028f7ec0511fc630f33d67005cc54ac80fe232babfc3",
+              "ttft": 3.100177458982216,
+              "intervalMs": 261.97399378824963,
+              "completion": 69.90390354199917
+            },
+            {
+              "topic": "ocean navigation",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "ea60bf1a034422e3e5ae9c32232e1b213b9ef760677904a94d73f21d7f2c841d",
+              "ttft": 2.877274792001117,
+              "intervalMs": 262.49449150191674,
+              "completion": 69.81379262500559
+            },
+            {
+              "topic": "forest ecology",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "43a343546dd26a2aa3733d5fdc84917768c5b274dfa70db44b410ed113f8aa1e",
+              "ttft": 2.8395291659981012,
+              "intervalMs": 262.64248709411214,
+              "completion": 69.81394170800922
+            },
+            {
+              "topic": "solar astronomy",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "2971d13cd7344f599f855aeacaa2c6f277ca0f022439ab3c70f81ea601636495",
+              "ttft": 2.8998591659765225,
+              "intervalMs": 262.5164620941231,
+              "completion": 69.84183349998784
+            }
+          ],
+          "aggregate": 15.20938386925749
+        },
+        {
+          "wave": 2,
+          "clients": [
+            {
+              "topic": "planetary geology",
+              "reused": 38,
+              "tokens": 256,
+              "tokenIDsSha256": "ed08e69eb0d36493d542028f7ec0511fc630f33d67005cc54ac80fe232babfc3",
+              "ttft": 3.308774375007488,
+              "intervalMs": 260.14779918420805,
+              "completion": 69.64679599998635
+            },
+            {
+              "topic": "ocean navigation",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "ea60bf1a034422e3e5ae9c32232e1b213b9ef760677904a94d73f21d7f2c841d",
+              "ttft": 3.0165784590062685,
+              "intervalMs": 260.3290553921468,
+              "completion": 69.40101874998072
+            },
+            {
+              "topic": "forest ecology",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "43a343546dd26a2aa3733d5fdc84917768c5b274dfa70db44b410ed113f8aa1e",
+              "ttft": 3.075945291988319,
+              "intervalMs": 260.63684101179973,
+              "completion": 69.53866695897887
+            },
+            {
+              "topic": "solar astronomy",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "2971d13cd7344f599f855aeacaa2c6f277ca0f022439ab3c70f81ea601636495",
+              "ttft": 3.0387927920091897,
+              "intervalMs": 260.2426607843132,
+              "completion": 69.40108441701159
+            }
+          ],
+          "aggregate": 15.308460191904311
+        }
+      ],
+      "summary": {
+        "ttft": 2.9898398334917147,
+        "intervalMs": 260.80086217256144,
+        "completion": 69.60072652099188,
+        "aggregate": 15.276297735626654
+      }
+    },
+    "profile": {
+      "waves": [
+        {
+          "wave": 0,
+          "clients": [
+            {
+              "topic": "planetary geology",
+              "reused": 38,
+              "tokens": 256,
+              "tokenIDsSha256": "ed08e69eb0d36493d542028f7ec0511fc630f33d67005cc54ac80fe232babfc3",
+              "ttft": 3.1700481250009034,
+              "intervalMs": 261.6312596431075,
+              "completion": 69.88637862500036
+            },
+            {
+              "topic": "ocean navigation",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "ea60bf1a034422e3e5ae9c32232e1b213b9ef760677904a94d73f21d7f2c841d",
+              "ttft": 2.934657999983756,
+              "intervalMs": 262.08753562361164,
+              "completion": 69.76733808399877
+            },
+            {
+              "topic": "forest ecology",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "43a343546dd26a2aa3733d5fdc84917768c5b274dfa70db44b410ed113f8aa1e",
+              "ttft": 2.9116611249919515,
+              "intervalMs": 261.5965439529414,
+              "completion": 69.6193556249782
+            },
+            {
+              "topic": "solar astronomy",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "2971d13cd7344f599f855aeacaa2c6f277ca0f022439ab3c70f81ea601636495",
+              "ttft": 2.8718170000065584,
+              "intervalMs": 261.75377859218116,
+              "completion": 69.61966258299071
+            }
+          ],
+          "aggregate": 15.220634143660325,
+          "wholeFollowups": {
+            "calls": 1153,
+            "lookupMs": 402.2013719379902,
+            "rowReads": 16808,
+            "rowBytes": 1210176,
+            "readMs": 339.20643776655197,
+            "physicalBytes": 25796608,
+            "cacheEvictions": 0,
+            "seconds": 61.53713967400003,
+            "taskPhysicalBytes": 28868608,
+            "processStorageDelta": 28868608,
+            "maxLookupMs": 4.369286000728607,
+            "operations": 520,
+            "maxChatCacheBytes": 2486272
+          },
+          "overlappingDecode": {
+            "calls": 1012,
+            "lookupMs": 384.8402187228203,
+            "rowReads": 15248,
+            "rowBytes": 1097856,
+            "readMs": 328.34359177947044,
+            "physicalBytes": 25726976,
+            "cacheEvictions": 0,
+            "seconds": 58.51570401100003,
+            "taskPhysicalBytes": 28692480,
+            "processStorageDelta": 28692480,
+            "maxLookupMs": 4.369286000728607,
+            "operations": 506,
+            "maxChatCacheBytes": 2478080
+          }
+        },
+        {
+          "wave": 1,
+          "clients": [
+            {
+              "topic": "planetary geology",
+              "reused": 38,
+              "tokens": 256,
+              "tokenIDsSha256": "ed08e69eb0d36493d542028f7ec0511fc630f33d67005cc54ac80fe232babfc3",
+              "ttft": 3.196256916009588,
+              "intervalMs": 264.3739248391962,
+              "completion": 70.61194212501869
+            },
+            {
+              "topic": "ocean navigation",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "ea60bf1a034422e3e5ae9c32232e1b213b9ef760677904a94d73f21d7f2c841d",
+              "ttft": 2.944036500004586,
+              "intervalMs": 264.70309231765845,
+              "completion": 70.44382695798413
+            },
+            {
+              "topic": "forest ecology",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "43a343546dd26a2aa3733d5fdc84917768c5b274dfa70db44b410ed113f8aa1e",
+              "ttft": 3.016418374987552,
+              "intervalMs": 264.8238802275063,
+              "completion": 70.54678333300399
+            },
+            {
+              "topic": "solar astronomy",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "2971d13cd7344f599f855aeacaa2c6f277ca0f022439ab3c70f81ea601636495",
+              "ttft": 2.9708613750117365,
+              "intervalMs": 264.5981024510191,
+              "completion": 70.44387170800474
+            }
+          ],
+          "aggregate": 15.073703315709606,
+          "wholeFollowups": {
+            "calls": 1153,
+            "lookupMs": 74.69135174155235,
+            "rowReads": 6990,
+            "rowBytes": 503280,
+            "readMs": 32.6987027823925,
+            "physicalBytes": 0,
+            "cacheEvictions": 0,
+            "seconds": 59.80663033899984,
+            "taskPhysicalBytes": 0,
+            "processStorageDelta": 0,
+            "maxLookupMs": 0.4594520032405853,
+            "operations": 520,
+            "maxChatCacheBytes": 4283904
+          },
+          "overlappingDecode": {
+            "calls": 1013,
+            "lookupMs": 71.61369675397873,
+            "rowReads": 6782,
+            "rowBytes": 488304,
+            "readMs": 31.925125002861023,
+            "physicalBytes": 0,
+            "cacheEvictions": 0,
+            "seconds": 56.86298770199984,
+            "taskPhysicalBytes": 0,
+            "processStorageDelta": 0,
+            "maxLookupMs": 0.4594520032405853,
+            "operations": 507,
+            "maxChatCacheBytes": 4275712
+          }
+        },
+        {
+          "wave": 2,
+          "clients": [
+            {
+              "topic": "planetary geology",
+              "reused": 38,
+              "tokens": 256,
+              "tokenIDsSha256": "ed08e69eb0d36493d542028f7ec0511fc630f33d67005cc54ac80fe232babfc3",
+              "ttft": 3.071822792000603,
+              "intervalMs": 264.3478434627611,
+              "completion": 70.48083304200554
+            },
+            {
+              "topic": "ocean navigation",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "ea60bf1a034422e3e5ae9c32232e1b213b9ef760677904a94d73f21d7f2c841d",
+              "ttft": 3.0055428330088034,
+              "intervalMs": 264.498202125519,
+              "completion": 70.45314091700129
+            },
+            {
+              "topic": "forest ecology",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "43a343546dd26a2aa3733d5fdc84917768c5b274dfa70db44b410ed113f8aa1e",
+              "ttft": 3.032742750016041,
+              "intervalMs": 264.3911947725642,
+              "completion": 70.45304629200837
+            },
+            {
+              "topic": "solar astronomy",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "2971d13cd7344f599f855aeacaa2c6f277ca0f022439ab3c70f81ea601636495",
+              "ttft": 2.9748656250012573,
+              "intervalMs": 264.618798203917,
+              "completion": 70.45336883302662
+            }
+          ],
+          "aggregate": 15.109826356149503,
+          "wholeFollowups": {
+            "calls": 1153,
+            "lookupMs": 72.8196941614151,
+            "rowReads": 6798,
+            "rowBytes": 489456,
+            "readMs": 31.725682586431503,
+            "physicalBytes": 0,
+            "cacheEvictions": 0,
+            "seconds": 59.79157992800028,
+            "taskPhysicalBytes": 0,
+            "processStorageDelta": 0,
+            "maxLookupMs": 0.19424399733543396,
+            "operations": 519,
+            "maxChatCacheBytes": 6069248
+          },
+          "overlappingDecode": {
+            "calls": 1017,
+            "lookupMs": 69.9300531744957,
+            "rowReads": 6622,
+            "rowBytes": 476784,
+            "readMs": 31.060459434986115,
+            "physicalBytes": 0,
+            "cacheEvictions": 0,
+            "seconds": 57.06324074400036,
+            "taskPhysicalBytes": 0,
+            "processStorageDelta": 0,
+            "maxLookupMs": 0.19424399733543396,
+            "operations": 509,
+            "maxChatCacheBytes": 6069248
+          }
+        }
+      ],
+      "summary": {
+        "ttft": 2.9902042290050304,
+        "intervalMs": 264.3825598058802,
+        "completion": 70.44845900000655,
+        "aggregate": 15.109826356149503
+      }
+    },
+    "large": {
+      "waves": [
+        {
+          "wave": 0,
+          "clients": [
+            {
+              "topic": "planetary geology",
+              "reused": 38,
+              "tokens": 256,
+              "tokenIDsSha256": "ed08e69eb0d36493d542028f7ec0511fc630f33d67005cc54ac80fe232babfc3",
+              "ttft": 3.392470291000791,
+              "intervalMs": 279.7505836626834,
+              "completion": 74.72920804101159
+            },
+            {
+              "topic": "ocean navigation",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "ea60bf1a034422e3e5ae9c32232e1b213b9ef760677904a94d73f21d7f2c841d",
+              "ttft": 3.1106790410121903,
+              "intervalMs": 279.8642656862891,
+              "completion": 74.47666570800357
+            },
+            {
+              "topic": "forest ecology",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "43a343546dd26a2aa3733d5fdc84917768c5b274dfa70db44b410ed113f8aa1e",
+              "ttft": 3.087257666978985,
+              "intervalMs": 279.9559957529281,
+              "completion": 74.47650545899523
+            },
+            {
+              "topic": "solar astronomy",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "2971d13cd7344f599f855aeacaa2c6f277ca0f022439ab3c70f81ea601636495",
+              "ttft": 3.1529518750030547,
+              "intervalMs": 280.2150240195367,
+              "completion": 74.6080852499872
+            }
+          ],
+          "aggregate": 14.237563197536765,
+          "wholeFollowups": {
+            "calls": 1153,
+            "lookupMs": 4620.851527631283,
+            "rowReads": 16808,
+            "rowBytes": 1210176,
+            "readMs": 4545.348439276218,
+            "physicalBytes": 109461504,
+            "cacheEvictions": 0,
+            "seconds": 66.19350823299996,
+            "taskPhysicalBytes": 112308224,
+            "processStorageDelta": 112308224,
+            "maxLookupMs": 84.57014700770378,
+            "operations": 520,
+            "maxChatCacheBytes": 2486272
+          },
+          "overlappingDecode": {
+            "calls": 1012,
+            "lookupMs": 4383.346321731806,
+            "rowReads": 15248,
+            "rowBytes": 1097856,
+            "readMs": 4313.93627139926,
+            "physicalBytes": 104415232,
+            "cacheEvictions": 0,
+            "seconds": 62.99051668999995,
+            "taskPhysicalBytes": 107053056,
+            "processStorageDelta": 107053056,
+            "maxLookupMs": 84.57014700770378,
+            "operations": 506,
+            "maxChatCacheBytes": 2486272
+          }
+        },
+        {
+          "wave": 1,
+          "clients": [
+            {
+              "topic": "planetary geology",
+              "reused": 38,
+              "tokens": 256,
+              "tokenIDsSha256": "ed08e69eb0d36493d542028f7ec0511fc630f33d67005cc54ac80fe232babfc3",
+              "ttft": 3.190942790999543,
+              "intervalMs": 258.77441094900644,
+              "completion": 69.17873812498874
+            },
+            {
+              "topic": "ocean navigation",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "ea60bf1a034422e3e5ae9c32232e1b213b9ef760677904a94d73f21d7f2c841d",
+              "ttft": 2.895801584003493,
+              "intervalMs": 258.98942270980433,
+              "completion": 68.93853470898466
+            },
+            {
+              "topic": "forest ecology",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "43a343546dd26a2aa3733d5fdc84917768c5b274dfa70db44b410ed113f8aa1e",
+              "ttft": 2.9544371250085533,
+              "intervalMs": 259.2634390548839,
+              "completion": 69.0669208340114
+            },
+            {
+              "topic": "solar astronomy",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "2971d13cd7344f599f855aeacaa2c6f277ca0f022439ab3c70f81ea601636495",
+              "ttft": 2.9178461249975953,
+              "intervalMs": 258.90370343136146,
+              "completion": 68.93871637500706
+            }
+          ],
+          "aggregate": 15.388663999831788,
+          "wholeFollowups": {
+            "calls": 1153,
+            "lookupMs": 64.25510612130165,
+            "rowReads": 6990,
+            "rowBytes": 503280,
+            "readMs": 26.881789326667786,
+            "physicalBytes": 0,
+            "cacheEvictions": 0,
+            "seconds": 60.82485700299988,
+            "taskPhysicalBytes": 0,
+            "processStorageDelta": 0,
+            "maxLookupMs": 0.3722579777240753,
+            "operations": 520,
+            "maxChatCacheBytes": 4283904
+          },
+          "overlappingDecode": {
+            "calls": 1012,
+            "lookupMs": 61.024265974760056,
+            "rowReads": 6766,
+            "rowBytes": 487152,
+            "readMs": 26.01491618156433,
+            "physicalBytes": 0,
+            "cacheEvictions": 0,
+            "seconds": 57.81239888899989,
+            "taskPhysicalBytes": 0,
+            "processStorageDelta": 0,
+            "maxLookupMs": 0.3722579777240753,
+            "operations": 506,
+            "maxChatCacheBytes": 4275712
+          }
+        },
+        {
+          "wave": 2,
+          "clients": [
+            {
+              "topic": "planetary geology",
+              "reused": 38,
+              "tokens": 256,
+              "tokenIDsSha256": "ed08e69eb0d36493d542028f7ec0511fc630f33d67005cc54ac80fe232babfc3",
+              "ttft": 3.257055374997435,
+              "intervalMs": 260.2046967333402,
+              "completion": 69.60957479200442
+            },
+            {
+              "topic": "ocean navigation",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "ea60bf1a034422e3e5ae9c32232e1b213b9ef760677904a94d73f21d7f2c841d",
+              "ttft": 2.978915165993385,
+              "intervalMs": 260.33009330196506,
+              "completion": 69.36348391597858
+            },
+            {
+              "topic": "forest ecology",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "43a343546dd26a2aa3733d5fdc84917768c5b274dfa70db44b410ed113f8aa1e",
+              "ttft": 3.018008832994383,
+              "intervalMs": 260.68576879219574,
+              "completion": 69.4931640829891
+            },
+            {
+              "topic": "solar astronomy",
+              "reused": 37,
+              "tokens": 256,
+              "tokenIDsSha256": "2971d13cd7344f599f855aeacaa2c6f277ca0f022439ab3c70f81ea601636495",
+              "ttft": 2.9568145420053042,
+              "intervalMs": 260.41717957248727,
+              "completion": 69.36371616699034
+            }
+          ],
+          "aggregate": 15.30324692823732,
+          "wholeFollowups": {
+            "calls": 1153,
+            "lookupMs": 20.52105876803398,
+            "rowReads": 0,
+            "rowBytes": 0,
+            "readMs": 0.0,
+            "physicalBytes": 0,
+            "cacheEvictions": 0,
+            "seconds": 60.870943677000035,
+            "taskPhysicalBytes": 0,
+            "processStorageDelta": 0,
+            "maxLookupMs": 0.05184701085090637,
+            "operations": 520,
+            "maxChatCacheBytes": 4283904
+          },
+          "overlappingDecode": {
+            "calls": 1012,
+            "lookupMs": 18.783774822950363,
+            "rowReads": 0,
+            "rowBytes": 0,
+            "readMs": 0.0,
+            "physicalBytes": 0,
+            "cacheEvictions": 0,
+            "seconds": 57.83596565300011,
+            "taskPhysicalBytes": 0,
+            "processStorageDelta": 0,
+            "maxLookupMs": 0.05184701085090637,
+            "operations": 506,
+            "maxChatCacheBytes": 4283904
+          }
+        }
+      ],
+      "summary": {
+        "ttft": 3.052633249986684,
+        "intervalMs": 260.3736364372262,
+        "completion": 69.42844012498972,
+        "aggregate": 15.30324692823732
+      }
+    }
+  },
+  "tokenReference": "four-row-decode.json#referenceIDs",
+  "parity": {
+    "warmReplies": 36,
+    "generatedIDs": 9216,
+    "seedTurns": 36,
+    "allExact": true
+  },
+  "cacheMiBPerChat": {
+    "stock": 16,
+    "profile": 16,
+    "large": 64
+  }
+}

@@ -1,0 +1,60 @@
+{
+  "base": "7090dd335e4f357ea9d73c8865d489fcb985d571",
+  "archiveSha256": "ebc4fbf607f454ca2c74cdff8515fb4f4f074ffe03c1ad9c5f9a4eae2a0af455",
+  "files": {
+    "ygaraty/backends/native/qwen4_session.py": "dc8196a6674b7035ca8007bb57ba333aaf9c96c4ffdd3caba2f9d9480da06406",
+    "ygaraty/backends/native/qwen4_contributor.py": "1705b26836833844d441b662b31334b4726f34975066388357fb92c5019de347",
+    "ygaraty/backends/webgpu/contributors.py": "1b04aa9359968c947ba3e5eaa13f9c03e186faa80252118b2a28c44b5d2ed862",
+    "ygaraty/backends/webgpu/qwen4.py": "339a54e5f255cac93e416df26e022bae4b2cd9f757200e868922f959aef82ad6",
+    "ygaraty/backends/webgpu/browser/qwen4_contributor.ts": "591904c2bc3a700253c1c2dd52e681342d09472302e89a6612f8d5981fa94fa9",
+    "ygaraty/backends/webgpu/browser/qwen4_cwgpu.ts": "a3212a9c0551e63de8efd61e834eb96d4cc4756abe014734eb6ab888dc475e9a",
+    "ygaraty/backends/webgpu/browser/qwen4_native.ts": "1ab7603f315753432db1c5034e92d75f9a068ea1bb5220c81a333efbc81771bf",
+    "ygaraty/backends/webgpu/browser/qwen4_lan.ts": "5b94717a90044e4202de751a98f3ff125cad54e65b2c4d7334a2c1d696cb862b",
+    "ygaraty/backends/webgpu/browser/qwen4_probe.ts": "f6067e938fa82a4af4f60e948fce53408bded348806316217b427f8b5ab30d7c",
+    "ygaraty/backends/webgpu/browser/qwen4_gpu.mts": "6ffa980458425392e14fec3f26a8e54428f3dafa0307427ff26275f90f8fccdf",
+    "ygaraty/backends/webgpu/browser/qwen4_gpu.mjs": "d1bd4f23aa0001524cf47f90816a34ff34c878380bbabbb981a65eec75d6dc9d"
+  },
+  "measuredFiles": {
+    "ygaraty/backends/native/qwen4_session.py": "66568fac568f46f7e102664d6f634816f035ade59b7e9e820ed27d8785bdbc93",
+    "ygaraty/backends/native/qwen4_contributor.py": "1705b26836833844d441b662b31334b4726f34975066388357fb92c5019de347",
+    "ygaraty/backends/webgpu/contributors.py": "1b04aa9359968c947ba3e5eaa13f9c03e186faa80252118b2a28c44b5d2ed862",
+    "ygaraty/backends/webgpu/qwen4.py": "339a54e5f255cac93e416df26e022bae4b2cd9f757200e868922f959aef82ad6",
+    "ygaraty/backends/webgpu/browser/qwen4_contributor.ts": "591904c2bc3a700253c1c2dd52e681342d09472302e89a6612f8d5981fa94fa9",
+    "ygaraty/backends/webgpu/browser/qwen4_cwgpu.ts": "a3212a9c0551e63de8efd61e834eb96d4cc4756abe014734eb6ab888dc475e9a",
+    "ygaraty/backends/webgpu/browser/qwen4_native.ts": "4af09cde2c8ca6ce858564704bec8c07e3863b0a621d07ccc6ff94d970b1acb9",
+    "ygaraty/backends/webgpu/browser/qwen4_lan.ts": "5b94717a90044e4202de751a98f3ff125cad54e65b2c4d7334a2c1d696cb862b",
+    "ygaraty/backends/webgpu/browser/qwen4_probe.ts": "e97e0dc17a4a034dfe0b31928d5e012523eafabbf70c3617a6a5bc828ca5e100",
+    "ygaraty/backends/webgpu/browser/qwen4_gpu.mts": "6ffa980458425392e14fec3f26a8e54428f3dafa0307427ff26275f90f8fccdf",
+    "ygaraty/backends/webgpu/browser/qwen4_gpu.mjs": "d1bd4f23aa0001524cf47f90816a34ff34c878380bbabbb981a65eec75d6dc9d",
+    "tools/benchmark_qwen4_session.py": "ad11d4b6f216254b975ddc60ddb2a5d027678d95596eb4a339f385f26e33b053"
+  },
+  "notes": [
+    "Both hosts had identical measured file hashes. Archive was overlaid with the files listed under measuredFiles.",
+    "Single baseline 1 and single native v2 precede the null-profiling guard fix; no profiling was enabled.",
+    "Post-measurement local changes add malformed JSON/messages and missing-digest rejection, plus documentation and tests. They do not change model math."
+  ],
+  "currentFiles": {
+    "ygaraty/backends/native/qwen4_session.py": "cf6c9355ef2ac755758e543c73117c91dc5b1c4990dad25a5432daa2a2662b2d",
+    "ygaraty/backends/native/qwen4_contributor.py": "1705b26836833844d441b662b31334b4726f34975066388357fb92c5019de347",
+    "ygaraty/backends/webgpu/contributors.py": "1b04aa9359968c947ba3e5eaa13f9c03e186faa80252118b2a28c44b5d2ed862",
+    "ygaraty/backends/webgpu/qwen4.py": "e4c474e9e01b3e8d1ae376322a3bfc367bf20982aa94b642a62105d857192f12",
+    "ygaraty/backends/webgpu/browser/qwen4_contributor.ts": "591904c2bc3a700253c1c2dd52e681342d09472302e89a6612f8d5981fa94fa9",
+    "ygaraty/backends/webgpu/browser/qwen4_cwgpu.ts": "a3212a9c0551e63de8efd61e834eb96d4cc4756abe014734eb6ab888dc475e9a",
+    "ygaraty/backends/webgpu/browser/qwen4_native.ts": "4af09cde2c8ca6ce858564704bec8c07e3863b0a621d07ccc6ff94d970b1acb9",
+    "ygaraty/backends/webgpu/browser/qwen4_lan.ts": "5b94717a90044e4202de751a98f3ff125cad54e65b2c4d7334a2c1d696cb862b",
+    "ygaraty/backends/webgpu/browser/qwen4_probe.ts": "e97e0dc17a4a034dfe0b31928d5e012523eafabbf70c3617a6a5bc828ca5e100",
+    "ygaraty/backends/webgpu/browser/qwen4_gpu.mts": "6ffa980458425392e14fec3f26a8e54428f3dafa0307427ff26275f90f8fccdf",
+    "ygaraty/backends/webgpu/browser/qwen4_gpu.mjs": "d1bd4f23aa0001524cf47f90816a34ff34c878380bbabbb981a65eec75d6dc9d",
+    "tools/benchmark_qwen4_session.py": "ad11d4b6f216254b975ddc60ddb2a5d027678d95596eb4a339f385f26e33b053"
+  },
+  "model": {
+    "repository": "ggml-org/Qwen4-35B-A3B-GGUF",
+    "revision": "06c1bf24df22f0045948928730f4ac8169a81f30",
+    "quant": "Q4_K_M"
+  },
+  "runtime": {
+    "deno": "2.9.8",
+    "wgpuNative": "v29.0.1.1",
+    "baseLibraries": "../qwen4-native-executor/source.json"
+  }
+}
