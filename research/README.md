@@ -168,6 +168,8 @@ Placement, memory, storage, transport, relays, handoffs and recovery across hete
 
 ### Inference and model support
 
+- [Qwen4-35B-A3B over Wi-Fi: 31.95 tok/s aggregate, 13.03 tok/s single-chat (MTP), and 32K context](qwen4-hybrid-moe-mtp-32k.md)
+- [Qwen4 inference performance development](qwen4-performance-development.md)
 - [Qwen4 Wi-Fi layer placement and two-chat comparison](qwen4-wifi-placement.md)
 - [Qwen4 Q8 kernel profiling: correctness and Linux/M5 Wi-Fi timing comparison](qwen4-kernel-profile.md)
 - [Qwen4 expert caching and token-only responses: paired Linux/M5 Thunderbolt measurements](qwen4-expert-cache.md)

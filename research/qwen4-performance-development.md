@@ -21,6 +21,9 @@ Each row compares its own control and candidate. Hardware, prompt lengths and co
 | Pipeline prefill and skip intermediate projections | Two-stage prompt benchmark | Mean TTFT 8.22 → 3.81 s and completion 9.95 → 5.53 s. [Four-way control](qwen4-prefill-four-way.md) |
 | Widen prefill and align tail batches | 28/12 split, opening a 1,024-token document | Width-4 control 41.41 → 27.54 s streamed TTFT in the first experiment. Fresh width-16 control 27.82 → 22.48 s with width 32 and aligned tails. [First experiment](qwen4-opening-prefill.md) · [Second experiment](qwen4-opening-under25.md) |
 | Reuse state across turns or fork a shared prefix across chats | Document follow-ups / four chats sharing 1,536 tokens | Follow-up TTFT 43.56 → 1.08 s. In the separate cross-chat test, median TTFT 317.67 → 138.73 s. Both matched their replay controls. [Warm turns](qwen4-warm-conversation.md) · [Shared prefixes](qwen4-shared-prefix.md) |
+| Rebalance split (20/20 → 16/24), add true 2-row microbatching, and move 30/40 routed MoE layers to GPU | 4 distinct warm chats (256 tok) over Wi-Fi | 11.73–15.28 → **25.40** (20/20 2-row) → **31.95 tok/s** (16/24 hybrid GPU MoE), median ITL 261 → **124.9 ms**, completion 69.60 → **35.06 s**. [Hybrid MoE + MTP + 32K report](qwen4-hybrid-moe-mtp-32k.md) |
+| Add native `Q4_0` MTP draft head (`PAIR.Q4_0`) with 2-token verify and PLE rollback | 16/24 single-chat greedy decode (64 tok) over Wi-Fi | 8.57 → **12.94–13.03 tok/s** (+52%, 8.9 ms/draft, 88% acceptance, exact greedy parity). [Hybrid MoE + MTP + 32K report](qwen4-hybrid-moe-mtp-32k.md) |
+| Switch KV cache to FP16, add 32K QSA sparse indexer, and default `ygaraty launch qwen4-35B-A3B` to 16/24 @ 32K | Single-chat 32K context over Wi-Fi | Ready in 24.3 s; **11.54 tok/s** short prompt, **10.05 tok/s** on 3,579-tok needle-in-a-haystack with exact recall. [Hybrid MoE + MTP + 32K report](qwen4-hybrid-moe-mtp-32k.md) |
 
 ## What still limits decode
 

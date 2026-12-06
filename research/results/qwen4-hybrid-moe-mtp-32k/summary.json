@@ -1,0 +1,103 @@
+{
+  "experiment": "qwen4-hybrid-moe-mtp-32k",
+  "date": "2026-12-06",
+  "model": "Qwen4-35B-A3B-Q4_K_M",
+  "transport": "Wi-Fi LAN",
+  "hardware": {
+    "worker_0_linux": {
+      "cpu": "AMD Ryzen 9 PRO 6950H",
+      "gpu": "AMD Radeon 680M (RADV Vulkan)",
+      "ram_gib": 28,
+      "cpu_expert_threads": 8,
+      "max_gpu_moe_layers": 10
+    },
+    "worker_1_macos": {
+      "soc": "Apple M5",
+      "gpu": "Apple M5 (Metal)",
+      "ram_gib": 24,
+      "cpu_expert_threads": 4,
+      "max_gpu_moe_layers": 20
+    }
+  },
+  "progression": [
+    {
+      "stage": "baseline_28_12_cpu_experts",
+      "split": [28, 12],
+      "gpu_moe_layers": [0, 0],
+      "decode_batch_max": 1,
+      "context": 2048,
+      "workload": "4_warm_chats_256_tokens",
+      "aggregate_tok_s": 11.73,
+      "prior_doc_aggregate_tok_s": 15.28,
+      "median_itl_ms": 261.0,
+      "completion_s": 69.60
+    },
+    {
+      "stage": "balanced_20_20_two_row_microbatch",
+      "split": [20, 20],
+      "gpu_moe_layers": [0, 0],
+      "decode_batch_max": 2,
+      "context": 2048,
+      "workload": "4_warm_chats_256_tokens",
+      "aggregate_tok_s": 25.40,
+      "parity": "bit_identical_sha256_vs_1row"
+    },
+    {
+      "stage": "hybrid_16_24_gpu_moe_two_row",
+      "split": [16, 24],
+      "gpu_moe_layers": [10, 20],
+      "cpu_moe_layers": [6, 4],
+      "decode_batch_max": 2,
+      "context": 2048,
+      "workload": "4_warm_chats_256_tokens",
+      "aggregate_tok_s": 31.95,
+      "median_itl_ms": 124.9,
+      "completion_s": 35.06,
+      "m5_rss_gib": 1.73,
+      "m5_memory_pressure": 1,
+      "linux_rss_gib": 2.89
+    },
+    {
+      "stage": "single_chat_16_24_no_mtp",
+      "split": [16, 24],
+      "gpu_moe_layers": [10, 20],
+      "mtp": false,
+      "context": 2048,
+      "workload": "single_chat_64_tokens_greedy",
+      "single_chat_tok_s": 8.57
+    },
+    {
+      "stage": "single_chat_16_24_q4_0_mtp",
+      "split": [16, 24],
+      "gpu_moe_layers": [10, 20],
+      "mtp": true,
+      "mtp_quant": "Q4_0",
+      "mtp_draft_ms": 8.9,
+      "mtp_draft1_acceptance": 0.88,
+      "context": 2048,
+      "workload": "single_chat_64_tokens_greedy",
+      "single_chat_tok_s_range": [12.94, 13.03],
+      "speedup_vs_no_mtp": 1.52,
+      "parity": "exact_64_token_greedy_match"
+    },
+    {
+      "stage": "launch_qwen4_35b_a3b_32k_fp16_qsa",
+      "split": [16, 24],
+      "gpu_moe_layers": [10, 20],
+      "kv_dtype": "float16",
+      "sparse_attention": "QSA_4tok_pool_top512",
+      "context": 32768,
+      "slots": 1,
+      "ready_s": 24.3,
+      "short_prompt_tokens": 38,
+      "short_prompt_tok_s": 11.54,
+      "needle_prompt_tokens": 3579,
+      "needle_tok_s": 10.05,
+      "needle_expected": "BLUE-FALCON-7429",
+      "needle_recalled": true,
+      "m5_rss_gib": 1.74,
+      "m5_memory_pressure": 1,
+      "linux_rss_gib": 2.91
+    }
+  ]
+}
