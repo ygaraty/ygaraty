@@ -21,9 +21,13 @@ class Qwen4StandardCliTests(unittest.TestCase):
 
     def test_launch_parser_accepts_positional_qwen4_model(self):
         p = launch.add_parser(argparse.ArgumentParser().add_subparsers())
-        args = p.parse_args(["qwen4-35B-A3B", "--port", "18888"])
+        args = p.parse_args(
+            ["qwen4-35B-A3B", "--port", "18888", "--warmup", "--mtp-drafts", "2"]
+        )
         self.assertEqual(args.model_pos, "qwen4-35B-A3B")
         self.assertEqual(args.port, 18888)
+        self.assertTrue(args.warmup)
+        self.assertEqual(args.mtp_drafts, 2)
         self.assertIsNone(args.contributors)
 
     def test_contribute_builds_native_qwen4_command(self):

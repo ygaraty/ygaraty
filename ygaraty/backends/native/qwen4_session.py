@@ -62,6 +62,8 @@ class Slot:
         self.activation_batch_max = 4
         self.prefix_fork = False
         self.prefill_batch = 1
+        self.mtp_verify = False
+        self.mtp_head = False
         self.seen = 0.0
 
     def call(self, operation, body=b"", position=0, timeout=120):
@@ -175,7 +177,18 @@ class ChatSlot:
 
 class Session:
     def __init__(
-        self, manifest, identity, tokenizer, workers, split, key, api_key, max_chats=1
+        self,
+        manifest,
+        identity,
+        tokenizer,
+        workers,
+        split,
+        key,
+        api_key,
+        max_chats=1,
+        *,
+        warmup=False,
+        mtp_drafts=1,
     ):
         c = manifest["config"]
         bounds = [0, c["layers"]] if workers == 1 else [0, split, c["layers"]]
@@ -191,8 +204,14 @@ class Session:
 
         if max_chats not in (1, 2, 4):
             raise ValueError("max_chats must be 1, 2 or 4")
+        if mtp_drafts not in (0, 1, 2):
+            raise ValueError("mtp_drafts must be 0, 1 or 2")
         self.generation_defaults = {}
         self.max_chats = max_chats
+        self.mtp_drafts = mtp_drafts
+        self.warmup_enabled = bool(warmup)
+        self.warmed = not self.warmup_enabled
+        self._warmup_started = False
         self.available = set(range(max_chats))
         self.prefix_flights = {}
         self.warm_slots = {}  # Idle slot -> (conversation, prefill settings, consumed IDs), oldest first.
@@ -226,6 +245,8 @@ class Session:
             slot.activation_batch_max = tail_width if type(tail_width) is int and tail_width in (16, 32) else 4
             slot.activation_batch = data.get("activationBatch") is True
             slot.prefix_fork = data.get("prefixFork") is True
+            slot.mtp_verify = data.get("mtpVerify") is True
+            slot.mtp_head = data.get("mtpHead") is True
             slot.prefill_batch = size
             slot.worker = secrets.token_hex(24)
             slot.seen = time.monotonic()
@@ -263,7 +284,7 @@ class Session:
 
     def chat_status(self):
         workers = self.status()["workers"]
-        ready = all(w["ready"] for w in workers)
+        ready = all(w["ready"] for w in workers) and self.warmed
         with self.chat_lock:
             active = self.max_chats - len(self.available)
         return {
@@ -274,6 +295,7 @@ class Session:
                 "network": "relay",
                 "context_tokens": self.config["context"],
                 "slots": self.max_chats,
+                "warmed": self.warmed,
                 "stats": {"active_requests": active},
                 "workers": [
                     {"stage": chr(ord("A") + w["slot"]),
@@ -282,6 +304,42 @@ class Session:
                 ],
             },
         }
+
+    def maybe_start_warmup(self):
+        if not self.warmup_enabled:
+            return
+        with self.join_lock:
+            if self._warmup_started or self.warmed:
+                return
+            if not all(s.ready and not s.failed for s in self.slots):
+                return
+            self._warmup_started = True
+
+        def _run():
+            try:
+                # Wait briefly for contributors to enter their /qwen4/exchange poll loop.
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    if all(s.polling for s in self.slots):
+                        break
+                    time.sleep(0.05)
+                self.generate(
+                    {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 2,
+                        "temperature": 0,
+                    }
+                )
+                for slot in self.slots:
+                    slot.call("reset")
+                with self.chat_lock:
+                    self.warm_slots.clear()
+            except Exception as err:
+                print(f"Qwen4 warmup warning: {err}", flush=True)
+            finally:
+                self.warmed = True
+
+        threading.Thread(target=_run, name="qwen4-warmup", daemon=True).start()
 
     def generate(self, data, on_text=None):
         if not isinstance(data, dict):
@@ -488,21 +546,37 @@ class Session:
                     dispatch, self.slots[0], "step", struct.pack("<I", ids[resumed]), resumed
                 )
             tokens = tokens[prefix:]
+            use_mtp = (
+                self.mtp_drafts > 0
+                and self.max_chats == 1
+                and not verify
+                and len(self.slots) == 2
+                and all(s.mtp_verify for s in self.slots)
+                and self.slots[-1].mtp_head
+                and maximum >= 2
+            )
+            mtp_k = self.mtp_drafts if use_mtp else 0
+            mtp_drafts = []
             for position, token in enumerate(tokens, start=prefix):
                 before = time.perf_counter()
                 omit = skip and position + 1 < len(ids)
+                seed_mtp = use_mtp and position + 1 == len(ids)
                 boundary = b""
                 times = []
                 batch_widths = []
                 for slot in self.slots:
-                    payload = struct.pack("<I", token) + boundary
-                    operation = (
-                        "step-token"
-                        if slot is self.slots[-1] and not verify
-                        else "step"
-                    )
-                    if omit and slot is self.slots[-1]:
-                        operation = "prefill"
+                    if seed_mtp and slot is self.slots[-1]:
+                        payload = struct.pack("<II", mtp_k, token) + boundary
+                        operation = "step-token-mtp"
+                    else:
+                        payload = struct.pack("<I", token) + boundary
+                        operation = (
+                            "step-token"
+                            if slot is self.slots[-1] and not verify
+                            else "step"
+                        )
+                        if omit and slot is self.slots[-1]:
+                            operation = "prefill"
                     if slot is self.slots[0] and future is not None:
                         boundary, seconds, digest, _, batch = future.result()
                         future = None
@@ -521,7 +595,7 @@ class Session:
                     times.append(seconds)
                     batch_widths.append(batch)
                     expected = (
-                        (0 if omit else 4)
+                        ((1 + mtp_k) * 4 if seed_mtp else (0 if omit else 4))
                         if slot is self.slots[-1]
                         else self.config["hc"] * self.config["hidden"] * 4
                     )
@@ -534,7 +608,12 @@ class Session:
                     ):
                         slot.failed = True
                         raise ValueError("Non-finite contributor boundary")
-                top = None if omit else struct.unpack("<I", boundary)[0]
+                if seed_mtp:
+                    unpacked = struct.unpack(f"<{1 + mtp_k}I", boundary)
+                    top = unpacked[0]
+                    mtp_drafts = list(unpacked[1:])
+                else:
+                    top = None if omit else struct.unpack("<I", boundary)[0]
                 if not omit and (
                     top >= self.vocab or (verify and len(digest) != 64)
                 ):
@@ -558,11 +637,118 @@ class Session:
                         piece = decoder.decode(self.tokenizer.token_bytes(top))
                         if piece:
                             on_text(piece)
+                    if seed_mtp:
+                        break
                     if len(generated) < maximum and top not in (
                         248044,
                         248046,
                     ):
                         tokens.append(top)
+            if use_mtp and generated and generated[-1] not in (248044, 248046):
+                cur_pos = len(ids)
+                prev_commit = 0
+                try:
+                    while (
+                        len(generated) < maximum
+                        and generated[-1] not in (248044, 248046)
+                        and cur_pos + 2 <= self.config["context"]
+                    ):
+                        cand = [generated[-1], *mtp_drafts]
+                        max_m = min(
+                            len(cand),
+                            self.config["context"] - cur_pos,
+                            maximum - len(generated) + 1,
+                        )
+                        cand = cand[:max_m]
+                        if len(cand) < 2:
+                            # Final single token: flush pending head commit then run normal step-token
+                            if prev_commit > 0:
+                                dispatch(
+                                    self.slots[0],
+                                    "commit-verify",
+                                    struct.pack("<I", prev_commit),
+                                    cur_pos,
+                                )
+                                prev_commit = 0
+                            before = time.perf_counter()
+                            b0, s0, _, _, _ = dispatch(
+                                self.slots[0], "step", struct.pack("<I", cand[0]), cur_pos
+                            )
+                            b1, s1, _, _, _ = dispatch(
+                                self.slots[1],
+                                "step-token",
+                                struct.pack("<I", cand[0]) + b0,
+                                cur_pos,
+                            )
+                            top = struct.unpack("<I", b1)[0]
+                            generated.append(top)
+                            cur_pos += 1
+                            samples.append(
+                                dict(
+                                    position=cur_pos,
+                                    top=top,
+                                    logitsSha256=None,
+                                    workerSeconds=[s0, s1],
+                                    totalSeconds=time.perf_counter() - before,
+                                )
+                            )
+                            if decoder is not None and top not in (248044, 248046):
+                                piece = decoder.decode(self.tokenizer.token_bytes(top))
+                                if piece:
+                                    on_text(piece)
+                            break
+                        before = time.perf_counter()
+                        m = len(cand)
+                        head_pkt = struct.pack(f"<II{m}I", prev_commit, m, *cand)
+                        b0, s0, _, _, _ = dispatch(self.slots[0], "verify", head_pkt, cur_pos)
+                        if len(b0) != m * stride:
+                            self.slots[0].failed = True
+                            raise ValueError("Invalid head verify boundary size")
+                        tail_pkt = struct.pack(f"<II{m}I", mtp_k, m, *cand) + b0
+                        b1, s1, _, _, _ = dispatch(self.slots[1], "verify", tail_pkt, cur_pos)
+                        if len(b1) < 8 or len(b1) % 4:
+                            self.slots[1].failed = True
+                            raise ValueError("Invalid tail verify reply")
+                        vals = struct.unpack(f"<{len(b1) // 4}I", b1)
+                        accepted = vals[0]
+                        if not 1 <= accepted <= m or len(vals) != 1 + accepted + mtp_k:
+                            self.slots[1].failed = True
+                            raise ValueError("Invalid tail verify counts")
+                        acc_toks = list(vals[1 : 1 + accepted])
+                        mtp_drafts = list(vals[1 + accepted :])
+                        prev_commit = accepted
+                        step_elapsed = (time.perf_counter() - before) / accepted
+                        stopped = False
+                        for tok in acc_toks:
+                            cur_pos += 1
+                            generated.append(tok)
+                            samples.append(
+                                dict(
+                                    position=cur_pos,
+                                    top=tok,
+                                    logitsSha256=None,
+                                    workerSeconds=[s0 / accepted, s1 / accepted],
+                                    mtpAccepted=accepted,
+                                    totalSeconds=step_elapsed,
+                                )
+                            )
+                            if decoder is not None and tok not in (248044, 248046):
+                                piece = decoder.decode(self.tokenizer.token_bytes(tok))
+                                if piece:
+                                    on_text(piece)
+                            if tok in (248044, 248046) or len(generated) >= maximum:
+                                stopped = True
+                                break
+                        if stopped:
+                            break
+                finally:
+                    if prev_commit > 0:
+                        dispatch(
+                            self.slots[0],
+                            "commit-verify",
+                            struct.pack("<I", prev_commit),
+                            cur_pos,
+                        )
             if decoder is not None:
                 final_piece = decoder.decode(b"", final=True)
                 if final_piece:
@@ -759,6 +945,7 @@ def handler(session):
                     slot = session.find(self.headers.get("X-Worker", ""))
                     if path == "/qwen4/ready":
                         slot.ready = True
+                        session.maybe_start_warmup()
                         result = dict(ok=True)
                     elif path == "/qwen4/leave":
                         with slot.condition:
@@ -841,7 +1028,18 @@ def add_parser(commands):
     return p
 
 
-def load_session(gguf, workers, split, key, api_key, max_chats, context=None):
+def load_session(
+    gguf,
+    workers,
+    split,
+    key,
+    api_key,
+    max_chats,
+    context=None,
+    *,
+    warmup=False,
+    mtp_drafts=1,
+):
     from ..webgpu.checkpoints.qwen4_gguf import Model
     from ..webgpu.checkpoints.qwen4_tokenizer import TextTokenizer
 
@@ -865,6 +1063,8 @@ def load_session(gguf, workers, split, key, api_key, max_chats, context=None):
         key,
         api_key,
         max_chats,
+        warmup=warmup,
+        mtp_drafts=mtp_drafts,
     )
 
 

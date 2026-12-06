@@ -202,8 +202,8 @@ export class Qwen4MtpHead {
     const c = this.c, g = this.g, gpu = this.gpu;
     const f = Float32Array.from({ length: 32 }, (_, j) => c.rope_theta ** (-2 * j / 64));
     this.kvState = [
-      gpu.buffer(c.context * g.kv * 4),
-      gpu.buffer(c.context * g.kv * 4),
+      gpu.buffer(c.context * g.kv * 2),
+      gpu.buffer(c.context * g.kv * 2),
       gpu.upload(f),
     ];
     return this.kvState;
@@ -277,9 +277,9 @@ export class Qwen4MtpHead {
     gpu.norm(key, kn, keyNorm, 1, { size: 256, groups: c.kv_heads, eps: c.eps });
     gpu.rope(query, kv[2], 1, c.heads, g.attention, 256, pos);
     gpu.rope(keyNorm, kv[2], 1, c.kv_heads, g.kv, 256, pos);
-    gpu.store(keyNorm, kv[0], 1, pos, c.context, "f32", g);
-    gpu.store(value, kv[1], 1, pos, c.context, "f32", g);
-    gpu.attention(query, kv[0], kv[1], qg, attn, 1, pos, c.context, "f32", part, ml, g);
+    gpu.store(keyNorm, kv[0], 1, pos, c.context, "f16", g);
+    gpu.store(value, kv[1], 1, pos, c.context, "f16", g);
+    gpu.attention(query, kv[0], kv[1], qg, attn, 1, pos, c.context, "f16", part, ml, g);
     gpu.matmul(o, attn, attnOut, 1);
     this.element(2, attnOut, attnMix.inject, this.res, n, c.hidden, 1 / c.hc);
     await gpu.end();

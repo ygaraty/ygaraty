@@ -168,6 +168,8 @@ def run(args):
         (args.keys / "owner.key").read_text().strip(),
         args.slots,
         context=context,
+        warmup=getattr(args, "warmup", False),
+        mtp_drafts=getattr(args, "mtp_drafts", 1),
     )
     session.generation_defaults = dict(
         max_tokens=output_limit,

@@ -3,6 +3,7 @@
 import type { createCwgpu } from "./qwen4_cwgpu.ts";
 import { cpuExperts } from "./qwen4_cpu_experts.ts";
 import { Qwen4GpuMoe } from "./qwen4_gpu_moe.ts";
+import { Qwen4MtpHead } from "./qwen4_mtp.ts";
 import { openStage } from "./qwen4_native.ts";
 import { tokenBody, topToken } from "./qwen4_response.mjs";
 
@@ -12,6 +13,7 @@ interface Config {
   identity: string;
   slot: number;
   manifest: string;
+  mtpManifest?: string | null;
   nativeLibrary: string;
   cpuExpertLibrary?: string;
   cpuExpertThreads?: number;
@@ -63,6 +65,10 @@ async function request(
 }
 let cpu: ReturnType<typeof cpuExperts> | undefined;
 let model: Awaited<ReturnType<typeof openStage>> | undefined;
+let mtp: Qwen4MtpHead | undefined;
+let pleBeforeVerify: ReturnType<NonNullable<typeof model>["ple"]["snapshot"]> | null = null;
+let verifyHeadTokens: Uint32Array | null = null;
+let verifyHeadStart = 0;
 try {
   const joined = await (await request(
     "/qwen4/join",
@@ -74,6 +80,8 @@ try {
       prefixFork: true,
       activationBatch: true,
       activationBatchMax: 32,
+      mtpVerify: true,
+      mtpHead: Boolean(config.mtpManifest),
       prefillBatch: config.slot === 0 && config.cpuExpertLibrary && Deno.build.os === "linux" ? 32 : 1,
     })),
   )).json();
@@ -129,12 +137,18 @@ try {
     gpu.reuseStaging = true;
     gpu.shortHandoffWait = true;
   }
+  if (config.mtpManifest && stage.last === manifest.config.layers) {
+    const mtpManifest = JSON.parse(await Deno.readTextFile(config.mtpManifest));
+    mtpManifest.config.context = joined.context;
+    mtp = new Qwen4MtpHead(model.gpu, mtpManifest, 512 * 1024 * 1024);
+  }
   await (await request("/qwen4/ready", new Uint8Array())).arrayBuffer();
   console.log(
     JSON.stringify({
       ready: true,
       executor: "c-wgpu",
       routedExperts: cpu ? "cpu-repack" : "gpu",
+      mtpHead: Boolean(mtp),
       tensorIO: model.tensorIO,
       moeBatchSize: model.moeBatchSize,
       adapter: model.adapter,
@@ -201,6 +215,116 @@ try {
     } else if (operation === "reset") {
       if (raw.byteLength) throw Error("Unexpected reset payload");
       model.reset();
+      mtp?.reset();
+      pleBeforeVerify = null;
+      verifyHeadTokens = null;
+    } else if (operation === "commit-verify") {
+      if (raw.byteLength !== 4) throw Error("Invalid commit-verify payload");
+      const accepted = new DataView(raw).getUint32(0, true);
+      await stage.commitVerify(accepted);
+      if (pleBeforeVerify && verifyHeadTokens && accepted < verifyHeadTokens.length) {
+        model.ple.restore(pleBeforeVerify);
+        for (let j = 0; j < accepted; j++) {
+          await model.ple.lookup(verifyHeadTokens[j], verifyHeadStart + j);
+        }
+      }
+      pleBeforeVerify = null;
+      verifyHeadTokens = null;
+    } else if (operation === "step-token-mtp") {
+      const width = manifest.config.hidden * manifest.config.hc;
+      const expected = 8 + (stage.first === 0 ? 0 : width * 4);
+      if (
+        !mtp || stage.last !== manifest.config.layers ||
+        raw.byteLength !== expected || position !== stage.position
+      ) {
+        throw Error("Invalid step-token-mtp payload");
+      }
+      const view = new DataView(raw);
+      const K = view.getUint32(0, true);
+      const token = view.getUint32(4, true);
+      const hidden = stage.first === 0 ? undefined : new Float32Array(raw.slice(8));
+      const nextTok = await model.runToken(token, hidden);
+      const out = new Uint32Array(1 + K);
+      out[0] = nextTok;
+      if (K > 0) {
+        let dTok = await mtp.step(nextTok, stage.x, mtp.position, true);
+        out[1] = dTok;
+        for (let k = 1; k < K; k++) {
+          dTok = await mtp.step(dTok, mtp.res, mtp.position, true);
+          out[1 + k] = dTok;
+        }
+      }
+      body = new Uint8Array(out.buffer);
+      modelMs = performance.now() - started;
+    } else if (operation === "verify") {
+      const width = manifest.config.hidden * manifest.config.hc;
+      const view = new DataView(raw);
+      if (stage.first === 0) {
+        if (raw.byteLength < 12) throw Error("Invalid head verify payload");
+        const prevCommit = view.getUint32(0, true);
+        const M = view.getUint32(4, true);
+        if (M < 2 || M > 8 || raw.byteLength !== (2 + M) * 4) {
+          throw Error("Invalid head verify batch");
+        }
+        if (prevCommit > 0) {
+          await stage.commitVerify(prevCommit);
+          if (pleBeforeVerify && verifyHeadTokens && prevCommit < verifyHeadTokens.length) {
+            model.ple.restore(pleBeforeVerify);
+            for (let j = 0; j < prevCommit; j++) {
+              await model.ple.lookup(verifyHeadTokens[j], verifyHeadStart + j);
+            }
+          }
+          pleBeforeVerify = null;
+          verifyHeadTokens = null;
+        }
+        if (position !== stage.position) throw Error("Invalid head verify position");
+        const tokens = Uint32Array.from({ length: M }, (_, j) => view.getUint32((2 + j) * 4, true));
+        pleBeforeVerify = model.ple.snapshot();
+        verifyHeadTokens = tokens;
+        verifyHeadStart = stage.position;
+        const res = (await stage.verify(tokens)) as Float32Array<ArrayBuffer>;
+        body = new Uint8Array(res.buffer);
+        modelMs = performance.now() - started;
+      } else {
+        if (!mtp || stage.last !== manifest.config.layers || raw.byteLength < 12) {
+          throw Error("Invalid tail verify payload");
+        }
+        const K = view.getUint32(0, true);
+        const M = view.getUint32(4, true);
+        const floatBase = (2 + M) * 4;
+        if (
+          M < 2 || M > 8 || K > 4 ||
+          raw.byteLength !== floatBase + M * width * 4 ||
+          position !== stage.position
+        ) {
+          throw Error("Invalid tail verify batch");
+        }
+        const tokens = Uint32Array.from({ length: M }, (_, j) => view.getUint32((2 + j) * 4, true));
+        const inputs = Array.from({ length: M }, (_, j) =>
+          new Float32Array(raw.slice(floatBase + j * width * 4, floatBase + (j + 1) * width * 4)));
+        const preds = (await stage.verify(tokens, inputs)) as Uint32Array;
+        let accepted = 1;
+        for (let k = 0; k < M - 1; k++) {
+          if (preds[k] === tokens[k + 1]) accepted++;
+          else break;
+        }
+        const hBuf = await stage.commitVerify(accepted);
+        const rejectedExtra = Math.max(0, (M - 2) - Math.max(0, accepted - 2));
+        mtp.position = Math.max(0, mtp.position - rejectedExtra);
+        const out = new Uint32Array(1 + accepted + K);
+        out[0] = accepted;
+        for (let j = 0; j < accepted; j++) out[1 + j] = preds[j];
+        if (K > 0) {
+          let dTok = await mtp.step(preds[accepted - 1], hBuf, mtp.position, true);
+          out[1 + accepted] = dTok;
+          for (let k = 1; k < K; k++) {
+            dTok = await mtp.step(dTok, mtp.res, mtp.position, true);
+            out[1 + accepted + k] = dTok;
+          }
+        }
+        body = new Uint8Array(out.buffer);
+        modelMs = performance.now() - started;
+      }
     } else if (operation === "prefill-activations") {
       const width = manifest.config.hidden * manifest.config.hc;
       const count = raw.byteLength / (4 + width * 4);
@@ -304,6 +428,7 @@ try {
     } catch { /* Coordinator may already be stopped. */ }
   }
   cpu?.close();
+  mtp?.destroy();
   model?.close();
   for (const signal of ["SIGTERM", "SIGINT"] as const) {
     Deno.removeSignalListener(signal, stop);

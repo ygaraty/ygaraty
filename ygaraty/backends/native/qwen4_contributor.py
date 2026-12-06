@@ -77,18 +77,61 @@ def main(argv=None):
     deno = shutil.which("deno")
     if not deno:
         p.error("Deno 2 is required for Qwen4 host scheduling")
+    from ..webgpu.checkpoints import gguf_remote
     from ..webgpu.checkpoints.qwen4_gguf import Model
 
     with Model(args.gguf) as model:
         manifest = model.manifest()
     print("Verifying local Qwen4 shards…", flush=True)
     identity = model_identity(manifest)
+    mtp_env = os.getenv("YGARATY_QWEN4_MTP_GGUF")
+    mtp_gguf = (
+        Path(mtp_env).expanduser()
+        if mtp_env
+        else args.gguf.parent / "mtp-Qwen4-35B-A3B-Q4_0.gguf"
+    )
+    mtp_manifest = None
+    if mtp_gguf.is_file():
+        mtp_header = gguf_remote.read_split_headers([mtp_gguf])
+        cfg = manifest["config"]
+        mtp_manifest = dict(
+            path=str(mtp_gguf.resolve()),
+            config=dict(
+                hidden=cfg["hidden"],
+                hc=cfg["hc"],
+                eps=cfg["eps"],
+                heads=cfg["heads"],
+                kv_heads=cfg["kv_heads"],
+                head_dim=cfg["head_dim"],
+                rope_dims=cfg["rope_dims"],
+                rope_theta=cfg["rope_theta"],
+                experts=cfg["experts"],
+                top_k=cfg["top_k"],
+                context=cfg["context"],
+                layer=cfg["layers"],
+            ),
+            tensors={
+                name: dict(
+                    kind=t.kind,
+                    shape=list(t.shape),
+                    offset=t.offset,
+                    nbytes=t.nbytes,
+                    row_bytes=t.row_bytes,
+                    shard=0,
+                )
+                for name, t in mtp_header.tensors.items()
+            },
+        )
     with tempfile.TemporaryDirectory(
         prefix="ygaraty-qwen4-contributor-"
     ) as temporary:
         root = Path(temporary)
         manifest_file = root / "manifest.json"
         manifest_file.write_text(json.dumps(manifest))
+        mtp_manifest_file = None
+        if mtp_manifest is not None:
+            mtp_manifest_file = root / "mtp_manifest.json"
+            mtp_manifest_file.write_text(json.dumps(mtp_manifest))
         config = root / "contributor.json"
         config.write_text(
             json.dumps(
@@ -98,6 +141,7 @@ def main(argv=None):
                     identity=identity,
                     slot=args.slot,
                     manifest=str(manifest_file),
+                    mtpManifest=str(mtp_manifest_file) if mtp_manifest_file else None,
                     cpuExpertLayerBatch=args.cpu_expert_layer_batch,
                     cpuExpertThreads=args.cpu_expert_threads or 4,
                     cpuExpertLibrary=str(args.cpu_expert_library.resolve()) if args.cpu_expert_library else None,

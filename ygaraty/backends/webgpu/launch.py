@@ -360,6 +360,18 @@ def add_parser(commands):
         help="Concurrent conversation slots, 1–16",
     )
     parser.add_argument(
+        "--warmup",
+        action="store_true",
+        help="Run a short warmup pass after workers join so shaders and caches are hot before the first chat",
+    )
+    parser.add_argument(
+        "--mtp-drafts",
+        type=int,
+        choices=(0, 1, 2),
+        default=1,
+        help="Qwen4 speculative MTP draft tokens per step when local MTP head is present (0 disables, default 1)",
+    )
+    parser.add_argument(
         "--host",
         default="127.0.0.1",
         help="Local bind address (public sharing works on loopback)",
