@@ -27,7 +27,7 @@ export async function openStage(
   const synchronous = tensorIO === "sync" ||
     tensorIO === "auto" && !!nativeLibrary;
   const manifest = JSON.parse(await Deno.readTextFile(manifestPath));
-  if (contextOverride && Number.isSafeInteger(contextOverride) && contextOverride >= 1 && contextOverride <= 32768) {
+  if (contextOverride && Number.isSafeInteger(contextOverride) && contextOverride >= 1 && contextOverride <= 131072) {
     manifest.config.context = contextOverride;
   }
   const files = await Promise.all(

@@ -343,7 +343,7 @@ export class Qwen4TokenStage {
             c.head_dim !== 256 || c.rope_dims !== 64 || c.dh !== 128 ||
             c.kernel !== 4 || c.ple_kernel !== 4 ||
             c.eps !== 1e-6 && Math.abs(c.eps - 1e-6) > 1e-12 || c.hidden % 64 ||
-            c.hc < 2 || c.context > 32768 ||
+            c.hc < 2 || c.context > 131072 ||
             !Number.isSafeInteger(first) || !Number.isSafeInteger(last) ||
             c.context < 1 || c.kh < 1 || c.kv_heads < 1 || c.top_k < 1 ||
             c.top_k > c.experts || c.vh % c.kh || c.heads % c.kv_heads ||

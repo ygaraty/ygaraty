@@ -82,9 +82,9 @@ def run(args):
         DEFAULT_REPLY_TOKENS if args.generate is None else args.generate
     )
     context = 32768 if args.context is None else args.context
-    if not 2048 <= context <= 32768 or not 1 <= output_limit <= MAX_REPLY_TOKENS:
+    if not 2048 <= context <= 131072 or not 1 <= output_limit <= MAX_REPLY_TOKENS:
         raise ValueError(
-            f"Qwen4 supports 2048–32768 context tokens and generates 1–{MAX_REPLY_TOKENS} tokens"
+            f"Qwen4 supports 2048–131072 context tokens and generates 1–{MAX_REPLY_TOKENS} tokens"
         )
     if (
         args.route not in ("auto", "relay")

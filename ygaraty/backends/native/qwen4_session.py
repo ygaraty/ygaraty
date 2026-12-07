@@ -1068,8 +1068,8 @@ def load_session(
         manifest = model.manifest()
     identity = model_identity(manifest)
     if context is not None:
-        if not isinstance(context, int) or not 1 <= context <= 32768:
-            raise ValueError("Context must be between 1 and 32768")
+        if not isinstance(context, int) or not 1 <= context <= 131072:
+            raise ValueError("Context must be between 1 and 131072")
         manifest["config"]["context"] = context
     return Session(
         manifest,
