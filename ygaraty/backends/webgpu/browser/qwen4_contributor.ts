@@ -109,34 +109,20 @@ try {
     throw Error("Context differs from local model");
   }
   let gpuMoe: Qwen4GpuMoe | undefined;
-  // Byte-budgeted GPU MoE residency:
-  // - If all assigned layers fit within 11.5 GiB on Apple Metal (e.g. IQ2_S: ~10.8 GiB for all 40L),
-  //   keep 100% of MoE layers on GPU with zero CPU experts.
-  // - Otherwise (hybrid GPU + CPU, e.g. Q4_K_M on 24 GiB M5), cap GPU MoE at 8.8 GiB (20L) on darwin
-  //   and 4.4 GiB (10L) on Linux RADV so GPU + CPU experts stay within safe memory pressure.
-  const fullBudget = Deno.build.os === "darwin" ? 11.5 * 1024 * 1024 * 1024 : 4.4 * 1024 * 1024 * 1024;
-  const hybridBudget = Deno.build.os === "darwin" ? 8.8 * 1024 * 1024 * 1024 : 4.4 * 1024 * 1024 * 1024;
-  let totalStageMoEBytes = 0;
-  for (let i = stage.first; i < stage.last; i++) {
+  // Empirically verified safe GPU MoE residency budgets:
+  // - Apple M5 (24 GiB Metal): 8.65 GiB (holds 20L of Q4_K_M or 36L of IQ2_S with exact outputs at pressure=1)
+  // - Linux Radeon 680M (RADV): 4.4 GiB (holds 10L of Q4_K_M or ~18L of IQ2_S)
+  const maxGpuBytes = Deno.build.os === "darwin" ? 8.65 * 1024 * 1024 * 1024 : 4.4 * 1024 * 1024 * 1024;
+  let gpuFirst = stage.last;
+  let accGpuBytes = 0;
+  for (let i = stage.last - 1; i >= stage.first; i--) {
     const p = `blk.${i}.`;
-    totalStageMoEBytes += (manifest.tensors[p + "ffn_gate_exps.weight"]?.nbytes ?? 0) +
+    const lb = (manifest.tensors[p + "ffn_gate_exps.weight"]?.nbytes ?? 0) +
       (manifest.tensors[p + "ffn_up_exps.weight"]?.nbytes ?? 0) +
       (manifest.tensors[p + "ffn_down_exps.weight"]?.nbytes ?? 0);
-  }
-  let gpuFirst = stage.last;
-  if (totalStageMoEBytes <= fullBudget) {
-    gpuFirst = stage.first;
-  } else {
-    let accGpuBytes = 0;
-    for (let i = stage.last - 1; i >= stage.first; i--) {
-      const p = `blk.${i}.`;
-      const lb = (manifest.tensors[p + "ffn_gate_exps.weight"]?.nbytes ?? 0) +
-        (manifest.tensors[p + "ffn_up_exps.weight"]?.nbytes ?? 0) +
-        (manifest.tensors[p + "ffn_down_exps.weight"]?.nbytes ?? 0);
-      if (accGpuBytes + lb > hybridBudget) break;
-      accGpuBytes += lb;
-      gpuFirst = i;
-    }
+    if (accGpuBytes + lb > maxGpuBytes) break;
+    accGpuBytes += lb;
+    gpuFirst = i;
   }
   if (gpuFirst < stage.last) {
     gpuMoe = new Qwen4GpuMoe(model.gpu, model.manifest, gpuFirst, stage.last);

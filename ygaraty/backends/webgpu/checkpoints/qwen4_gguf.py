@@ -93,8 +93,11 @@ class Model:
                     > os.fstat(self.fds[t.shard]).st_size
                 ):
                     raise ValueError(f"Truncated tensor: {t.name}")
+            nextn = int(h.get("nextn_predict_layers") or 0)
+            total_blocks = int(h.get("block_count"))
+            trunk_layers = total_blocks - nextn if nextn > 0 and total_blocks > nextn else total_blocks
             self.config = SimpleNamespace(
-                layers=int(h.get("block_count")),
+                layers=trunk_layers,
                 hidden=int(h.get("embedding_length")),
                 hc=int(h.get("hyper_connection.count")),
                 eps=float(h.get("attention.layer_norm_rms_epsilon")),
@@ -110,7 +113,7 @@ class Model:
                 top_k=int(h.get("expert_used_count")),
                 experts=int(h.get("expert_count")),
                 context=int(h.get("attention.indexer.top_k")),
-                recurrent=tuple(h.get("attention.recurrent_layers")),
+                recurrent=tuple(h.get("attention.recurrent_layers"))[:trunk_layers],
                 ple_layers=tuple(h.get("ple.layers")),
                 ple_kernel=int(h.get("ple.conv_kernel")),
             )

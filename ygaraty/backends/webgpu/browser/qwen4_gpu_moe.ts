@@ -195,31 +195,33 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: 
 }
 `;
 
-// Generic single-buffer (<128 MiB) WGSL shaders for mixed-quant routed MoE tensors (IQ1_M..IQ4_XS, BF16, etc.)
-const genericByteHelpers = /* wgsl */ `
-fn byte_at(b: u32) -> u32 { return (W[b >> 2u] >> ((b & 3u) * 8u)) & 255u; }
+// Generic WGSL shaders for mixed-quant routed MoE tensors (IQ1_M..IQ4_XS, Q4_K, BF16, etc.)
+const genericByteHelpers = (buf: string) => /* wgsl */ `
+fn byte_at(b: u32) -> u32 { return (${buf}[b >> 2u] >> ((b & 3u) * 8u)) & 255u; }
 fn word_at(b: u32) -> u32 {
   let i = b >> 2u; let sh = (b & 3u) * 8u;
-  if (sh == 0u) { return W[i]; }
-  return (W[i] >> sh) | (W[i + 1u] << (32u - sh));
+  if (sh == 0u) { return ${buf}[i]; }
+  return (${buf}[i] >> sh) | (${buf}[i + 1u] << (32u - sh));
 }
 fn half_at(b: u32) -> f32 { return unpack2x16float(word_at(b) & 0xffffu).x; }
 `;
 
 const genericShaderCache = new Map<string, string>();
-function genericGateOrUpShader(kind: PackedKind, rowBytes: number, expertBytes: number, isUp: boolean): string {
-  const key = `gu:${kind}:${rowBytes}:${expertBytes}:${isUp ? 1 : 0}`;
+function genericGateOrUpShader(kind: PackedKind, rowBytes: number, expertBytes: number, isUp: boolean, half = -1): string {
+  const key = `gu:${kind}:${rowBytes}:${expertBytes}:${isUp ? 1 : 0}:${half}`;
   let s = genericShaderCache.get(key);
   if (s) return s;
   const deq = DEQ[kind as keyof typeof DEQ];
   if (!deq) throw Error(`No generic WGSL decoder for MoE kind ${kind}`);
+  const guard = half === 0 ? "if (e >= 128u) { return; }" : half === 1 ? "if (e < 128u) { return; }" : "";
+  const localE = half >= 0 ? "(e & 127u)" : "e";
   s = /* wgsl */ `
 @group(0) @binding(0) var<storage, read> W: array<u32>;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
 @group(0) @binding(2) var<storage, read> topIds: array<u32>;
 @group(0) @binding(3) var<storage, read_write> mid: array<f32>;
 var<workgroup> part: array<f32, 64>;
-${genericByteHelpers}
+${genericByteHelpers("W")}
 ${deq}
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: vec3<u32>) {
@@ -229,7 +231,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: 
   let slot = wg.y;
   let t = wg.z;
   let e = topIds[t * 8u + slot];
-  let baseByte = e * ${expertBytes}u + row * ${rowBytes}u;
+  ${guard}
+  let baseByte = ${localE} * ${expertBytes}u + row * ${rowBytes}u;
   let xb = t * 2048u;
   var acc = 0.0;
   for (var c = k; c < 2048u; c += 16u) {
@@ -252,12 +255,15 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: 
   return s;
 }
 
-function genericDownShader(kind: PackedKind, rowBytes: number, expertBytes: number): string {
-  const key = `dn:${kind}:${rowBytes}:${expertBytes}`;
+function genericDownShader(kind: PackedKind, rowBytes: number, expertBytes: number, half = -1): string {
+  const key = `dn:${kind}:${rowBytes}:${expertBytes}:${half}`;
   let s = genericShaderCache.get(key);
   if (s) return s;
   const deq = DEQ[kind as keyof typeof DEQ];
   if (!deq) throw Error(`No generic WGSL decoder for MoE kind ${kind}`);
+  const match = half === 0 ? "if (e >= 128u) { continue; }" : half === 1 ? "if (e < 128u) { continue; }" : "";
+  const localE = half >= 0 ? "(e & 127u)" : "e";
+  const store = half === 1 ? "out[t * 2048u + row] += part[r * 8u];" : "out[t * 2048u + row] = part[r * 8u];";
   s = /* wgsl */ `
 @group(0) @binding(0) var<storage, read> W: array<u32>;
 @group(0) @binding(1) var<storage, read> mid: array<f32>;
@@ -265,7 +271,7 @@ function genericDownShader(kind: PackedKind, rowBytes: number, expertBytes: numb
 @group(0) @binding(3) var<storage, read> topWeights: array<f32>;
 @group(0) @binding(4) var<storage, read_write> out: array<f32>;
 var<workgroup> part: array<f32, 64>;
-${genericByteHelpers}
+${genericByteHelpers("W")}
 ${deq}
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: vec3<u32>) {
@@ -276,8 +282,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: 
   var total = 0.0;
   for (var slot = 0u; slot < 8u; slot++) {
     let e = topIds[t * 8u + slot];
+    ${match}
     let wScale = topWeights[t * 8u + slot];
-    let baseByte = e * ${expertBytes}u + row * ${rowBytes}u;
+    let baseByte = ${localE} * ${expertBytes}u + row * ${rowBytes}u;
     let xb = (t * 8u + slot) * 512u;
     var acc = 0.0;
     for (var c = k; c < 512u; c += 8u) {
@@ -292,7 +299,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: 
     workgroupBarrier();
   }
   if (k == 0u) {
-    out[t * 2048u + row] = part[r * 8u];
+    ${store}
   }
 }
 `;
@@ -412,24 +419,23 @@ export class Qwen4GpuMoe {
       ], [256, 1, tokens]);
       return;
     }
-    this.gpu.dispatch(
-      `moe_gate_${L.gate.kind}`,
-      genericGateOrUpShader(L.gate.kind, L.gate.rowBytes, L.gate.expertBytes, false),
-      [L.gate.buf0, h, this.topIds, this.mid],
-      [128, 8, tokens],
-    );
-    this.gpu.dispatch(
-      `moe_up_${L.up.kind}`,
-      genericGateOrUpShader(L.up.kind, L.up.rowBytes, L.up.expertBytes, true),
-      [L.up.buf0, h, this.topIds, this.mid],
-      [128, 8, tokens],
-    );
-    this.gpu.dispatch(
-      `moe_down_${L.down.kind}`,
-      genericDownShader(L.down.kind, L.down.rowBytes, L.down.expertBytes),
-      [L.down.buf0, this.mid, this.topIds, this.topWeights, out],
-      [256, 1, tokens],
-    );
+    const runGU = (slot: TensorSlot, isUp: boolean) => {
+      const tag = isUp ? "moe_up" : "moe_gate";
+      if (slot.buf1) {
+        this.gpu.dispatch(`${tag}_${slot.kind}_h0`, genericGateOrUpShader(slot.kind, slot.rowBytes, slot.expertBytes, isUp, 0), [slot.buf0, h, this.topIds, this.mid], [128, 8, tokens]);
+        this.gpu.dispatch(`${tag}_${slot.kind}_h1`, genericGateOrUpShader(slot.kind, slot.rowBytes, slot.expertBytes, isUp, 1), [slot.buf1, h, this.topIds, this.mid], [128, 8, tokens]);
+      } else {
+        this.gpu.dispatch(`${tag}_${slot.kind}`, genericGateOrUpShader(slot.kind, slot.rowBytes, slot.expertBytes, isUp, -1), [slot.buf0, h, this.topIds, this.mid], [128, 8, tokens]);
+      }
+    };
+    runGU(L.gate, false);
+    runGU(L.up, true);
+    if (L.down.buf1) {
+      this.gpu.dispatch(`moe_down_${L.down.kind}_h0`, genericDownShader(L.down.kind, L.down.rowBytes, L.down.expertBytes, 0), [L.down.buf0, this.mid, this.topIds, this.topWeights, out], [256, 1, tokens]);
+      this.gpu.dispatch(`moe_down_${L.down.kind}_h1`, genericDownShader(L.down.kind, L.down.rowBytes, L.down.expertBytes, 1), [L.down.buf1, this.mid, this.topIds, this.topWeights, out], [256, 1, tokens]);
+    } else {
+      this.gpu.dispatch(`moe_down_${L.down.kind}`, genericDownShader(L.down.kind, L.down.rowBytes, L.down.expertBytes, -1), [L.down.buf0, this.mid, this.topIds, this.topWeights, out], [256, 1, tokens]);
+    }
   }
 
   destroy() {
