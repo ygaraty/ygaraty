@@ -5,6 +5,7 @@ import type { Gpu } from "./qwen35_gpu.mjs";
 import type { Qwen4Manifest } from "./qwen4_gpu.mjs";
 import { DEQ, isPackedKind } from "./webgpu_kernels.mjs";
 import type { PackedKind } from "./webgpu_kernels.mjs";
+import { IQ2_XXS_GRID, IQ2_XS_GRID, IQ2_S_GRID, IQ3_S_ARRAY } from "./gguf_iq_tables.mjs";
 
 const dotHelper = (fn: string, buf: string, items: number, xBuf: string) => /* wgsl */ `
 fn ${fn}_word(b: u32) -> u32 {
@@ -206,15 +207,114 @@ fn word_at(b: u32) -> u32 {
 fn half_at(b: u32) -> f32 { return unpack2x16float(word_at(b) & 0xffffu).x; }
 `;
 
+const FAST_IQ_SUBBLOCK: Partial<Record<PackedKind, { grid: string; blockBytes: number; body: (xBuf: string) => string }>> = {
+  IQ3_S: {
+    grid: IQ3_S_ARRAY,
+    blockBytes: 110,
+    body: (xBuf) => `
+      let d = half_at(base);
+      let sc = (byte_at(base + 106u + (sub >> 1u)) >> ((sub & 1u) * 4u)) & 15u;
+      let db = d * f32(1u + 2u * sc);
+      let qh = byte_at(base + 66u + sub);
+      let qsOff = base + 2u + sub * 8u;
+      let sgOff = base + 74u + sub * 4u;
+      var sAcc = 0.0;
+      for (var q = 0u; q < 8u; q++) {
+        let idx = byte_at(qsOff + q) | (((qh >> q) & 1u) << 8u);
+        let g4 = iq3s_lut[idx];
+        let s4 = (byte_at(sgOff + (q >> 1u)) >> ((q & 1u) * 4u)) & 15u;
+        let xo = xb + q * 4u;
+        sAcc += f32(g4 & 255u) * select(1.0, -1.0, (s4 & 1u) != 0u) * ${xBuf}[xo];
+        sAcc += f32((g4 >> 8u) & 255u) * select(1.0, -1.0, (s4 & 2u) != 0u) * ${xBuf}[xo + 1u];
+        sAcc += f32((g4 >> 16u) & 255u) * select(1.0, -1.0, (s4 & 4u) != 0u) * ${xBuf}[xo + 2u];
+        sAcc += f32(g4 >> 24u) * select(1.0, -1.0, (s4 & 8u) != 0u) * ${xBuf}[xo + 3u];
+      }
+      acc += db * sAcc;`,
+  },
+  IQ2_S: {
+    grid: IQ2_S_GRID,
+    blockBytes: 82,
+    body: (xBuf) => `
+      let d = half_at(base) * 0.25;
+      let scb = byte_at(base + 74u + sub);
+      let db0 = d * (0.5 + f32(scb & 15u));
+      let db1 = d * (0.5 + f32(scb >> 4u));
+      let qh = byte_at(base + 66u + sub);
+      for (var q = 0u; q < 4u; q++) {
+        let g = sub * 4u + q;
+        let idx = (byte_at(base + 2u + g) | (((qh >> (q * 2u)) & 3u) << 8u)) * 8u;
+        let sg = byte_at(base + 34u + g);
+        let db = select(db0, db1, q >= 2u);
+        let xo = xb + q * 8u;
+        var sAcc = 0.0;
+        for (var l = 0u; l < 8u; l++) {
+          sAcc += grid_at(idx + l) * select(1.0, -1.0, ((sg >> l) & 1u) != 0u) * ${xBuf}[xo + l];
+        }
+        acc += db * sAcc;
+      }`,
+  },
+  IQ2_XS: {
+    grid: IQ2_XS_GRID,
+    blockBytes: 74,
+    body: (xBuf) => `
+      let d = half_at(base) * 0.25;
+      let scb = byte_at(base + 66u + sub);
+      let db0 = d * (0.5 + f32(scb & 15u));
+      let db1 = d * (0.5 + f32(scb >> 4u));
+      for (var q = 0u; q < 4u; q++) {
+        let g = sub * 4u + q;
+        let qv = byte_at(base + 2u + g * 2u) | (byte_at(base + 3u + g * 2u) << 8u);
+        let idx = (qv & 511u) * 8u;
+        let b7 = qv >> 9u;
+        let sg = b7 | ((countOneBits(b7) & 1u) << 7u);
+        let db = select(db0, db1, q >= 2u);
+        let xo = xb + q * 8u;
+        var sAcc = 0.0;
+        for (var l = 0u; l < 8u; l++) {
+          sAcc += grid_at(idx + l) * select(1.0, -1.0, ((sg >> l) & 1u) != 0u) * ${xBuf}[xo + l];
+        }
+        acc += db * sAcc;
+      }`,
+  },
+  IQ2_XXS: {
+    grid: IQ2_XXS_GRID,
+    blockBytes: 66,
+    body: (xBuf) => `
+      let d = half_at(base) * 0.25;
+      let s = word_at(base + 2u + sub * 8u + 4u);
+      let db = d * (0.5 + f32(s >> 28u));
+      var sAcc = 0.0;
+      for (var q = 0u; q < 4u; q++) {
+        let idx = byte_at(base + 2u + sub * 8u + q) * 8u;
+        let b7 = (s >> (q * 7u)) & 127u;
+        let sg = b7 | ((countOneBits(b7) & 1u) << 7u);
+        let xo = xb + q * 8u;
+        for (var l = 0u; l < 8u; l++) {
+          sAcc += grid_at(idx + l) * select(1.0, -1.0, ((sg >> l) & 1u) != 0u) * ${xBuf}[xo + l];
+        }
+      }
+      acc += db * sAcc;`,
+  },
+};
+
 const genericShaderCache = new Map<string, string>();
 function genericGateOrUpShader(kind: PackedKind, rowBytes: number, expertBytes: number, isUp: boolean, half = -1): string {
   const key = `gu:${kind}:${rowBytes}:${expertBytes}:${isUp ? 1 : 0}:${half}`;
   let s = genericShaderCache.get(key);
   if (s) return s;
-  const deq = DEQ[kind as keyof typeof DEQ];
+  const fast = FAST_IQ_SUBBLOCK[kind];
+  const deq = fast ? fast.grid : DEQ[kind as keyof typeof DEQ];
   if (!deq) throw Error(`No generic WGSL decoder for MoE kind ${kind}`);
   const guard = half === 0 ? "if (e >= 128u) { return; }" : half === 1 ? "if (e < 128u) { return; }" : "";
   const localE = half >= 0 ? "(e & 127u)" : "e";
+  const inner = fast
+    ? `for (var it = k; it < 64u; it += 16u) {
+        let sb = it >> 3u; let sub = it & 7u;
+        let base = baseByte + sb * ${fast.blockBytes}u;
+        let xb = xBase + it * 32u;
+        ${fast.body("x")}
+      }`
+    : `for (var c = k; c < 2048u; c += 16u) { acc += deq(baseByte, c) * x[xBase + c]; }`;
   s = /* wgsl */ `
 @group(0) @binding(0) var<storage, read> W: array<u32>;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
@@ -233,11 +333,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: 
   let e = topIds[t * 8u + slot];
   ${guard}
   let baseByte = ${localE} * ${expertBytes}u + row * ${rowBytes}u;
-  let xb = t * 2048u;
+  let xBase = t * 2048u;
   var acc = 0.0;
-  for (var c = k; c < 2048u; c += 16u) {
-    acc += deq(baseByte, c) * x[xb + c];
-  }
+  ${inner}
   part[li.x] = acc;
   workgroupBarrier();
   for (var st = 8u; st > 0u; st >>= 1u) {
@@ -259,11 +357,20 @@ function genericDownShader(kind: PackedKind, rowBytes: number, expertBytes: numb
   const key = `dn:${kind}:${rowBytes}:${expertBytes}:${half}`;
   let s = genericShaderCache.get(key);
   if (s) return s;
-  const deq = DEQ[kind as keyof typeof DEQ];
+  const fast = FAST_IQ_SUBBLOCK[kind];
+  const deq = fast ? fast.grid : DEQ[kind as keyof typeof DEQ];
   if (!deq) throw Error(`No generic WGSL decoder for MoE kind ${kind}`);
   const match = half === 0 ? "if (e >= 128u) { continue; }" : half === 1 ? "if (e < 128u) { continue; }" : "";
   const localE = half >= 0 ? "(e & 127u)" : "e";
   const store = half === 1 ? "out[t * 2048u + row] += part[r * 8u];" : "out[t * 2048u + row] = part[r * 8u];";
+  const inner = fast
+    ? `for (var it = k; it < 16u; it += 8u) {
+        let sb = it >> 3u; let sub = it & 7u;
+        let base = baseByte + sb * ${fast.blockBytes}u;
+        let xb = xBase + it * 32u;
+        ${fast.body("mid")}
+      }`
+    : `for (var c = k; c < 512u; c += 8u) { acc += deq(baseByte, c) * mid[xBase + c]; }`;
   s = /* wgsl */ `
 @group(0) @binding(0) var<storage, read> W: array<u32>;
 @group(0) @binding(1) var<storage, read> mid: array<f32>;
@@ -285,11 +392,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: 
     ${match}
     let wScale = topWeights[t * 8u + slot];
     let baseByte = ${localE} * ${expertBytes}u + row * ${rowBytes}u;
-    let xb = (t * 8u + slot) * 512u;
+    let xBase = (t * 8u + slot) * 512u;
     var acc = 0.0;
-    for (var c = k; c < 512u; c += 8u) {
-      acc += deq(baseByte, c) * mid[xb + c];
-    }
+    ${inner}
     total += wScale * acc;
   }
   part[li.x] = total;
@@ -334,6 +439,7 @@ export class Qwen4GpuMoe {
     manifest: Qwen4Manifest & { paths: string[] },
     first: number,
     last: number,
+    layerList?: number[],
   ) {
     const c = manifest.config;
     if (c.hidden !== 2048 || c.experts !== 256 || c.top_k !== 8) {
@@ -384,7 +490,8 @@ export class Qwen4GpuMoe {
           buf0: readSlice(t.shard, t.offset, t.nbytes),
         };
       };
-      for (let i = first; i < last; i++) {
+      const targets = layerList ?? Array.from({ length: last - first }, (_, idx) => first + idx);
+      for (const i of targets) {
         const p = `blk.${i}.`;
         const gate = loadTensor(p + "ffn_gate_exps.weight");
         const up = loadTensor(p + "ffn_up_exps.weight");

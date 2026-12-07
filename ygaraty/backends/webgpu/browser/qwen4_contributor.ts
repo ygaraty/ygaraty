@@ -110,23 +110,47 @@ try {
   }
   let gpuMoe: Qwen4GpuMoe | undefined;
   // Empirically verified safe GPU MoE residency budgets:
-  // - Apple M5 (24 GiB Metal): 8.65 GiB (holds 20L of Q4_K_M or 36L of IQ2_S with exact outputs at pressure=1)
+  // - Apple M5 (24 GiB Metal): 8.65 GiB (holds 20L of Q4_K_M or 37L of IQ2_S with exact outputs at pressure=1)
   // - Linux Radeon 680M (RADV): 4.4 GiB (holds 10L of Q4_K_M or ~18L of IQ2_S)
   const maxGpuBytes = Deno.build.os === "darwin" ? 8.65 * 1024 * 1024 * 1024 : 4.4 * 1024 * 1024 * 1024;
   let gpuFirst = stage.last;
-  let accGpuBytes = 0;
-  for (let i = stage.last - 1; i >= stage.first; i--) {
-    const p = `blk.${i}.`;
-    const lb = (manifest.tensors[p + "ffn_gate_exps.weight"]?.nbytes ?? 0) +
-      (manifest.tensors[p + "ffn_up_exps.weight"]?.nbytes ?? 0) +
-      (manifest.tensors[p + "ffn_down_exps.weight"]?.nbytes ?? 0);
-    if (accGpuBytes + lb > maxGpuBytes) break;
-    accGpuBytes += lb;
-    gpuFirst = i;
-  }
-  if (gpuFirst < stage.last) {
-    gpuMoe = new Qwen4GpuMoe(model.gpu, model.manifest, gpuFirst, stage.last);
-    stage.gpuMoe = gpuMoe;
+  if (config.cpuExpertLibrary) {
+    // Contiguous suffix on GPU so cpuExperts owns [stage.first, gpuFirst).
+    let accGpuBytes = 0;
+    for (let i = stage.last - 1; i >= stage.first; i--) {
+      const p = `blk.${i}.`;
+      const lb = (manifest.tensors[p + "ffn_gate_exps.weight"]?.nbytes ?? 0) +
+        (manifest.tensors[p + "ffn_up_exps.weight"]?.nbytes ?? 0) +
+        (manifest.tensors[p + "ffn_down_exps.weight"]?.nbytes ?? 0);
+      if (accGpuBytes + lb > maxGpuBytes) break;
+      accGpuBytes += lb;
+      gpuFirst = i;
+    }
+    if (gpuFirst < stage.last) {
+      gpuMoe = new Qwen4GpuMoe(model.gpu, model.manifest, gpuFirst, stage.last);
+      stage.gpuMoe = gpuMoe;
+    }
+  } else {
+    // No CPU expert library: pack smallest MoE layers first so maximum layers stay GPU-resident
+    // and any leftover layers are the largest (typically vectorized IQ3_S/Q4_K).
+    const candidates = Array.from({ length: stage.last - stage.first }, (_, idx) => {
+      const i = stage.first + idx, p = `blk.${i}.`;
+      const bytes = (manifest.tensors[p + "ffn_gate_exps.weight"]?.nbytes ?? 0) +
+        (manifest.tensors[p + "ffn_up_exps.weight"]?.nbytes ?? 0) +
+        (manifest.tensors[p + "ffn_down_exps.weight"]?.nbytes ?? 0);
+      return { i, bytes };
+    }).sort((a, b) => a.bytes - b.bytes || a.i - b.i);
+    const chosen: number[] = [];
+    let accGpuBytes = 0;
+    for (const c of candidates) {
+      if (accGpuBytes + c.bytes > maxGpuBytes) continue;
+      accGpuBytes += c.bytes;
+      chosen.push(c.i);
+    }
+    if (chosen.length) {
+      gpuMoe = new Qwen4GpuMoe(model.gpu, model.manifest, stage.first, stage.last, chosen);
+      stage.gpuMoe = gpuMoe;
+    }
   }
   if (config.cpuExpertLibrary && stage.first < gpuFirst) {
     cpu = cpuExperts(model, config.cpuExpertLibrary, config.cpuExpertThreads, gpuFirst);

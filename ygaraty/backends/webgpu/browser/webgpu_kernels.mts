@@ -5,6 +5,7 @@
 // Consumers own buffers and sequence operations inside begin()/end().
 
 import { IQ_DEQ } from "./gguf_iq_quants.mjs";
+import { IQ3_S_ARRAY } from "./gguf_iq_tables.mjs";
 export type BufferBinding = GPUBuffer | GPUBufferBinding;
 export interface ProfileRecord { encodeMs: number; gpuMs: number | null; wallMs: number; dispatches: number; uniforms: number;
                                  byName: Record<string, number>; gpuByName?: Record<string, number>; bytesByName?: Record<string, number>;
@@ -87,6 +88,8 @@ export function wgslMemo<A extends unknown[]>(generate: (...args: A) => string):
 }
 
 export const BYTES = /* wgsl */ `
+var<private> IQ4_NL_T: array<f32, 16> = array<f32, 16>(
+  -127.0,-104.0,-83.0,-65.0,-49.0,-35.0,-22.0,-10.0,1.0,13.0,25.0,38.0,53.0,69.0,89.0,113.0);
 fn byte_at(o: u32) -> u32 { return (w[o >> 2u] >> ((o & 3u) * 8u)) & 0xffu; }
 fn word_at(o: u32) -> u32 {
   let s = (o & 3u) * 8u; let i = o >> 2u;
@@ -223,6 +226,47 @@ const matmulShader = wgslMemo(matmulShaderSource);  // WS-33: one source string 
 // the scales and the units' first elements el, eh; `word` (given i in 0..7)
 // decodes elements el+4i..+3 into `lo` and eh+4i..+3 into `hi`.
 export const PAIR = {
+  IQ4_XS: {
+    block: 136,
+    setup: `
+      let d4 = half_at(b);
+      let hi4 = byte_at(b + 2u) | (byte_at(b + 3u) << 8u);
+      let scb = byte_at(b + 4u + g);
+      let sl = d4 * (f32((scb & 15u) | (((hi4 >> (4u * g)) & 3u) << 4u)) - 32.0);
+      let sh = d4 * (f32((scb >> 4u) | (((hi4 >> (4u * g + 2u)) & 3u) << 4u)) - 32.0);
+      let qo = b + 8u + 32u * g; let ho = qo + 16u;
+      let el = 64u * g; let eh = el + 32u;`,
+    word: `
+      let bi = i & 3u; let shft = (i >> 2u) * 4u;
+      let lv = (bytes4(word_at(qo + 4u * bi)) >> vec4<u32>(shft)) & vec4<u32>(15u);
+      let hv = (bytes4(word_at(ho + 4u * bi)) >> vec4<u32>(shft)) & vec4<u32>(15u);
+      let lo = sl * vec4<f32>(IQ4_NL_T[lv.x], IQ4_NL_T[lv.y], IQ4_NL_T[lv.z], IQ4_NL_T[lv.w]);
+      let hi = sh * vec4<f32>(IQ4_NL_T[hv.x], IQ4_NL_T[hv.y], IQ4_NL_T[hv.z], IQ4_NL_T[hv.w]);`,
+  },
+  IQ3_S: {
+    block: 110,
+    setup: `
+      let d3 = half_at(b);
+      let scb = byte_at(b + 106u + g);
+      let sl = d3 * f32(1u + 2u * (scb & 15u));
+      let sh = d3 * f32(1u + 2u * (scb >> 4u));
+      let qhl = byte_at(b + 66u + 2u * g);
+      let qhh = byte_at(b + 67u + 2u * g);
+      let qsl = b + 2u + 16u * g; let qsh = qsl + 8u;
+      let sgl = b + 74u + 8u * g; let sgh = sgl + 4u;
+      let el = 64u * g; let eh = el + 32u;`,
+    word: `
+      let il = byte_at(qsl + i) | (((qhl >> i) & 1u) << 8u);
+      let ih = byte_at(qsh + i) | (((qhh >> i) & 1u) << 8u);
+      let gl = bytes4(iq3s_lut[il]);
+      let gh = bytes4(iq3s_lut[ih]);
+      let bsl = (byte_at(sgl + (i >> 1u)) >> ((i & 1u) * 4u)) & 15u;
+      let bsh = (byte_at(sgh + (i >> 1u)) >> ((i & 1u) * 4u)) & 15u;
+      let sgnl = select(vec4<f32>(1.0), vec4<f32>(-1.0), ((vec4<u32>(bsl) >> vec4<u32>(0u, 1u, 2u, 3u)) & vec4<u32>(1u)) != vec4<u32>(0u));
+      let sgnh = select(vec4<f32>(1.0), vec4<f32>(-1.0), ((vec4<u32>(bsh) >> vec4<u32>(0u, 1u, 2u, 3u)) & vec4<u32>(1u)) != vec4<u32>(0u));
+      let lo = sl * vec4<f32>(gl) * sgnl;
+      let hi = sh * vec4<f32>(gh) * sgnh;`,
+  },
   Q4_0: {
     block: 144,
     setup: `
@@ -336,7 +380,7 @@ export const PAIR = {
 export type FastKind = keyof typeof PAIR;
 const FAST = new Set(Object.keys(PAIR));
 export function fastKind(kind: PackedKind): FastKind {
-  if (kind === "Q4_0" || kind === "Q4_K" || kind === "Q5_K" || kind === "Q6_K" || kind === "Q8_0" || kind === "Q4_KR" || kind === "Q5_KR" || kind === "Q6_KR") return kind;
+  if (kind === "IQ4_XS" || kind === "IQ3_S" || kind === "Q4_0" || kind === "Q4_K" || kind === "Q5_K" || kind === "Q6_K" || kind === "Q8_0" || kind === "Q4_KR" || kind === "Q5_KR" || kind === "Q6_KR") return kind;
   throw new Error(`No vectorized decoder for ${kind}`);
 }
 
@@ -360,6 +404,7 @@ const store = (rowExpr: string, tokenExpr: string, value: string) => `{
 const VT = 4, MR = 4, MT = 64 / MR;
 const matvecShaderSource = (kind: FastKind, VT: number) => /* wgsl */ `
 ${MATMUL_PARAMS}
+${String(kind) === "IQ3_S" ? IQ3_S_ARRAY : ""}
 var<workgroup> part: array<vec4<f32>, 64>;
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: vec3<u32>) {
@@ -406,6 +451,7 @@ const matvecRowsShaderSource = (kind: FastKind, VT: number, R: number) => {
   const Q = Math.ceil(VT / 4), J = [...Array(R).keys()], T = [...Array(VT).keys()], Qs = [...Array(Q).keys()];
   return /* wgsl */ `
 ${MATMUL_PARAMS}
+${String(kind) === "IQ3_S" ? IQ3_S_ARRAY : ""}
 var<workgroup> part: array<vec4<f32>, ${64 * R * Q}>;
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: vec3<u32>) {
@@ -447,6 +493,7 @@ const matvecRowsShader = wgslMemo(matvecRowsShaderSource);  // WS-33: one source
 // same for every W, so W changes only the scheduling, never a sum.
 const matvecCShaderSource = (kind: FastKind, TPR: number, L: number, W = 64) => /* wgsl */ `
 ${MATMUL_PARAMS}
+${String(kind) === "IQ3_S" ? IQ3_S_ARRAY : ""}
 var<workgroup> part: array<vec4<f32>, ${W}>;
 @compute @workgroup_size(${W})
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: vec3<u32>) {
@@ -486,6 +533,7 @@ const matvecBShaderSource = (kind: FastKind, TPR: number, L: number, T: number, 
   const Ts = [...Array(T).keys()];
   return /* wgsl */ `
 ${MATMUL_PARAMS}
+${String(kind) === "IQ3_S" ? IQ3_S_ARRAY : ""}
 var<workgroup> part: array<vec4<f32>, ${W * T}>;
 @compute @workgroup_size(${W})
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: vec3<u32>) {
@@ -529,6 +577,7 @@ const matvecBShader = wgslMemo(matvecBShaderSource);  // WS-33: one source strin
 const TR = 16, TQ = 16;
 const tiledShaderSource = (kind: FastKind) => /* wgsl */ `
 ${MATMUL_PARAMS}
+${String(kind) === "IQ3_S" ? IQ3_S_ARRAY : ""}
 var<workgroup> xs: array<vec4<f32>, ${TQ * 64}>;
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: vec3<u32>) {
@@ -653,6 +702,7 @@ const gemmShaderSource = (kind: keyof typeof UNIT, { GR, GT, RR, RT, V = false }
   const acc = [...Array(RR).keys()].flatMap((r) => [...Array(RT / 4).keys()].map((c) => `a${r}_${c}`));
   return /* wgsl */ `
 ${MATMUL_PARAMS}
+${String(kind) === "IQ3_S" ? IQ3_S_ARRAY : ""}
 ${wsDecl}
 ${xsDecl}
 @compute @workgroup_size(${N})

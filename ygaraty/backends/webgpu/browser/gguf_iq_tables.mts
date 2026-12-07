@@ -1034,7 +1034,7 @@ export const IQ2_XS_GRID = `const grid: array<u32, 1024> = array<u32, 1024>(
 );
 fn grid_at(i: u32) -> f32 { return f32(bitcast<i32>(((grid[i / 4u] >> ((i % 4u) * 8u)) & 255u) << 24u) >> 24u); }`;
 
-export const IQ3_S_GRID = `const grid: array<u32, 512> = array<u32, 512>(
+export const IQ3_S_ARRAY = `const iq3s_lut: array<u32, 512> = array<u32, 512>(
   0x01010101u, 0x01010103u, 0x01010105u, 0x0101010bu, 0x0101010fu, 0x01010301u, 0x01010303u, 0x01010305u,
   0x01010309u, 0x0101030du, 0x01010501u, 0x01010503u, 0x0101050bu, 0x01010707u, 0x01010901u, 0x01010905u,
   0x0101090bu, 0x0101090fu, 0x01010b03u, 0x01010b07u, 0x01010d01u, 0x01010d05u, 0x01010f03u, 0x01010f09u,
@@ -1099,5 +1099,6 @@ export const IQ3_S_GRID = `const grid: array<u32, 512> = array<u32, 512>(
   0x0f030509u, 0x0f030907u, 0x0f03090bu, 0x0f050103u, 0x0f050109u, 0x0f050301u, 0x0f05030du, 0x0f050503u,
   0x0f050701u, 0x0f050b03u, 0x0f070105u, 0x0f070705u, 0x0f07070bu, 0x0f070b07u, 0x0f090103u, 0x0f09010bu,
   0x0f090307u, 0x0f090501u, 0x0f090b01u, 0x0f0b0505u, 0x0f0b0905u, 0x0f0d0105u, 0x0f0d0703u, 0x0f0f0101u
-);
-fn grid_at(i: u32) -> f32 { return f32((grid[i / 4u] >> ((i % 4u) * 8u)) & 255u); }`;
+);`;
+export const IQ3_S_GRID = IQ3_S_ARRAY + `
+fn grid_at(i: u32) -> f32 { return f32((iq3s_lut[i / 4u] >> ((i % 4u) * 8u)) & 255u); }`;
