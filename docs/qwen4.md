@@ -8,8 +8,11 @@ By default, `ygaraty launch qwen4-35B-A3B` configures:
 
 - **2 native contributors** with a **16 / 24** layer split (`[0, 16)` on slot 0, `[16, 40)` on slot 1)
 - **Hybrid GPU-resident `Q4_K` MoE** (up to 10 GPU MoE layers on Linux Vulkan / 20 GPU MoE layers on macOS Metal, remaining layers on packed CPU experts)
-- **32,768-token context** using FP16 KV caches and 32K QSA sparse attention
+- **32,768-token context** using FP16 KV caches and 32K QSA sparse attention (**2,048** default / up to **8,192** max output tokens)
+- **Native `Q4_0` MTP speculative decoding** (`--mtp-drafts 1`, auto-discovered when `mtp-Qwen4-35B-A3B-Q4_0.gguf` sits next to the shards; `--mtp-drafts 0` disables)
+- **Optional startup warmup** (`--warmup`) so WGSL shaders and OS page caches are hot before the first chat
 - **True 2-row microbatching** (`YGARATY_DECODE_BATCH_MAX=2`) when serving multiple concurrent chats (`--slots 2` or `--slots 4`)
+- **Built-in Web Chat UI** with streaming Markdown, copyable code blocks, inline/display LaTeX (KaTeX), live `tok/s`, and a 32K context meter
 
 ## Prerequisites
 
@@ -32,7 +35,7 @@ Each contributor machine needs:
 Start the coordinator on the host machine (for example, an Apple M5 on your LAN):
 
 ```bash
-ygaraty launch qwen4-35B-A3B --lan auto --port 18888
+ygaraty launch qwen4-35B-A3B --lan auto --port 18888 --warmup
 ```
 
 This prints:

@@ -15,6 +15,7 @@ Starting from the previous [performance development baseline](qwen4-performance-
 | 3. Single-chat baseline (16/24 hybrid, MTP off) | 16 / 24 | 1 chat (greedy, 64 tok) | **8.57 tok/s** | 116.7 ms/tok over Wi-Fi |
 | 4. Native `Q4_0` MTP head + `PAIR.Q4_0` + `VT=2` verify | 16 / 24 | 1 chat (greedy, 64 tok) | **12.94–13.03 tok/s** (+52%) | 8.9 ms/draft, 88% draft-1 acceptance, **100% exact 64-token greedy parity** |
 | 5. FP16 KV + 32K QSA sparse attention + `ygaraty launch` | 16 / 24 | 1 chat, 32K context | **11.54 tok/s** (short) / **10.05 tok/s** (3,579-tok needle) | Ready in 24.3 s; exact `'BLUE-FALCON-7429'` needle recall; M5 pressure 1 (1.74 GiB RSS), Linux 2.91 GiB RSS |
+| 6. Wired `Q4_0` MTP + `--warmup` + 8K output in `ygaraty launch` | 16 / 24 | 1 chat, 32K context (96 tok) | **12.40 tok/s** (live API, `K=1`) | **1.38 s** first-prompt TTFT (warmed); 69.6% draft-1 acceptance; 64 MiB FP16 MTP KV; 2,048 default / 8,192 max output tokens |
 
 Raw JSON run logs and the reproducible OpenAI API benchmark script are archived in `mess-ledger/public-qwen4-benchmarks-2026-12-06/`.
 
@@ -85,7 +86,23 @@ Live verification of `ygaraty launch qwen4-35B-A3B` on M5 + Linux over Wi-Fi:
      --mode all
    ```
 
+## Hardware Bandwidth Assumptions & Placement Physics
+
+Single-chat decode on **Qwen4-35B-A3B (`Q4_K_M`)** activates ~3B parameters per token (~**2.1–2.4 GB** of weight reads per token across dense layers, 8 active routed experts, shared expert, and LM head; the 11.5 GB PLE n-gram table reads only one row per token from disk/cache). Decode speed is therefore governed primarily by **memory bus bandwidth** and **GPU weight residency**:
+
+| Hardware / Configuration | Memory Bus | Theoretical Peak | Sustained LLM Bandwidth | Expected Single-Chat Regime |
+| --- | --- | --- | --- | --- |
+| **Linux (Ryzen 9 PRO 6950H / Radeon 680M, 28 GiB)** | 128-bit dual-channel DDR5-4800 | **76.8 GB/s** | ~55–65 GB/s *(42.5 GB/s measured 1-thread `memcpy`)* | ~20–25 tok/s if 100% resident (bottlenecks 28/12 split) |
+| **Apple M5 (24 GiB unified)** | 128-bit LPDDR5X-9600 | **153 GB/s** | ~120–135 GB/s (~2× Linux) | Cannot fit all 40 layers (~21 GB non-PLE) in Metal alone without swapping/offloading |
+| **Our Wi-Fi split (Linux 16L + M5 24L)** | ~60 GB/s + ~135 GB/s over Wi-Fi | — | Balanced 16/24 stage times | **12.4–13.0 tok/s** single-chat (MTP), **31.95 tok/s** 4-chat aggregate |
+| **Apple M5 Pro (48–64 GiB)** | 256-bit LPDDR5X | **~307 GB/s** | ~250 GB/s | ~60–90 tok/s (100% single-machine Metal residency) |
+| **Apple M5 Max (128 GiB)** | 512-bit LPDDR5X | **~614 GB/s** | ~500+ GB/s (~8–9× Linux) | **~130–180+ tok/s** (native Metal / MLX / llama.cpp) |
+
+Key takeaways encoded into our defaults:
+- **Why 16/24 beats 28/12:** Shifting 12 layers off the ~60 GB/s Linux DDR5 bus onto the ~135 GB/s Apple M5 bus equalizes per-stage latency and puts 30 of 40 MoE layers on GPU (10 on RADV + 20 on Metal).
+- **Why RAM capacity alone isn't the 130 tok/s factor:** Crossing **36–48 GB** eliminates the Wi-Fi split and CPU expert layers (unlocking ~45–55 tok/s on base M5 bandwidth), while **130+ tok/s** requires the **512-bit / ~600 GB/s** bus on M5 Max plus native Metal fused kernels.
+
 ## Limits and Next Steps
 
-- MTP speculative verification is verified end-to-end on the split worker harness (`qwen4_mtp.ts`) and ready to be wired into the default `qwen4_session.py` single-chat path behind a toggle.
 - Multi-slot 32K serving (`--slots 4`) is bounded primarily by available unified memory for 4×320 MiB FP16 KV + recurrent states (~1.3 GiB additional across both hosts).
+- Single-chat decode over Wi-Fi can be pushed further by wiring FP16 activation transport (halving Wi-Fi payload per verify batch) and tuning `--mtp-drafts 2` (`K=2`).
