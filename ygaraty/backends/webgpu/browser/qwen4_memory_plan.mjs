@@ -50,8 +50,9 @@ export function stageKvPerSlotBytes(manifest, first, last) {
         else
             attnLayers++;
     }
-    // Full attention: FP16 K + FP16 V + QSA pooled keys (128 F32 values per 4-token pool when context > 2048).
-    const perAttn = c.context * c.kv_heads * c.head_dim * 2 * 2 +
+    // Full attention: Group-32 Q8_0 K + V (272 B/head-pos when head_dim=256) + QSA pooled keys (128 F32/4-token pool).
+    const q8HeadBytes = Math.ceil(c.head_dim / 32) * 34;
+    const perAttn = c.context * c.kv_heads * q8HeadBytes * 2 +
         (c.context > 2048 ? Math.ceil(c.context / 4) * 128 * 4 : 0);
     // Recurrent DeltaNet: state [vh, dh, dh] F32 + conv ring [(kernel-1), (2*kh + vh)*dh] F32.
     const perRec = c.vh * c.dh * c.dh * 4 +

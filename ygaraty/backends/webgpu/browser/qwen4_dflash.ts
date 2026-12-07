@@ -757,18 +757,18 @@ export class Qwen4DFlashDrafter {
   }
 
   // Called from Qwen4Stage right after mix / mixPrefill for layer `layer`.
-  async tapLayer(layer: number, hidden: GPUBuffer, count: number) {
+  async tapLayer(layer: number, hidden: GPUBuffer, count: number, inOpenSubmission = false) {
     const tapIdx = this.tapMap.get(layer);
     if (tapIdx === undefined || count < 1 || count > MAX_TAP_ROWS) return;
     const c = this.cfg;
-    this.gpu.begin();
+    if (!inOpenSubmission) this.gpu.begin();
     this.gpu.dispatch(
       "df_tap_copy",
       DF_TAP_COPY,
       [hidden, this.feat, this.gpu.uniform([["u", count], ["u", c.hidden], ["u", c.targetLayerIds.length], ["u", tapIdx]])],
       [Math.ceil((count * c.hidden) / 256), 1, 1],
     );
-    await this.gpu.end();
+    if (!inOpenSubmission) await this.gpu.end();
     this.tappedCount = count;
   }
 

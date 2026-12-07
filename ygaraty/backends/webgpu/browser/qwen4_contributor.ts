@@ -189,7 +189,7 @@ try {
       stage.first,
       stage.last,
     );
-    stage.onAttnInput = (layer, hidden, count) => dflash!.tapLayer(layer, hidden, count);
+    stage.onAttnInput = (layer, hidden, count, inOpen) => dflash!.tapLayer(layer, hidden, count, inOpen);
   } else if (config.mtpManifest && stage.last === manifest.config.layers) {
     const mtpManifest = JSON.parse(await Deno.readTextFile(config.mtpManifest));
     mtpManifest.config.context = joined.context;

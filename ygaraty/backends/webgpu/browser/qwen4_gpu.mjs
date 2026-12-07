@@ -4,7 +4,7 @@
 import { gateStride, qwenGeometry } from "./qwen35_gpu.mjs";
 import { isPackedKind, wgslMemo } from "./webgpu_kernels.mjs";
 import { ExpertCache } from "./qwen4_cache.mjs";
-import { encodeQsaPoolUpdate, encodeQsaSparseAttention } from "./qwen4_qsa.mjs";
+import { Q8_KV_ROW_BYTES, encodeDenseAttentionQ8, encodeKvStoreQ8, encodeQsaPoolUpdate, encodeQsaSparseAttention, } from "./qwen4_qsa.mjs";
 const PREFIX_COPY = `
 @group(0) @binding(0) var<storage, read> src: array<u32>;
 @group(0) @binding(1) var<storage, read_write> dst: array<u32>;
@@ -295,10 +295,10 @@ export class Qwen4TokenStage {
             throw Error("Invalid prefix fork");
         const copy = (from, kv = false) => {
             const to = this.gpu.buffer(from.size);
-            // Each KV head has its own full context stride.
-            const bytes = kv ? position * this.c.head_dim * 4 : from.size;
+            // Each KV head has its own full context stride (Q8_0: 272 bytes per position).
+            const bytes = kv ? position * Q8_KV_ROW_BYTES : from.size;
             for (let h = 0; h < (kv ? this.c.kv_heads : 1); h++) {
-                const offset = h * this.c.context * this.c.head_dim * 4;
+                const offset = h * this.c.context * Q8_KV_ROW_BYTES;
                 this.gpu.dispatch("prefix_copy", PREFIX_COPY, [
                     { buffer: from, offset, size: bytes }, { buffer: to, offset, size: bytes },
                 ], [Math.ceil(bytes / 1024), 1, 1]);
@@ -442,13 +442,34 @@ export class Qwen4TokenStage {
         return matrix;
     }
     joiningRouterBatch = false;
+    fusedDepth = 0;
+    fusedOpen = false;
     begin() {
+        if (this.fusedDepth > 0) {
+            if (!this.fusedOpen) {
+                this.gpu.begin();
+                this.fusedOpen = true;
+            }
+            return;
+        }
         if (!this.joiningRouterBatch)
             this.gpu.begin();
     }
     async finish() {
+        if (this.fusedDepth > 0)
+            return;
         if (this.joiningRouterBatch)
             return;
+        await this.gpu.end();
+        if (this.gpu.errors.length || this.gpu.lost) {
+            throw Error(this.gpu.errors.join("; ") || this.gpu.lost);
+        }
+        this.expertCache.submitted();
+    }
+    async flushFused() {
+        if (!this.fusedOpen)
+            return;
+        this.fusedOpen = false;
         await this.gpu.end();
         if (this.gpu.errors.length || this.gpu.lost) {
             throw Error(this.gpu.errors.join("; ") || this.gpu.lost);
@@ -759,8 +780,8 @@ export class Qwen4TokenStage {
         if (!state) {
             const f = Float32Array.from({ length: 32 }, (_, j) => c.rope_theta ** (-2 * j / 64));
             state = [
-                gpu.buffer(c.context * g.kv * 2),
-                gpu.buffer(c.context * g.kv * 2),
+                gpu.buffer(c.context * c.kv_heads * Q8_KV_ROW_BYTES),
+                gpu.buffer(c.context * c.kv_heads * Q8_KV_ROW_BYTES),
                 gpu.upload(f),
             ];
             if (c.context > 2048) {
@@ -837,8 +858,8 @@ export class Qwen4TokenStage {
                 const aSlice = { buffer: attn, offset: j * g.attention * 4, size: g.attention * 4 };
                 gpu.rope(qSlice, st[2], 1, c.heads, g.attention, 256, pos);
                 gpu.rope(knSlice, st[2], 1, c.kv_heads, g.kv, 256, pos);
-                gpu.store(knSlice, st[0], 1, pos, c.context, "f16", g);
-                gpu.store(vSlice, st[1], 1, pos, c.context, "f16", g);
+                encodeKvStoreQ8(gpu, knSlice, st[0], 1, pos, c.context, c.kv_heads);
+                encodeKvStoreQ8(gpu, vSlice, st[1], 1, pos, c.context, c.kv_heads);
                 if (useQsa && idxKRaw && idxKNorm) {
                     encodeQsaPoolUpdate(gpu, { buffer: idxKRaw, offset: j * 128 * 4, size: 128 * 4 }, idxKNorm, st[2], st[3], st[4], 1, pos, c.eps);
                 }
@@ -848,7 +869,7 @@ export class Qwen4TokenStage {
                     encodeQsaSparseAttention(gpu, iqSlice, st[4], idxScores, idxSel, qSlice, st[0], st[1], qgSlice, aSlice, pos, c.context);
                 }
                 else {
-                    gpu.attention(qSlice, st[0], st[1], qgSlice, aSlice, 1, pos, c.context, "f16", part, ml, g);
+                    encodeDenseAttentionQ8(gpu, qSlice, st[0], st[1], qgSlice, aSlice, 1, pos, c.context);
                 }
             }
         }
@@ -856,13 +877,13 @@ export class Qwen4TokenStage {
             const state = chatStates[0];
             gpu.rope(query, state[2], count, c.heads, g.attention, 256, position);
             gpu.rope(keyNorm, state[2], count, c.kv_heads, g.kv, 256, position);
-            gpu.store(keyNorm, state[0], count, position, c.context, "f16", g);
-            gpu.store(value, state[1], count, position, c.context, "f16", g);
+            encodeKvStoreQ8(gpu, keyNorm, state[0], count, position, c.context, c.kv_heads);
+            encodeKvStoreQ8(gpu, value, state[1], count, position, c.context, c.kv_heads);
             if (useQsa && idxKRaw && idxKNorm) {
                 encodeQsaPoolUpdate(gpu, idxKRaw, idxKNorm, state[2], state[3], state[4], count, position, c.eps);
             }
             if (!needsSparse) {
-                gpu.attention(query, state[0], state[1], qg, attn, count, position, c.context, "f16", part, ml, g);
+                encodeDenseAttentionQ8(gpu, query, state[0], state[1], qg, attn, count, position, c.context);
             }
             else if (idxQ && idxScores && idxSel) {
                 gpu.rope(idxQ, state[2], count, 4, 512, 128, position);
@@ -876,7 +897,7 @@ export class Qwen4TokenStage {
                         encodeQsaSparseAttention(gpu, iqSlice, state[4], idxScores, idxSel, qSlice, state[0], state[1], qgSlice, aSlice, pos, c.context);
                     }
                     else {
-                        gpu.attention(qSlice, state[0], state[1], qgSlice, aSlice, 1, pos, c.context, "f16", part, ml, g);
+                        encodeDenseAttentionQ8(gpu, qSlice, state[0], state[1], qgSlice, aSlice, 1, pos, c.context);
                     }
                 }
             }
@@ -931,10 +952,11 @@ export class Qwen4TokenStage {
         this.begin();
         gpu.matmul(router, h, scores, 1);
         this.joiningRouterBatch = false;
+        await this.flushFused();
         const handoff = this.cpuExperts && this.residentExperts?.layer !== i
             ? this.nativeHandoff
             : undefined;
-        if (!handoff?.batchRouter)
+        if (!handoff?.batchRouter && this.fusedDepth === 0)
             await this.finish();
         let shared;
         if (this.residentExperts?.layer === i) {
@@ -959,7 +981,18 @@ export class Qwen4TokenStage {
                 gpu.device.queue.writeBuffer(out, 0, result);
             }
             else {
-                await this.gpuExperts(p, h, out, ids, weights, sum);
+                const wasFused = this.fusedDepth > 0;
+                if (wasFused) {
+                    await this.flushFused();
+                    this.fusedDepth--;
+                }
+                try {
+                    await this.gpuExperts(p, h, out, ids, weights, sum);
+                }
+                finally {
+                    if (wasFused)
+                        this.fusedDepth++;
+                }
             }
         }
         if (shared) {
@@ -1221,104 +1254,121 @@ export class Qwen4TokenStage {
             activate?.(j);
             await this.loadInput(tokens[j], rows[j], inputs?.[j]);
         }
-        for (let i = this.first; i < this.last; i++) {
-            const prefix = `blk.${i}.`;
-            if (c.ple_layers.includes(i)) {
-                const pleBytes = 9 * width * 4;
-                while (captureSnaps && this.verifyPleSnaps.length < count - 1) {
-                    this.verifyPleSnaps.push(gpu.buffer(pleBytes));
-                }
-                for (let j = 0; j < count; j++) {
-                    activate?.(j);
-                    await this.updatePle(tokens[j], this.position + (activate ? 0 : j), rows[j]);
-                    if (captureSnaps && j + 1 < count) {
-                        const pleHist = this.buffers.get("ple_history");
-                        if (pleHist) {
-                            this.begin();
-                            gpu.dispatch("prefix_copy", PREFIX_COPY, [pleHist, this.verifyPleSnaps[j]], [Math.ceil(pleBytes / 1024), 1, 1]);
-                            await this.finish();
+        this.fusedDepth++;
+        try {
+            for (let i = this.first; i < this.last; i++) {
+                const prefix = `blk.${i}.`;
+                if (c.ple_layers.includes(i)) {
+                    await this.flushFused();
+                    const pleBytes = 9 * width * 4;
+                    while (captureSnaps && this.verifyPleSnaps.length < count - 1) {
+                        this.verifyPleSnaps.push(gpu.buffer(pleBytes));
+                    }
+                    for (let j = 0; j < count; j++) {
+                        activate?.(j);
+                        await this.updatePle(tokens[j], this.position + (activate ? 0 : j), rows[j]);
+                        if (captureSnaps && j + 1 < count) {
+                            const pleHist = this.buffers.get("ple_history");
+                            if (pleHist) {
+                                this.begin();
+                                gpu.dispatch("prefix_copy", PREFIX_COPY, [pleHist, this.verifyPleSnaps[j]], [Math.ceil(pleBytes / 1024), 1, 1]);
+                                await this.finish();
+                            }
                         }
+                        await this.flushFused();
                     }
                 }
-            }
-            let inj = await this.mixPrefill(prefix + "hc_attn", rows, hidden, packedRows);
-            if (this.onAttnInput)
-                await this.onAttnInput(i, hidden, count);
-            const out = c.recurrent[i]
-                ? await this.linear(i, hidden, count, activate, captureSnaps)
-                : await this.attention(i, hidden, this.position, count, activate);
-            this.begin();
-            addResidual(out, inj);
-            await this.finish();
-            inj = await this.mixPrefill(prefix + "hc_ffn", rows, hidden, packedRows);
-            const router = await this.matrix(prefix + "ffn_gate_inp.weight");
-            const scores = this.prefillBuffer("scores", count, c.experts);
-            if (this.gpuMoe?.hasLayer(i) && count <= 32) {
-                const packed = this.prefillBuffer("routed", count, c.hidden);
-                const sGate = await this.matrix(prefix + "ffn_gate_shexp.weight"), sUp = await this.matrix(prefix + "ffn_up_shexp.weight"), sDown = await this.matrix(prefix + "ffn_down_shexp.weight"), sgRaw = await this.vector(prefix + "ffn_gate_inp_shexp.weight"), sg = { kind: "F32", rows: 1, cols: c.hidden, rowBytes: c.hidden * 4, buffer: sgRaw };
-                const a = this.prefillBuffer("shared_gate", count, sGate.rows), b = this.prefillBuffer("shared_up", count, sUp.rows), result = this.prefillBuffer("shared_output", count, c.hidden), gs = this.prefillBuffer("shared_scale", count, 1);
+                let inj = await this.mixPrefill(prefix + "hc_attn", rows, hidden, packedRows);
+                if (this.onAttnInput)
+                    await this.onAttnInput(i, hidden, count, this.fusedOpen);
+                const out = c.recurrent[i]
+                    ? await this.linear(i, hidden, count, activate, captureSnaps)
+                    : await this.attention(i, hidden, this.position, count, activate);
+                this.begin();
+                addResidual(out, inj);
+                await this.finish();
+                inj = await this.mixPrefill(prefix + "hc_ffn", rows, hidden, packedRows);
+                const router = await this.matrix(prefix + "ffn_gate_inp.weight");
+                const scores = this.prefillBuffer("scores", count, c.experts);
+                if (this.gpuMoe?.hasLayer(i) && count <= 32) {
+                    const packed = this.prefillBuffer("routed", count, c.hidden);
+                    const sGate = await this.matrix(prefix + "ffn_gate_shexp.weight"), sUp = await this.matrix(prefix + "ffn_up_shexp.weight"), sDown = await this.matrix(prefix + "ffn_down_shexp.weight"), sgRaw = await this.vector(prefix + "ffn_gate_inp_shexp.weight"), sg = { kind: "F32", rows: 1, cols: c.hidden, rowBytes: c.hidden * 4, buffer: sgRaw };
+                    const a = this.prefillBuffer("shared_gate", count, sGate.rows), b = this.prefillBuffer("shared_up", count, sUp.rows), result = this.prefillBuffer("shared_output", count, c.hidden), gs = this.prefillBuffer("shared_scale", count, 1);
+                    this.begin();
+                    gpu.matmul(router, hidden, scores, count);
+                    this.gpuMoe.encode(i, hidden, scores, packed, count);
+                    gpu.matmul(sGate, hidden, a, count);
+                    gpu.matmul(sUp, hidden, b, count);
+                    gpu.matmul(sg, hidden, gs, count);
+                    gpu.siluMul(a, b, count * sGate.rows);
+                    gpu.matmul(sDown, b, result, count);
+                    this.element(7, result, gs, packed, count * c.hidden, c.hidden);
+                    addResidual(packed, inj);
+                    await this.finish();
+                    continue;
+                }
                 this.begin();
                 gpu.matmul(router, hidden, scores, count);
-                this.gpuMoe.encode(i, hidden, scores, packed, count);
-                gpu.matmul(sGate, hidden, a, count);
-                gpu.matmul(sUp, hidden, b, count);
-                gpu.matmul(sg, hidden, gs, count);
-                gpu.siluMul(a, b, count * sGate.rows);
-                gpu.matmul(sDown, b, result, count);
-                this.element(7, result, gs, packed, count * c.hidden, c.hidden);
-                addResidual(packed, inj);
-                await this.finish();
-                continue;
-            }
-            this.begin();
-            gpu.matmul(router, hidden, scores, count);
-            await this.finish();
-            const scoreCount = count * c.experts;
-            const data = await gpu.read(scores, scoreCount * 4, cpuExperts
-                ? { buffer: hidden, bytes: count * c.hidden * 4 } : undefined);
-            const routed = this.buffer("moe_output", c.hidden);
-            const wide = count >= 2 && !!cpuExperts;
-            const packed = wide ? this.prefillBuffer("routed", count, c.hidden) : routed;
-            // Submit the shared expert before entering ggml. Its weights and input are
-            // independent of the selected routes and the CPU output buffer.
-            const shared = wide ? await this.sharedExpert(prefix, hidden, undefined, count) : undefined;
-            const grouped = wide && this.cpuExpertBatch;
-            if (grouped) {
-                const ids = new Int32Array(count * c.top_k), weights = new Float32Array(ids.length);
-                for (let j = 0; j < count; j++) {
-                    const route = this.route(data.subarray(j * c.experts, (j + 1) * c.experts));
-                    ids.set(route.ids, j * c.top_k);
-                    weights.set(route.weights.map(w => w / route.sum), j * c.top_k);
+                await this.flushFused();
+                const scoreCount = count * c.experts;
+                const data = await gpu.read(scores, scoreCount * 4, cpuExperts
+                    ? { buffer: hidden, bytes: count * c.hidden * 4 } : undefined);
+                const routed = this.buffer("moe_output", c.hidden);
+                const wide = count >= 2 && !!cpuExperts;
+                const packed = wide ? this.prefillBuffer("routed", count, c.hidden) : routed;
+                // Submit the shared expert before entering ggml. Its weights and input are
+                // independent of the selected routes and the CPU output buffer.
+                const shared = wide ? await this.sharedExpert(prefix, hidden, undefined, count) : undefined;
+                const grouped = wide && this.cpuExpertBatch;
+                if (grouped) {
+                    const ids = new Int32Array(count * c.top_k), weights = new Float32Array(ids.length);
+                    for (let j = 0; j < count; j++) {
+                        const route = this.route(data.subarray(j * c.experts, (j + 1) * c.experts));
+                        ids.set(route.ids, j * c.top_k);
+                        weights.set(route.weights.map(w => w / route.sum), j * c.top_k);
+                    }
+                    await this.flushFused();
+                    gpu.device.queue.writeBuffer(packed, 0, grouped(i, data.subarray(scoreCount), ids, weights));
                 }
-                gpu.device.queue.writeBuffer(packed, 0, grouped(i, data.subarray(scoreCount), ids, weights));
-            }
-            for (let j = 0; !grouped && j < count; j++) {
-                const { ids, weights, sum } = this.route(data.subarray(j * c.experts, (j + 1) * c.experts));
-                if (cpuExperts) {
-                    const start = scoreCount + j * c.hidden;
-                    const result = cpuExperts(i, data.subarray(start, start + c.hidden), Int32Array.from(ids), Float32Array.from(weights, w => w / sum));
-                    gpu.device.queue.writeBuffer(packed, wide ? j * c.hidden * 4 : 0, result);
-                }
-                else {
-                    const input = this.buffer("decode_expert_input", c.hidden);
+                for (let j = 0; !grouped && j < count; j++) {
+                    const { ids, weights, sum } = this.route(data.subarray(j * c.experts, (j + 1) * c.experts));
+                    if (cpuExperts) {
+                        const start = scoreCount + j * c.hidden;
+                        const result = cpuExperts(i, data.subarray(start, start + c.hidden), Int32Array.from(ids), Float32Array.from(weights, w => w / sum));
+                        await this.flushFused();
+                        gpu.device.queue.writeBuffer(packed, wide ? j * c.hidden * 4 : 0, result);
+                    }
+                    else {
+                        const input = this.buffer("decode_expert_input", c.hidden);
+                        this.begin();
+                        this.element(5, row(hidden, j), row(hidden, j), input, c.hidden, c.hidden);
+                        await this.flushFused();
+                        this.fusedDepth--;
+                        try {
+                            await this.gpuExperts(prefix, input, routed, ids, weights, sum);
+                        }
+                        finally {
+                            this.fusedDepth++;
+                        }
+                    }
+                    if (wide)
+                        continue;
+                    await this.sharedExpert(prefix, row(hidden, j), routed);
                     this.begin();
-                    this.element(5, row(hidden, j), row(hidden, j), input, c.hidden, c.hidden);
+                    this.element(2, routed, inj[j], rows[j], width, c.hidden, 1 / c.hc);
                     await this.finish();
-                    await this.gpuExperts(prefix, input, routed, ids, weights, sum);
                 }
-                if (wide)
-                    continue;
-                await this.sharedExpert(prefix, row(hidden, j), routed);
-                this.begin();
-                this.element(2, routed, inj[j], rows[j], width, c.hidden, 1 / c.hc);
-                await this.finish();
+                if (shared) {
+                    this.begin();
+                    this.element(7, shared.result, shared.scale, packed, count * c.hidden, c.hidden);
+                    addResidual(packed, inj);
+                    await this.finish();
+                }
             }
-            if (shared) {
-                this.begin();
-                this.element(7, shared.result, shared.scale, packed, count * c.hidden, c.hidden);
-                addResidual(packed, inj);
-                await this.finish();
-            }
+        }
+        finally {
+            this.fusedDepth--;
+            await this.flushFused();
         }
         if (activate) {
             for (let j = 0; j < count; j++) {
@@ -1365,35 +1415,49 @@ export class Qwen4TokenStage {
     async advance(token, hidden) {
         const c = this.c, gpu = this.gpu;
         await this.loadInput(token, this.x, hidden);
-        for (let i = this.first; i < this.last; i++) {
-            if (c.ple_layers.includes(i))
-                await this.updatePle(token);
-            // Consecutive attention, residual and FFN-mix dispatches consume only
-            // earlier GPU outputs. The router read is the first CPU dependency.
-            if (this.cpuExperts && this.residentExperts?.layer !== i &&
-                this.nativeHandoff?.batchRouter && this.nativeHandoff.batchAttention) {
+        const useFused = !this.cpuExperts && !this.onLayer;
+        if (useFused)
+            this.fusedDepth++;
+        try {
+            for (let i = this.first; i < this.last; i++) {
+                if (c.ple_layers.includes(i)) {
+                    await this.flushFused();
+                    await this.updatePle(token);
+                    await this.flushFused();
+                }
+                // Consecutive attention, residual and FFN-mix dispatches consume only
+                // earlier GPU outputs. The router read is the first CPU dependency.
+                if (this.cpuExperts && this.residentExperts?.layer !== i &&
+                    this.nativeHandoff?.batchRouter && this.nativeHandoff.batchAttention) {
+                    this.begin();
+                    this.joiningRouterBatch = true;
+                }
+                let mix = await this.mix(`blk.${i}.hc_attn`);
+                if (this.onAttnInput)
+                    await this.onAttnInput(i, mix.h, 1, this.fusedOpen);
+                let out = c.recurrent[i]
+                    ? await this.linear(i, mix.h)
+                    : await this.attention(i, mix.h);
                 this.begin();
-                this.joiningRouterBatch = true;
+                this.element(2, out, mix.inject, this.x, c.hidden * c.hc, c.hidden, 1 / c.hc);
+                await this.finish();
+                mix = await this.mix(`blk.${i}.hc_ffn`);
+                out = await this.moe(i, mix.h);
+                this.begin();
+                this.element(2, out, mix.inject, this.x, c.hidden * c.hc, c.hidden, 1 / c.hc);
+                if (this.joiningRouterBatch && (i + 1 === this.last || this.onLayer || this.residentExperts?.layer === i + 1 ||
+                    c.ple_layers.includes(i + 1) || !this.nativeHandoff?.batchAttention))
+                    this.joiningRouterBatch = false;
+                await this.finish();
+                if (this.onLayer) {
+                    await this.onLayer(i, this.position, new Float32Array(await gpu.read(this.x, c.hidden * c.hc * 4)));
+                }
             }
-            let mix = await this.mix(`blk.${i}.hc_attn`);
-            if (this.onAttnInput)
-                await this.onAttnInput(i, mix.h, 1);
-            let out = c.recurrent[i]
-                ? await this.linear(i, mix.h)
-                : await this.attention(i, mix.h);
-            this.begin();
-            this.element(2, out, mix.inject, this.x, c.hidden * c.hc, c.hidden, 1 / c.hc);
-            await this.finish();
-            mix = await this.mix(`blk.${i}.hc_ffn`);
-            out = await this.moe(i, mix.h);
-            this.begin();
-            this.element(2, out, mix.inject, this.x, c.hidden * c.hc, c.hidden, 1 / c.hc);
-            if (this.joiningRouterBatch && (i + 1 === this.last || this.onLayer || this.residentExperts?.layer === i + 1 ||
-                c.ple_layers.includes(i + 1) || !this.nativeHandoff?.batchAttention))
-                this.joiningRouterBatch = false;
-            await this.finish();
-            if (this.onLayer) {
-                await this.onLayer(i, this.position, new Float32Array(await gpu.read(this.x, c.hidden * c.hc * 4)));
+        }
+        finally {
+            if (useFused) {
+                this.fusedDepth--;
+                await this.flushFused();
             }
         }
         this.position++;
