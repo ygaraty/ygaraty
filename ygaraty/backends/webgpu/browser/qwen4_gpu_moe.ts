@@ -1,8 +1,10 @@
-// Full GPU-resident Q4_K routed MoE for Qwen4-35B-A3B (zero CPU router readbacks).
-// Splits each 256-expert table into two 128-expert (72 MiB) buffers to stay within
-// WebGPU's default 128 MiB maxStorageBufferBindingSize and <= 8 storage buffers/stage.
+// Full GPU-resident routed MoE for Qwen4-35B-A3B (zero CPU router readbacks).
+// Fast vectorized path for Q4_K (split into two 72 MiB halves), plus generic mixed-quant
+// WGSL path supporting IQ1_M, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, BF16, etc.
 import type { Gpu } from "./qwen35_gpu.mjs";
 import type { Qwen4Manifest } from "./qwen4_gpu.mjs";
+import { DEQ, isPackedKind } from "./webgpu_kernels.mjs";
+import type { PackedKind } from "./webgpu_kernels.mjs";
 
 const dotHelper = (fn: string, buf: string, items: number, xBuf: string) => /* wgsl */ `
 fn ${fn}_word(b: u32) -> u32 {
@@ -193,13 +195,124 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: 
 }
 `;
 
+// Generic single-buffer (<128 MiB) WGSL shaders for mixed-quant routed MoE tensors (IQ1_M..IQ4_XS, BF16, etc.)
+const genericByteHelpers = /* wgsl */ `
+fn byte_at(b: u32) -> u32 { return (W[b >> 2u] >> ((b & 3u) * 8u)) & 255u; }
+fn word_at(b: u32) -> u32 {
+  let i = b >> 2u; let sh = (b & 3u) * 8u;
+  if (sh == 0u) { return W[i]; }
+  return (W[i] >> sh) | (W[i + 1u] << (32u - sh));
+}
+fn half_at(b: u32) -> f32 { return unpack2x16float(word_at(b) & 0xffffu).x; }
+`;
+
+const genericShaderCache = new Map<string, string>();
+function genericGateOrUpShader(kind: PackedKind, rowBytes: number, expertBytes: number, isUp: boolean): string {
+  const key = `gu:${kind}:${rowBytes}:${expertBytes}:${isUp ? 1 : 0}`;
+  let s = genericShaderCache.get(key);
+  if (s) return s;
+  const deq = DEQ[kind as keyof typeof DEQ];
+  if (!deq) throw Error(`No generic WGSL decoder for MoE kind ${kind}`);
+  s = /* wgsl */ `
+@group(0) @binding(0) var<storage, read> W: array<u32>;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> topIds: array<u32>;
+@group(0) @binding(3) var<storage, read_write> mid: array<f32>;
+var<workgroup> part: array<f32, 64>;
+${genericByteHelpers}
+${deq}
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: vec3<u32>) {
+  let r = li.x >> 4u;
+  let k = li.x & 15u;
+  let row = wg.x * 4u + r;
+  let slot = wg.y;
+  let t = wg.z;
+  let e = topIds[t * 8u + slot];
+  let baseByte = e * ${expertBytes}u + row * ${rowBytes}u;
+  let xb = t * 2048u;
+  var acc = 0.0;
+  for (var c = k; c < 2048u; c += 16u) {
+    acc += deq(baseByte, c) * x[xb + c];
+  }
+  part[li.x] = acc;
+  workgroupBarrier();
+  for (var st = 8u; st > 0u; st >>= 1u) {
+    if (k < st) { part[li.x] += part[li.x + st]; }
+    workgroupBarrier();
+  }
+  if (k == 0u) {
+    let v = part[r * 16u];
+    let idx = (t * 8u + slot) * 512u + row;
+    ${isUp ? "mid[idx] = mid[idx] * v;" : "mid[idx] = v / (1.0 + exp(-v));"}
+  }
+}
+`;
+  genericShaderCache.set(key, s);
+  return s;
+}
+
+function genericDownShader(kind: PackedKind, rowBytes: number, expertBytes: number): string {
+  const key = `dn:${kind}:${rowBytes}:${expertBytes}`;
+  let s = genericShaderCache.get(key);
+  if (s) return s;
+  const deq = DEQ[kind as keyof typeof DEQ];
+  if (!deq) throw Error(`No generic WGSL decoder for MoE kind ${kind}`);
+  s = /* wgsl */ `
+@group(0) @binding(0) var<storage, read> W: array<u32>;
+@group(0) @binding(1) var<storage, read> mid: array<f32>;
+@group(0) @binding(2) var<storage, read> topIds: array<u32>;
+@group(0) @binding(3) var<storage, read> topWeights: array<f32>;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+var<workgroup> part: array<f32, 64>;
+${genericByteHelpers}
+${deq}
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: vec3<u32>) {
+  let r = li.x >> 3u;
+  let k = li.x & 7u;
+  let row = wg.x * 8u + r;
+  let t = wg.z;
+  var total = 0.0;
+  for (var slot = 0u; slot < 8u; slot++) {
+    let e = topIds[t * 8u + slot];
+    let wScale = topWeights[t * 8u + slot];
+    let baseByte = e * ${expertBytes}u + row * ${rowBytes}u;
+    let xb = (t * 8u + slot) * 512u;
+    var acc = 0.0;
+    for (var c = k; c < 512u; c += 8u) {
+      acc += deq(baseByte, c) * mid[xb + c];
+    }
+    total += wScale * acc;
+  }
+  part[li.x] = total;
+  workgroupBarrier();
+  for (var st = 4u; st > 0u; st >>= 1u) {
+    if (k < st) { part[li.x] += part[li.x + st]; }
+    workgroupBarrier();
+  }
+  if (k == 0u) {
+    out[t * 2048u + row] = part[r * 8u];
+  }
+}
+`;
+  genericShaderCache.set(key, s);
+  return s;
+}
+
+interface TensorSlot {
+  kind: PackedKind;
+  rowBytes: number;
+  expertBytes: number;
+  buf0: GPUBuffer;
+  buf1?: GPUBuffer; // Only set for split >128 MiB Q4_K tensors
+}
+
 interface LayerBuffers {
-  gate0: GPUBuffer;
-  gate1: GPUBuffer;
-  up0: GPUBuffer;
-  up1: GPUBuffer;
-  down0: GPUBuffer;
-  down1: GPUBuffer;
+  gate: TensorSlot;
+  up: TensorSlot;
+  down: TensorSlot;
+  fastQ4K: boolean;
 }
 
 export class Qwen4GpuMoe {
@@ -224,34 +337,57 @@ export class Qwen4GpuMoe {
     this.mid = gpu.buffer(this.maxTokens * 8 * 512 * 4);
 
     const files = manifest.paths.map((p) => Deno.openSync(p, { read: true }));
-    const halfBytes = 128 * 589824; // 72 MiB
-    const tmp = new Uint8Array(halfBytes);
     try {
-      const uploadHalf = (name: string, half: number) => {
-        const t = manifest.tensors[name];
-        if (!t || t.kind !== "Q4_K" || t.nbytes !== 2 * halfBytes) {
-          throw Error(`Expected 144 MiB Q4_K expert tensor for ${name}`);
-        }
-        const f = files[t.shard];
-        f.seekSync(t.offset + half * halfBytes, Deno.SeekMode.Start);
+      const readSlice = (shard: number, offset: number, length: number) => {
+        const padded = (length + 3) & ~3;
+        const buf = new Uint8Array(padded);
+        const f = files[shard];
+        f.seekSync(offset, Deno.SeekMode.Start);
         let at = 0;
-        while (at < halfBytes) {
-          const n = f.readSync(tmp.subarray(at));
+        while (at < length) {
+          const n = f.readSync(buf.subarray(at, length));
           if (n === null || n === 0) throw Error("Short GPU MoE read");
           at += n;
         }
-        return gpu.upload(tmp);
+        return gpu.upload(buf);
+      };
+      const loadTensor = (name: string): TensorSlot => {
+        const t = manifest.tensors[name];
+        if (!t || !isPackedKind(t.kind)) {
+          throw Error(`Unsupported GPU MoE tensor ${name} (${t?.kind})`);
+        }
+        const expertBytes = Math.floor(t.nbytes / 256);
+        if (t.kind === "Q4_K" && t.nbytes === 256 * 589824) {
+          const half = 128 * 589824;
+          return {
+            kind: "Q4_K",
+            rowBytes: t.row_bytes,
+            expertBytes,
+            buf0: readSlice(t.shard, t.offset, half),
+            buf1: readSlice(t.shard, t.offset + half, half),
+          };
+        }
+        if (t.nbytes > 128 * 1024 * 1024) {
+          throw Error(`GPU MoE tensor ${name} (${t.kind}, ${t.nbytes} B) exceeds 128 MiB single binding`);
+        }
+        return {
+          kind: t.kind as PackedKind,
+          rowBytes: t.row_bytes,
+          expertBytes,
+          buf0: readSlice(t.shard, t.offset, t.nbytes),
+        };
       };
       for (let i = first; i < last; i++) {
         const p = `blk.${i}.`;
-        this.layers.set(i, {
-          gate0: uploadHalf(p + "ffn_gate_exps.weight", 0),
-          gate1: uploadHalf(p + "ffn_gate_exps.weight", 1),
-          up0: uploadHalf(p + "ffn_up_exps.weight", 0),
-          up1: uploadHalf(p + "ffn_up_exps.weight", 1),
-          down0: uploadHalf(p + "ffn_down_exps.weight", 0),
-          down1: uploadHalf(p + "ffn_down_exps.weight", 1),
-        });
+        const gate = loadTensor(p + "ffn_gate_exps.weight");
+        const up = loadTensor(p + "ffn_up_exps.weight");
+        const down = loadTensor(p + "ffn_down_exps.weight");
+        const fastQ4K = Boolean(
+          gate.kind === "Q4_K" && gate.buf1 &&
+          up.kind === "Q4_K" && up.buf1 &&
+          down.kind === "Q4_K" && down.buf1
+        );
+        this.layers.set(i, { gate, up, down, fastQ4K });
       }
     } finally {
       for (const f of files) f.close();
@@ -267,12 +403,33 @@ export class Qwen4GpuMoe {
     const L = this.layers.get(layer);
     if (!L) throw Error(`Missing GPU MoE layer ${layer}`);
     this.gpu.dispatch("moe_topk", MOE_TOPK, [scores, this.topIds, this.topWeights], [tokens, 1, 1]);
-    this.gpu.dispatch("moe_gate_up_q4k", MOE_GATE_UP_Q4K, [
-      L.gate0, L.gate1, L.up0, L.up1, h, this.topIds, this.mid,
-    ], [128, 8, tokens]);
-    this.gpu.dispatch("moe_down_q4k", MOE_DOWN_Q4K, [
-      L.down0, L.down1, this.mid, this.topIds, this.topWeights, out,
-    ], [256, 1, tokens]);
+    if (L.fastQ4K) {
+      this.gpu.dispatch("moe_gate_up_q4k", MOE_GATE_UP_Q4K, [
+        L.gate.buf0, L.gate.buf1!, L.up.buf0, L.up.buf1!, h, this.topIds, this.mid,
+      ], [128, 8, tokens]);
+      this.gpu.dispatch("moe_down_q4k", MOE_DOWN_Q4K, [
+        L.down.buf0, L.down.buf1!, this.mid, this.topIds, this.topWeights, out,
+      ], [256, 1, tokens]);
+      return;
+    }
+    this.gpu.dispatch(
+      `moe_gate_${L.gate.kind}`,
+      genericGateOrUpShader(L.gate.kind, L.gate.rowBytes, L.gate.expertBytes, false),
+      [L.gate.buf0, h, this.topIds, this.mid],
+      [128, 8, tokens],
+    );
+    this.gpu.dispatch(
+      `moe_up_${L.up.kind}`,
+      genericGateOrUpShader(L.up.kind, L.up.rowBytes, L.up.expertBytes, true),
+      [L.up.buf0, h, this.topIds, this.mid],
+      [128, 8, tokens],
+    );
+    this.gpu.dispatch(
+      `moe_down_${L.down.kind}`,
+      genericDownShader(L.down.kind, L.down.rowBytes, L.down.expertBytes),
+      [L.down.buf0, this.mid, this.topIds, this.topWeights, out],
+      [256, 1, tokens],
+    );
   }
 
   destroy() {
@@ -280,12 +437,10 @@ export class Qwen4GpuMoe {
     this.gpu.release(this.topWeights);
     this.gpu.release(this.mid);
     for (const L of this.layers.values()) {
-      this.gpu.release(L.gate0);
-      this.gpu.release(L.gate1);
-      this.gpu.release(L.up0);
-      this.gpu.release(L.up1);
-      this.gpu.release(L.down0);
-      this.gpu.release(L.down1);
+      for (const s of [L.gate, L.up, L.down]) {
+        this.gpu.release(s.buf0);
+        if (s.buf1) this.gpu.release(s.buf1);
+      }
     }
     this.layers.clear();
   }

@@ -3,6 +3,7 @@
 // No model topology, layer count, hidden width or persistent model state.
 // Matrix weights are row-major packed GGUF rows; activations/arithmetic are F32.
 // Consumers own buffers and sequence operations inside begin()/end().
+import { IQ_DEQ } from "./gguf_iq_quants.mjs";
 /** Structural boundary helpers: JSON is unknown until checked. */
 export function objectRecord(value, label) {
     if (typeof value !== "object" || value === null || Array.isArray(value))
@@ -61,7 +62,8 @@ fn scale_min(b: u32, j: u32) -> vec2<f32> {
   let m = (byte_at(b + j + 4u) >> 4u) | ((byte_at(b + j) >> 6u) << 4u);
   return vec2<f32>(f32(s), f32(m));
 }`;
-const DEQ = {
+export const DEQ = {
+    ...IQ_DEQ,
     Q4_0: /* wgsl */ `fn deq(base: u32, e: u32) -> f32 {
     let b = base + (e / 32u) * 18u; let j = e % 32u;
     let q = (byte_at(b + 2u + j % 16u) >> ((j / 16u) * 4u)) & 15u;

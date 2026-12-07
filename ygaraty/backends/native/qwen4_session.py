@@ -551,7 +551,7 @@ class Session:
                 self.mtp_drafts > 0
                 and self.max_chats == 1
                 and not verify
-                and len(self.slots) == 2
+                and len(self.slots) in (1, 2)
                 and all(s.mtp_verify for s in self.slots)
                 and self.slots[-1].mtp_head
                 and maximum >= 2
@@ -662,8 +662,7 @@ class Session:
                         )
                         cand = cand[:max_m]
                         if len(cand) < 2:
-                            # Final single token: flush pending head commit then run normal step-token
-                            if prev_commit > 0:
+                            if prev_commit > 0 and len(self.slots) == 2:
                                 dispatch(
                                     self.slots[0],
                                     "commit-verify",
@@ -672,15 +671,25 @@ class Session:
                                 )
                                 prev_commit = 0
                             before = time.perf_counter()
-                            b0, s0, _, _, _ = dispatch(
-                                self.slots[0], "step", struct.pack("<I", cand[0]), cur_pos
-                            )
-                            b1, s1, _, _, _ = dispatch(
-                                self.slots[1],
-                                "step-token",
-                                struct.pack("<I", cand[0]) + b0,
-                                cur_pos,
-                            )
+                            if len(self.slots) == 1:
+                                b1, s1, _, _, _ = dispatch(
+                                    self.slots[0],
+                                    "step-token",
+                                    struct.pack("<I", cand[0]),
+                                    cur_pos,
+                                )
+                                wtimes = [s1]
+                            else:
+                                b0, s0, _, _, _ = dispatch(
+                                    self.slots[0], "step", struct.pack("<I", cand[0]), cur_pos
+                                )
+                                b1, s1, _, _, _ = dispatch(
+                                    self.slots[1],
+                                    "step-token",
+                                    struct.pack("<I", cand[0]) + b0,
+                                    cur_pos,
+                                )
+                                wtimes = [s0, s1]
                             top = struct.unpack("<I", b1)[0]
                             generated.append(top)
                             cur_pos += 1
@@ -689,7 +698,7 @@ class Session:
                                     position=cur_pos,
                                     top=top,
                                     logitsSha256=None,
-                                    workerSeconds=[s0, s1],
+                                    workerSeconds=wtimes,
                                     totalSeconds=time.perf_counter() - before,
                                 )
                             )
@@ -700,25 +709,31 @@ class Session:
                             break
                         before = time.perf_counter()
                         m = len(cand)
-                        head_pkt = struct.pack(f"<II{m}I", prev_commit, m, *cand)
-                        b0, s0, _, _, _ = dispatch(self.slots[0], "verify", head_pkt, cur_pos)
-                        if len(b0) != m * stride:
-                            self.slots[0].failed = True
-                            raise ValueError("Invalid head verify boundary size")
-                        tail_pkt = struct.pack(f"<II{m}I", mtp_k, m, *cand) + b0
-                        b1, s1, _, _, _ = dispatch(self.slots[1], "verify", tail_pkt, cur_pos)
+                        if len(self.slots) == 1:
+                            pkt = struct.pack(f"<II{m}I", mtp_k, m, *cand)
+                            b1, s1, _, _, _ = dispatch(self.slots[0], "verify", pkt, cur_pos)
+                            s0 = None
+                        else:
+                            head_pkt = struct.pack(f"<II{m}I", prev_commit, m, *cand)
+                            b0, s0, _, _, _ = dispatch(self.slots[0], "verify", head_pkt, cur_pos)
+                            if len(b0) != m * stride:
+                                self.slots[0].failed = True
+                                raise ValueError("Invalid head verify boundary size")
+                            tail_pkt = struct.pack(f"<II{m}I", mtp_k, m, *cand) + b0
+                            b1, s1, _, _, _ = dispatch(self.slots[1], "verify", tail_pkt, cur_pos)
                         if len(b1) < 8 or len(b1) % 4:
-                            self.slots[1].failed = True
+                            self.slots[-1].failed = True
                             raise ValueError("Invalid tail verify reply")
                         vals = struct.unpack(f"<{len(b1) // 4}I", b1)
                         accepted = vals[0]
                         if not 1 <= accepted <= m or len(vals) != 1 + accepted + mtp_k:
-                            self.slots[1].failed = True
+                            self.slots[-1].failed = True
                             raise ValueError("Invalid tail verify counts")
                         acc_toks = list(vals[1 : 1 + accepted])
                         mtp_drafts = list(vals[1 + accepted :])
-                        prev_commit = accepted
+                        prev_commit = accepted if len(self.slots) == 2 else 0
                         step_elapsed = (time.perf_counter() - before) / accepted
+                        wtimes = [s1 / accepted] if s0 is None else [s0 / accepted, s1 / accepted]
                         stopped = False
                         for tok in acc_toks:
                             cur_pos += 1
@@ -728,7 +743,7 @@ class Session:
                                     position=cur_pos,
                                     top=tok,
                                     logitsSha256=None,
-                                    workerSeconds=[s0 / accepted, s1 / accepted],
+                                    workerSeconds=wtimes,
                                     mtpAccepted=accepted,
                                     totalSeconds=step_elapsed,
                                 )

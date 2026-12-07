@@ -55,6 +55,38 @@ export function decodeIQ4NL(
   if (!out.every(Number.isFinite)) throw Error("Non-finite PLE row");
   return out;
 }
+export function decodeQ80(
+  raw: Uint8Array,
+  width: number,
+): Float32Array<ArrayBuffer> {
+  if (width % 32 || raw.byteLength !== (width / 32) * 34) {
+    throw Error("Invalid Q8_0 row size");
+  }
+  const out = new Float32Array(width);
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  for (let b = 0, o = 0; b < raw.byteLength; b += 34, o += 32) {
+    const d = half(view.getUint16(b, true));
+    for (let j = 0; j < 32; j++) {
+      out[o + j] = d * view.getInt8(b + 2 + j);
+    }
+  }
+  return out;
+}
+export function decodeBF16(
+  raw: Uint8Array,
+  width: number,
+): Float32Array<ArrayBuffer> {
+  if (raw.byteLength !== width * 2) {
+    throw Error("Invalid BF16 row size");
+  }
+  const out = new Float32Array(width);
+  const u32 = new Uint32Array(out.buffer);
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  for (let i = 0; i < width; i++) {
+    u32[i] = view.getUint16(i * 2, true) << 16;
+  }
+  return out;
+}
 export class Qwen4NgramLookup {
   private previous: number[] = [];
   private position = 0;
@@ -67,6 +99,7 @@ export class Qwen4NgramLookup {
     private width: number,
     private read: (row: number) => Promise<Uint8Array<ArrayBuffer>>,
     cacheBytes = 16 * 1024 * 1024,
+    private kind = "IQ4_NL",
   ) {
     const c = config, n = c.multipliers.length;
     if (
@@ -132,7 +165,11 @@ export class Qwen4NgramLookup {
       } else {
         const raw = await this.read(row);
         this.bytesRead += raw.byteLength;
-        value = decodeIQ4NL(raw, this.width);
+        value = this.kind === "Q8_0"
+          ? decodeQ80(raw, this.width)
+          : this.kind === "BF16"
+          ? decodeBF16(raw, this.width)
+          : decodeIQ4NL(raw, this.width);
         if (this.maxRows) {
           this.cache.set(row, value);
           while (this.cache.size > this.maxRows) {

@@ -4,11 +4,12 @@
 // Matrix weights are row-major packed GGUF rows; activations/arithmetic are F32.
 // Consumers own buffers and sequence operations inside begin()/end().
 
+import { IQ_DEQ } from "./gguf_iq_quants.mjs";
 export type BufferBinding = GPUBuffer | GPUBufferBinding;
 export interface ProfileRecord { encodeMs: number; gpuMs: number | null; wallMs: number; dispatches: number; uniforms: number;
                                  byName: Record<string, number>; gpuByName?: Record<string, number>; bytesByName?: Record<string, number>;
                                  expandMs?: number }
-export type PackedKind = "F32" | "F16" | "Q4_0" | "IQ4_NL" | "Q4_K" | "Q5_K" | "Q6_K" | "Q8_0" | "Q4_KR" | "Q5_KR" | "Q6_KR";  // *_KR: exact repacks (experiment 141, DO-80)
+export type PackedKind = keyof typeof IQ_DEQ | "F32" | "F16" | "Q4_0" | "IQ4_NL" | "Q4_K" | "Q5_K" | "Q6_K" | "Q8_0" | "Q4_KR" | "Q5_KR" | "Q6_KR";  // *_KR: exact repacks (experiment 141, DO-80)
 export interface PackedMatrix {
   deltaOutput?: boolean;
   attentionQuery?: boolean;
@@ -105,7 +106,8 @@ fn scale_min(b: u32, j: u32) -> vec2<f32> {
   return vec2<f32>(f32(s), f32(m));
 }`;
 
-const DEQ = {
+export const DEQ = {
+  ...IQ_DEQ,
   Q4_0: /* wgsl */ `fn deq(base: u32, e: u32) -> f32 {
     let b = base + (e / 32u) * 18u; let j = e % 32u;
     let q = (byte_at(b + 2u + j % 16u) >> ((j / 16u) * 4u)) & 15u;

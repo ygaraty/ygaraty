@@ -99,6 +99,8 @@ export async function openStage(
         row * table.row_bytes,
         table.row_bytes,
       ),
+    16 << 20,
+    table.kind,
   );
   let ple = makeLookup();
   const lookups = [ple];

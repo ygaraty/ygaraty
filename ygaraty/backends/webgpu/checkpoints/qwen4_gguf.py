@@ -37,10 +37,43 @@ class Model:
 
     def __init__(self, path, *, cache_bytes=256 << 20):
         path = Path(path)
-        self.paths = [
+        expected = [
             path.with_name(n) for n in gguf_remote.split_names(path.name)
         ]
-        self.header = gguf_remote.read_split_headers(self.paths)
+        ngram_env = os.getenv("YGARATY_QWEN4_NGRAM_GGUF")
+        if all(p.is_file() for p in expected) and not ngram_env:
+            self.paths = expected
+            self.header = gguf_remote.read_split_headers(self.paths)
+        else:
+            # Support single-shard quantized GGUF paired with a separate n-gram GGUF
+            # (e.g. ISTA-DASLab GSQ-RCO 00001-of-00002 + ngram-Q8_0 / existing IQ4_NL shard).
+            self.paths = [path]
+            self.header = gguf_remote.read_header(path)
+            if "per_layer_token_embd.weight" not in self.header.tensors:
+                candidates = []
+                if ngram_env:
+                    candidates.append(Path(ngram_env).expanduser())
+                for name in (
+                    "Qwen4-35B-A3B-ngram-Q8_0.gguf",
+                    "Qwen4-35B-A3B-ngram-BF16.gguf",
+                ):
+                    candidates.append(path.with_name(name))
+                    candidates.append(path.parent / "ngram" / name)
+                ngram_path = next((p for p in candidates if p.is_file()), None)
+                if ngram_path is None:
+                    raise FileNotFoundError(
+                        "Missing n-gram shard for Qwen4 GGUF; place shard 2 alongside "
+                        "shard 1 or set YGARATY_QWEN4_NGRAM_GGUF"
+                    )
+                ng_header = gguf_remote.read_header(ngram_path)
+                if "per_layer_token_embd.weight" not in ng_header.tensors:
+                    raise ValueError(
+                        f"N-gram GGUF {ngram_path} does not contain per_layer_token_embd.weight"
+                    )
+                self.paths.append(ngram_path)
+                ple_t = ng_header.tensors["per_layer_token_embd.weight"]
+                ple_t.shard = 1
+                self.header.tensors["per_layer_token_embd.weight"] = ple_t
         h = self.header
         if h.architecture() != "qwen4exp":
             raise ValueError("Expected a Qwen4 qwen4exp GGUF")
@@ -108,13 +141,13 @@ class Model:
             self.ngram = NgramConfig.from_header(h)
             t = h.tensors["per_layer_token_embd.weight"]
             if (
-                t.kind != "IQ4_NL"
+                t.kind not in ("IQ4_NL", "Q8_0", "BF16")
                 or max(
                     o + s for o, s in zip(self.ngram.offsets, self.ngram.sizes)
                 )
                 > t.shape[0]
             ):
-                raise ValueError("Expected a complete IQ4_NL PLE table")
+                raise ValueError("Expected a complete IQ4_NL, Q8_0 or BF16 PLE table")
             self.ple = DiskRows(self.paths[t.shard], t)
         except BaseException:
             self.close()

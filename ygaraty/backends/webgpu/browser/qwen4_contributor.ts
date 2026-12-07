@@ -109,8 +109,35 @@ try {
     throw Error("Context differs from local model");
   }
   let gpuMoe: Qwen4GpuMoe | undefined;
-  const maxGpuLayers = Deno.build.os === "darwin" ? 20 : 10;
-  const gpuFirst = Math.max(stage.first, stage.last - maxGpuLayers);
+  // Byte-budgeted GPU MoE residency:
+  // - If all assigned layers fit within 11.5 GiB on Apple Metal (e.g. IQ2_S: ~10.8 GiB for all 40L),
+  //   keep 100% of MoE layers on GPU with zero CPU experts.
+  // - Otherwise (hybrid GPU + CPU, e.g. Q4_K_M on 24 GiB M5), cap GPU MoE at 8.8 GiB (20L) on darwin
+  //   and 4.4 GiB (10L) on Linux RADV so GPU + CPU experts stay within safe memory pressure.
+  const fullBudget = Deno.build.os === "darwin" ? 11.5 * 1024 * 1024 * 1024 : 4.4 * 1024 * 1024 * 1024;
+  const hybridBudget = Deno.build.os === "darwin" ? 8.8 * 1024 * 1024 * 1024 : 4.4 * 1024 * 1024 * 1024;
+  let totalStageMoEBytes = 0;
+  for (let i = stage.first; i < stage.last; i++) {
+    const p = `blk.${i}.`;
+    totalStageMoEBytes += (manifest.tensors[p + "ffn_gate_exps.weight"]?.nbytes ?? 0) +
+      (manifest.tensors[p + "ffn_up_exps.weight"]?.nbytes ?? 0) +
+      (manifest.tensors[p + "ffn_down_exps.weight"]?.nbytes ?? 0);
+  }
+  let gpuFirst = stage.last;
+  if (totalStageMoEBytes <= fullBudget) {
+    gpuFirst = stage.first;
+  } else {
+    let accGpuBytes = 0;
+    for (let i = stage.last - 1; i >= stage.first; i--) {
+      const p = `blk.${i}.`;
+      const lb = (manifest.tensors[p + "ffn_gate_exps.weight"]?.nbytes ?? 0) +
+        (manifest.tensors[p + "ffn_up_exps.weight"]?.nbytes ?? 0) +
+        (manifest.tensors[p + "ffn_down_exps.weight"]?.nbytes ?? 0);
+      if (accGpuBytes + lb > hybridBudget) break;
+      accGpuBytes += lb;
+      gpuFirst = i;
+    }
+  }
   if (gpuFirst < stage.last) {
     gpuMoe = new Qwen4GpuMoe(model.gpu, model.manifest, gpuFirst, stage.last);
     stage.gpuMoe = gpuMoe;
@@ -259,7 +286,46 @@ try {
     } else if (operation === "verify") {
       const width = manifest.config.hidden * manifest.config.hc;
       const view = new DataView(raw);
-      if (stage.first === 0) {
+      const singleWorker = stage.first === 0 && stage.last === manifest.config.layers;
+      if (singleWorker) {
+        if (!mtp || raw.byteLength < 12) throw Error("Invalid single-worker verify payload");
+        const K = view.getUint32(0, true);
+        const M = view.getUint32(4, true);
+        if (M < 2 || M > 8 || K > 4 || raw.byteLength !== (2 + M) * 4 || position !== stage.position) {
+          throw Error("Invalid single-worker verify batch");
+        }
+        const tokens = Uint32Array.from({ length: M }, (_, j) => view.getUint32((2 + j) * 4, true));
+        const pleSnap = model.ple.snapshot();
+        const startPos = stage.position;
+        const preds = (await stage.verify(tokens)) as Uint32Array;
+        let accepted = 1;
+        for (let k = 0; k < M - 1; k++) {
+          if (preds[k] === tokens[k + 1]) accepted++;
+          else break;
+        }
+        const hBuf = await stage.commitVerify(accepted);
+        if (accepted < M) {
+          model.ple.restore(pleSnap);
+          for (let j = 0; j < accepted; j++) {
+            await model.ple.lookup(tokens[j], startPos + j);
+          }
+        }
+        const rejectedExtra = Math.max(0, (M - 2) - Math.max(0, accepted - 2));
+        mtp.position = Math.max(0, mtp.position - rejectedExtra);
+        const out = new Uint32Array(1 + accepted + K);
+        out[0] = accepted;
+        for (let j = 0; j < accepted; j++) out[1 + j] = preds[j];
+        if (K > 0) {
+          let dTok = await mtp.step(preds[accepted - 1], hBuf, mtp.position, true);
+          out[1 + accepted] = dTok;
+          for (let k = 1; k < K; k++) {
+            dTok = await mtp.step(dTok, mtp.res, mtp.position, true);
+            out[1 + accepted + k] = dTok;
+          }
+        }
+        body = new Uint8Array(out.buffer);
+        modelMs = performance.now() - started;
+      } else if (stage.first === 0) {
         if (raw.byteLength < 12) throw Error("Invalid head verify payload");
         const prevCommit = view.getUint32(0, true);
         const M = view.getUint32(4, true);
