@@ -38,6 +38,7 @@ def main(argv=None):
     p.add_argument("--cpu-expert-library", type=Path)
     p.add_argument("--cpu-expert-threads", type=int, choices=range(1, 65), metavar="N")
     p.add_argument("--native-library", type=Path, required=True)
+    p.add_argument("--dflash", type=Path, help="DFlash2 drafter directory")
     p.add_argument(
         "--profile-host",
         action="store_true",
@@ -132,6 +133,10 @@ def main(argv=None):
         if mtp_manifest is not None:
             mtp_manifest_file = root / "mtp_manifest.json"
             mtp_manifest_file.write_text(json.dumps(mtp_manifest))
+        dflash_arg = getattr(args, "dflash", None)
+        dflash_env = os.getenv("YGARATY_QWEN4_DFLASH_DIR")
+        dflash_dir = dflash_arg.resolve() if dflash_arg else (Path(dflash_env).resolve() if dflash_env else None)
+        gpu_budget_mib = int(os.getenv("YGARATY_GPU_BUDGET_MIB", "0") or "0")
         config = root / "contributor.json"
         config.write_text(
             json.dumps(
@@ -142,6 +147,8 @@ def main(argv=None):
                     slot=args.slot,
                     manifest=str(manifest_file),
                     mtpManifest=str(mtp_manifest_file) if mtp_manifest_file else None,
+                    dflashDir=str(dflash_dir) if dflash_dir else None,
+                    gpuBudgetMiB=gpu_budget_mib if gpu_budget_mib > 0 else None,
                     cpuExpertLayerBatch=args.cpu_expert_layer_batch,
                     cpuExpertThreads=args.cpu_expert_threads or 4,
                     cpuExpertLibrary=str(args.cpu_expert_library.resolve()) if args.cpu_expert_library else None,

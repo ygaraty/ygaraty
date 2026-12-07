@@ -367,9 +367,9 @@ def add_parser(commands):
     parser.add_argument(
         "--mtp-drafts",
         type=int,
-        choices=(0, 1, 2),
+        choices=tuple(range(8)),
         default=1,
-        help="Qwen4 speculative MTP draft tokens per step when local MTP head is present (0 disables, default 1)",
+        help="Qwen4 speculative draft tokens per step (MTP 1-2 or DFlash2 1-7; 0 disables, default 1)",
     )
     parser.add_argument(
         "--host",

@@ -42,6 +42,7 @@ def add_parser(commands):
     parser.add_argument("--tensor-io", choices=("auto", "async", "sync"), default="auto", help="Qwen4 preview: local tensor reads")
     parser.add_argument("--profile-host", action="store_true", help="Qwen4 preview: print host timing counters")
     parser.add_argument("--qwen4-gguf", type=Path, help="Qwen4 preview: first local GGUF shard")
+    parser.add_argument("--dflash", type=Path, help="Qwen4 DFlash2 drafter directory (config.json + model.safetensors)")
     parser.add_argument("--cpu-expert-layer-batch", action="store_true", help="Qwen4 preview: batch GPU operations between CPU expert handoffs")
     parser.add_argument("--cpu-expert-threads", type=int, choices=range(1, 65), metavar="N", help="Qwen4 preview: packed CPU expert threads (default 4)")
     parser.add_argument("--cpu-expert-library", type=Path, help="Qwen4 preview: compute routed experts with a local CPU_REPACK library")
@@ -82,8 +83,12 @@ def command(args):
             raise ValueError("--cpu-expert-layer-batch requires --cpu-expert-library")
         if cpu and not cpu.is_file():
             raise ValueError("CPU expert library must be a local file")
+        dflash = getattr(args, "dflash", None)
+        if dflash and not (dflash.is_dir() and (dflash / "config.json").is_file() and (dflash / "model.safetensors").is_file()):
+            raise ValueError("--dflash must be a directory containing config.json and model.safetensors")
         return [sys.executable, "-m", "ygaraty.backends.native.qwen4_contributor", args.url,
                 "--gguf", str(gguf.resolve()), "--native-library", str(library.resolve()),
+                *(["--dflash", str(dflash.resolve())] if dflash else []),
                 *(["--cpu-expert-library", str(cpu.resolve())] if cpu else []),
                 *(["--cpu-expert-layer-batch"] if layer_batch else []),
                 *(["--cpu-expert-threads", str(threads)] if threads is not None else []),

@@ -2,7 +2,9 @@
 // Local model paths and native library come only from the user's launcher.
 import type { createCwgpu } from "./qwen4_cwgpu.ts";
 import { cpuExperts } from "./qwen4_cpu_experts.ts";
+import { Qwen4DFlashDrafter } from "./qwen4_dflash.ts";
 import { Qwen4GpuMoe } from "./qwen4_gpu_moe.ts";
+import { planQwen4Memory } from "./qwen4_memory_plan.mjs";
 import { Qwen4MtpHead } from "./qwen4_mtp.ts";
 import { openStage } from "./qwen4_native.ts";
 import { tokenBody, topToken } from "./qwen4_response.mjs";
@@ -14,6 +16,8 @@ interface Config {
   slot: number;
   manifest: string;
   mtpManifest?: string | null;
+  dflashDir?: string | null;
+  gpuBudgetMiB?: number | null;
   nativeLibrary: string;
   cpuExpertLibrary?: string;
   cpuExpertThreads?: number;
@@ -66,6 +70,8 @@ async function request(
 let cpu: ReturnType<typeof cpuExperts> | undefined;
 let model: Awaited<ReturnType<typeof openStage>> | undefined;
 let mtp: Qwen4MtpHead | undefined;
+let dflash: Qwen4DFlashDrafter | undefined;
+const dflashDir = config.dflashDir || null;
 let pleBeforeVerify: ReturnType<NonNullable<typeof model>["ple"]["snapshot"]> | null = null;
 let verifyHeadTokens: Uint32Array | null = null;
 let verifyHeadStart = 0;
@@ -81,7 +87,7 @@ try {
       activationBatch: true,
       activationBatchMax: 32,
       mtpVerify: true,
-      mtpHead: Boolean(config.mtpManifest),
+      mtpHead: Boolean(config.mtpManifest || dflashDir),
       prefillBatch: config.slot === 0 && config.cpuExpertLibrary && Deno.build.os === "linux" ? 32 : 1,
     })),
   )).json();
@@ -109,48 +115,42 @@ try {
     throw Error("Context differs from local model");
   }
   let gpuMoe: Qwen4GpuMoe | undefined;
-  // Empirically verified safe GPU MoE residency budgets:
-  // - Apple M5 (24 GiB Metal): 8.65 GiB (holds 20L of Q4_K_M or 37L of IQ2_S with exact outputs at pressure=1)
-  // - Linux Radeon 680M (RADV): 4.4 GiB (holds 10L of Q4_K_M or ~18L of IQ2_S)
-  const maxGpuBytes = Deno.build.os === "darwin" ? 8.65 * 1024 * 1024 * 1024 : 4.4 * 1024 * 1024 * 1024;
-  let gpuFirst = stage.last;
-  if (config.cpuExpertLibrary) {
-    // Contiguous suffix on GPU so cpuExperts owns [stage.first, gpuFirst).
-    let accGpuBytes = 0;
-    for (let i = stage.last - 1; i >= stage.first; i--) {
-      const p = `blk.${i}.`;
-      const lb = (manifest.tensors[p + "ffn_gate_exps.weight"]?.nbytes ?? 0) +
-        (manifest.tensors[p + "ffn_up_exps.weight"]?.nbytes ?? 0) +
-        (manifest.tensors[p + "ffn_down_exps.weight"]?.nbytes ?? 0);
-      if (accGpuBytes + lb > maxGpuBytes) break;
-      accGpuBytes += lb;
-      gpuFirst = i;
-    }
-    if (gpuFirst < stage.last) {
-      gpuMoe = new Qwen4GpuMoe(model.gpu, model.manifest, gpuFirst, stage.last);
-      stage.gpuMoe = gpuMoe;
-    }
-  } else {
-    // No CPU expert library: pack smallest MoE layers first so maximum layers stay GPU-resident
-    // and any leftover layers are the largest (typically vectorized IQ3_S/Q4_K).
-    const candidates = Array.from({ length: stage.last - stage.first }, (_, idx) => {
-      const i = stage.first + idx, p = `blk.${i}.`;
-      const bytes = (manifest.tensors[p + "ffn_gate_exps.weight"]?.nbytes ?? 0) +
-        (manifest.tensors[p + "ffn_up_exps.weight"]?.nbytes ?? 0) +
-        (manifest.tensors[p + "ffn_down_exps.weight"]?.nbytes ?? 0);
-      return { i, bytes };
-    }).sort((a, b) => a.bytes - b.bytes || a.i - b.i);
-    const chosen: number[] = [];
-    let accGpuBytes = 0;
-    for (const c of candidates) {
-      if (accGpuBytes + c.bytes > maxGpuBytes) continue;
-      accGpuBytes += c.bytes;
-      chosen.push(c.i);
-    }
-    if (chosen.length) {
-      gpuMoe = new Qwen4GpuMoe(model.gpu, model.manifest, stage.first, stage.last, chosen);
-      stage.gpuMoe = gpuMoe;
-    }
+  // Explicit GPU memory-priority ordering: trunk -> drafter + 1st KV -> routed MoE -> extra KV slots.
+  // Empirically verified safe budgets:
+  // - Apple M5 (24 GiB Metal): 12.0 GiB total / 8.65 GiB MoE cap (20L Q4_K_M or 37L IQ2_S at pressure=1)
+  // - Linux Radeon 680M (RADV): 6.2 GiB total / 4.4 GiB MoE cap (10L Q4_K_M or 16L IQ2_S)
+  const MiB = 1024 * 1024;
+  const GiB = 1024 * MiB;
+  const envBudgetMiB = Number(config.gpuBudgetMiB || 0);
+  const totalGpuBudgetBytes = envBudgetMiB > 0
+    ? envBudgetMiB * MiB
+    : (Deno.build.os === "darwin" ? 12.5 * GiB : 6.2 * GiB);
+  const maxMoeBytes = Deno.build.os === "darwin" ? 8.65 * GiB : 4.4 * GiB;
+  const isFinalStage = stage.last === manifest.config.layers;
+  const drafterEstimateBytes = isFinalStage
+    ? (dflashDir ? 340 * MiB : (config.mtpManifest ? 460 * MiB : 0))
+    : 0;
+  const requestedSlots = Number.isInteger(joined.slots) && joined.slots > 0 ? joined.slots : 1;
+  const memPlan = planQwen4Memory(manifest, stage.first, stage.last, {
+    totalGpuBudgetBytes,
+    maxMoeBytes,
+    drafterBytes: drafterEstimateBytes,
+    requestedSlots,
+    contiguousSuffix: Boolean(config.cpuExpertLibrary),
+  });
+  if (memPlan.extraKvTruncated) {
+    console.error(
+      `[qwen4] memory plan: keeping trunk (${(memPlan.trunkBytes / MiB).toFixed(0)} MiB) + ` +
+      `${memPlan.moeLayers.length} GPU MoE layers (${(memPlan.moeBytes / MiB).toFixed(0)} MiB); ` +
+      `headroom fits ${memPlan.plannedSlots}/${memPlan.requestedSlots} KV slots`,
+    );
+  }
+  const gpuFirst = memPlan.gpuFirst;
+  if (memPlan.moeLayers.length) {
+    gpuMoe = config.cpuExpertLibrary
+      ? new Qwen4GpuMoe(model.gpu, model.manifest, gpuFirst, stage.last)
+      : new Qwen4GpuMoe(model.gpu, model.manifest, stage.first, stage.last, memPlan.moeLayers);
+    stage.gpuMoe = gpuMoe;
   }
   if (config.cpuExpertLibrary && stage.first < gpuFirst) {
     cpu = cpuExperts(model, config.cpuExpertLibrary, config.cpuExpertThreads, gpuFirst);
@@ -174,7 +174,23 @@ try {
     gpu.reuseStaging = true;
     gpu.shortHandoffWait = true;
   }
-  if (config.mtpManifest && stage.last === manifest.config.layers) {
+  const dflashHooks = {
+    embedRow: (tok: number) => stage.embedRow(tok),
+    projectHidden: (h: GPUBuffer, lg: GPUBuffer, cnt: number) => stage.projectHidden(h, lg, cnt),
+  };
+  if (dflashDir && stage.last === manifest.config.layers) {
+    const vocab = manifest.tensors["output.weight"]?.shape[0] ?? manifest.tensors["token_embd.weight"]?.shape[0];
+    dflash = new Qwen4DFlashDrafter(
+      model.gpu,
+      dflashDir,
+      manifest.config.hidden,
+      vocab,
+      manifest.config.layers,
+      stage.first,
+      stage.last,
+    );
+    stage.onAttnInput = (layer, hidden, count) => dflash!.tapLayer(layer, hidden, count);
+  } else if (config.mtpManifest && stage.last === manifest.config.layers) {
     const mtpManifest = JSON.parse(await Deno.readTextFile(config.mtpManifest));
     mtpManifest.config.context = joined.context;
     mtp = new Qwen4MtpHead(model.gpu, mtpManifest, 512 * 1024 * 1024);
@@ -185,7 +201,16 @@ try {
       ready: true,
       executor: "c-wgpu",
       routedExperts: cpu ? "cpu-repack" : "gpu",
-      mtpHead: Boolean(mtp),
+      mtpHead: Boolean(mtp || dflash),
+      drafter: dflash ? "dflash2" : (mtp ? "mtp" : "none"),
+      memoryPlan: {
+        trunkMiB: Math.round(memPlan.trunkBytes / MiB),
+        drafterMiB: Math.round((dflash ? dflash.gpuBytes : memPlan.drafterBytes) / MiB),
+        moeMiB: Math.round(memPlan.moeBytes / MiB),
+        moeLayers: memPlan.moeLayers.length,
+        kvSlotMiB: Math.round(memPlan.kvPerSlotBytes / MiB),
+        plannedSlots: memPlan.plannedSlots,
+      },
       tensorIO: model.tensorIO,
       moeBatchSize: model.moeBatchSize,
       adapter: model.adapter,
@@ -253,6 +278,7 @@ try {
       if (raw.byteLength) throw Error("Unexpected reset payload");
       model.reset();
       mtp?.reset();
+      dflash?.reset();
       pleBeforeVerify = null;
       verifyHeadTokens = null;
     } else if (operation === "commit-verify") {
@@ -271,7 +297,7 @@ try {
       const width = manifest.config.hidden * manifest.config.hc;
       const expected = 8 + (stage.first === 0 ? 0 : width * 4);
       if (
-        !mtp || stage.last !== manifest.config.layers ||
+        (!mtp && !dflash) || stage.last !== manifest.config.layers ||
         raw.byteLength !== expected || position !== stage.position
       ) {
         throw Error("Invalid step-token-mtp payload");
@@ -280,15 +306,22 @@ try {
       const K = view.getUint32(0, true);
       const token = view.getUint32(4, true);
       const hidden = stage.first === 0 ? undefined : new Float32Array(raw.slice(8));
+      const startPos = stage.position;
       const nextTok = await model.runToken(token, hidden);
+      if (dflash) await dflash.commitContext(1, startPos);
       const out = new Uint32Array(1 + K);
       out[0] = nextTok;
       if (K > 0) {
-        let dTok = await mtp.step(nextTok, stage.x, mtp.position, true);
-        out[1] = dTok;
-        for (let k = 1; k < K; k++) {
-          dTok = await mtp.step(dTok, mtp.res, mtp.position, true);
-          out[1 + k] = dTok;
+        if (dflash) {
+          const drafted = await dflash.draft(nextTok, startPos + 1, K, dflashHooks);
+          for (let k = 0; k < K; k++) out[1 + k] = drafted[k];
+        } else if (mtp) {
+          let dTok = await mtp.step(nextTok, stage.x, mtp.position, true);
+          out[1] = dTok;
+          for (let k = 1; k < K; k++) {
+            dTok = await mtp.step(dTok, mtp.res, mtp.position, true);
+            out[1 + k] = dTok;
+          }
         }
       }
       body = new Uint8Array(out.buffer);
@@ -298,10 +331,10 @@ try {
       const view = new DataView(raw);
       const singleWorker = stage.first === 0 && stage.last === manifest.config.layers;
       if (singleWorker) {
-        if (!mtp || raw.byteLength < 12) throw Error("Invalid single-worker verify payload");
+        if ((!mtp && !dflash) || raw.byteLength < 12) throw Error("Invalid single-worker verify payload");
         const K = view.getUint32(0, true);
         const M = view.getUint32(4, true);
-        if (M < 2 || M > 8 || K > 4 || raw.byteLength !== (2 + M) * 4 || position !== stage.position) {
+        if (M < 2 || M > 8 || K > 7 || raw.byteLength !== (2 + M) * 4 || position !== stage.position) {
           throw Error("Invalid single-worker verify batch");
         }
         const tokens = Uint32Array.from({ length: M }, (_, j) => view.getUint32((2 + j) * 4, true));
@@ -320,17 +353,26 @@ try {
             await model.ple.lookup(tokens[j], startPos + j);
           }
         }
-        const rejectedExtra = Math.max(0, (M - 2) - Math.max(0, accepted - 2));
-        mtp.position = Math.max(0, mtp.position - rejectedExtra);
+        if (dflash) {
+          await dflash.commitContext(accepted, startPos);
+        } else if (mtp) {
+          const rejectedExtra = Math.max(0, (M - 2) - Math.max(0, accepted - 2));
+          mtp.position = Math.max(0, mtp.position - rejectedExtra);
+        }
         const out = new Uint32Array(1 + accepted + K);
         out[0] = accepted;
         for (let j = 0; j < accepted; j++) out[1 + j] = preds[j];
         if (K > 0) {
-          let dTok = await mtp.step(preds[accepted - 1], hBuf, mtp.position, true);
-          out[1 + accepted] = dTok;
-          for (let k = 1; k < K; k++) {
-            dTok = await mtp.step(dTok, mtp.res, mtp.position, true);
-            out[1 + accepted + k] = dTok;
+          if (dflash) {
+            const drafted = await dflash.draft(preds[accepted - 1], startPos + accepted, K, dflashHooks);
+            for (let k = 0; k < K; k++) out[1 + accepted + k] = drafted[k];
+          } else if (mtp) {
+            let dTok = await mtp.step(preds[accepted - 1], hBuf, mtp.position, true);
+            out[1 + accepted] = dTok;
+            for (let k = 1; k < K; k++) {
+              dTok = await mtp.step(dTok, mtp.res, mtp.position, true);
+              out[1 + accepted + k] = dTok;
+            }
           }
         }
         body = new Uint8Array(out.buffer);
@@ -362,19 +404,20 @@ try {
         body = new Uint8Array(res.buffer);
         modelMs = performance.now() - started;
       } else {
-        if (!mtp || stage.last !== manifest.config.layers || raw.byteLength < 12) {
+        if ((!mtp && !dflash) || stage.last !== manifest.config.layers || raw.byteLength < 12) {
           throw Error("Invalid tail verify payload");
         }
         const K = view.getUint32(0, true);
         const M = view.getUint32(4, true);
         const floatBase = (2 + M) * 4;
         if (
-          M < 2 || M > 8 || K > 4 ||
+          M < 2 || M > 8 || K > 7 ||
           raw.byteLength !== floatBase + M * width * 4 ||
           position !== stage.position
         ) {
           throw Error("Invalid tail verify batch");
         }
+        const startPos = stage.position;
         const tokens = Uint32Array.from({ length: M }, (_, j) => view.getUint32((2 + j) * 4, true));
         const inputs = Array.from({ length: M }, (_, j) =>
           new Float32Array(raw.slice(floatBase + j * width * 4, floatBase + (j + 1) * width * 4)));
@@ -385,17 +428,26 @@ try {
           else break;
         }
         const hBuf = await stage.commitVerify(accepted);
-        const rejectedExtra = Math.max(0, (M - 2) - Math.max(0, accepted - 2));
-        mtp.position = Math.max(0, mtp.position - rejectedExtra);
+        if (dflash) {
+          await dflash.commitContext(accepted, startPos);
+        } else if (mtp) {
+          const rejectedExtra = Math.max(0, (M - 2) - Math.max(0, accepted - 2));
+          mtp.position = Math.max(0, mtp.position - rejectedExtra);
+        }
         const out = new Uint32Array(1 + accepted + K);
         out[0] = accepted;
         for (let j = 0; j < accepted; j++) out[1 + j] = preds[j];
         if (K > 0) {
-          let dTok = await mtp.step(preds[accepted - 1], hBuf, mtp.position, true);
-          out[1 + accepted] = dTok;
-          for (let k = 1; k < K; k++) {
-            dTok = await mtp.step(dTok, mtp.res, mtp.position, true);
-            out[1 + accepted + k] = dTok;
+          if (dflash) {
+            const drafted = await dflash.draft(preds[accepted - 1], startPos + accepted, K, dflashHooks);
+            for (let k = 0; k < K; k++) out[1 + accepted + k] = drafted[k];
+          } else if (mtp) {
+            let dTok = await mtp.step(preds[accepted - 1], hBuf, mtp.position, true);
+            out[1 + accepted] = dTok;
+            for (let k = 1; k < K; k++) {
+              dTok = await mtp.step(dTok, mtp.res, mtp.position, true);
+              out[1 + accepted + k] = dTok;
+            }
           }
         }
         body = new Uint8Array(out.buffer);
@@ -412,16 +464,24 @@ try {
       const inputs = Array.from({length: count}, (_, j) =>
         new Float32Array(raw, (count + j * width) * 4, width));
       const tokens = Uint32Array.from(inputs, (_, j) => ids.getUint32(j * 4, true));
-      if (count > 16 && stage.cpuExperts)
+      const startPos = stage.position;
+      if (count > 16 && stage.cpuExperts) {
         await stage.prefillResiduals(tokens, inputs);
-      else
-        for (let j = 0; j < count; j++) await stage.advance(tokens[j], inputs[j]);
+        if (dflash) await dflash.commitContext(count, startPos);
+      } else {
+        for (let j = 0; j < count; j++) {
+          await stage.advance(tokens[j], inputs[j]);
+          if (dflash) await dflash.commitContext(1, startPos + j);
+        }
+      }
     } else if (operation === "prefill-batch") {
       if (position !== stage.position || !raw.byteLength || raw.byteLength % 4 || raw.byteLength > 128)
         throw Error("Invalid prefill positions or length");
       const view = new DataView(raw);
       const tokens = Uint32Array.from({ length: raw.byteLength / 4 }, (_, j) => view.getUint32(4 * j, true));
+      const startPos = stage.position;
       body = new Uint8Array((await stage.prefill(tokens)).buffer);
+      if (dflash) await dflash.commitContext(tokens.length, startPos);
       modelMs = performance.now() - started;
     } else if (
       (operation === "step" || operation === "step-token" ||
@@ -438,17 +498,21 @@ try {
       const hidden = stage.first === 0
         ? undefined
         : new Float32Array(raw.slice(4));
+      const startPos = stage.position;
       if (operation === "prefill") {
         if (stage.last !== manifest.config.layers) {
           throw Error("Prefill acknowledgement requires final stage");
         }
         await stage.advance(token, hidden);
+        if (dflash) await dflash.commitContext(1, startPos);
         modelMs = performance.now() - started;
       } else if (operation === "step-token") {
         body = new Uint8Array(tokenBody(await model.runToken(token, hidden)));
+        if (dflash) await dflash.commitContext(1, startPos);
         modelMs = performance.now() - started;
       } else {
         const result = await model.run(token, hidden);
+        if (dflash) await dflash.commitContext(1, startPos);
         modelMs = performance.now() - started;
         if (stage.last === manifest.config.layers) {
           digest = Array.from(
@@ -504,6 +568,7 @@ try {
     } catch { /* Coordinator may already be stopped. */ }
   }
   cpu?.close();
+  dflash?.destroy();
   mtp?.destroy();
   model?.close();
   for (const signal of ["SIGTERM", "SIGINT"] as const) {

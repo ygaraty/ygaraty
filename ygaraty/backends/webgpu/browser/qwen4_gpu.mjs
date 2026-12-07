@@ -262,6 +262,7 @@ export class Qwen4TokenStage {
     buffers = new Map();
     states = new Map();
     verifyLinearSnaps = new Map();
+    onAttnInput;
     verifyPleSnaps = [];
     verifyStartPos = 0;
     verifyCount = 0;
@@ -1241,6 +1242,8 @@ export class Qwen4TokenStage {
                 }
             }
             let inj = await this.mixPrefill(prefix + "hc_attn", rows, hidden, packedRows);
+            if (this.onAttnInput)
+                await this.onAttnInput(i, hidden, count);
             const out = c.recurrent[i]
                 ? await this.linear(i, hidden, count, activate, captureSnaps)
                 : await this.attention(i, hidden, this.position, count, activate);
@@ -1373,6 +1376,8 @@ export class Qwen4TokenStage {
                 this.joiningRouterBatch = true;
             }
             let mix = await this.mix(`blk.${i}.hc_attn`);
+            if (this.onAttnInput)
+                await this.onAttnInput(i, mix.h, 1);
             let out = c.recurrent[i]
                 ? await this.linear(i, mix.h)
                 : await this.attention(i, mix.h);
@@ -1400,6 +1405,37 @@ export class Qwen4TokenStage {
             return { buffer: this.x, count: c.hidden * c.hc };
         }
         return await this.project(this.x);
+    }
+    async embedRow(token) {
+        const c = this.c, gpu = this.gpu;
+        const t = this.info("token_embd.weight");
+        if (!Number.isSafeInteger(token) || token < 0 || token >= t.shape[0]) {
+            throw Error(`embedRow token ${token} outside vocabulary`);
+        }
+        const row = await this.matrix("token_embd.weight", undefined, token, 1), id = gpu.upload(new Uint32Array([0])), embedding = this.buffer("df_embed_row", c.hidden);
+        this.begin();
+        gpu.gather([{ ...row, first: 0 }], id, embedding, 1);
+        await this.finish();
+        gpu.release(id);
+        return this.checked(await gpu.read(embedding, c.hidden * 4));
+    }
+    async projectHidden(hidden, logits, count) {
+        const gpu = this.gpu;
+        const name = "output.weight" in this.manifest.tensors
+            ? "output.weight"
+            : "token_embd.weight", vocab = this.info(name).shape[0], chunks = [];
+        for (let start = 0; start < vocab; start += 2048) {
+            const rowsCount = Math.min(2048, vocab - start);
+            chunks.push({
+                start,
+                weight: await this.matrix(name, undefined, start, rowsCount),
+            });
+        }
+        this.begin();
+        for (const { start, weight } of chunks) {
+            gpu.matmul(weight, hidden, logits, count, { yStride: vocab, rowBase: start });
+        }
+        await this.finish();
     }
     async projectBatch(rows) {
         const { c, gpu } = this, count = rows.length;

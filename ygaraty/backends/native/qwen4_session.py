@@ -205,8 +205,8 @@ class Session:
 
         if max_chats not in (1, 2, 4):
             raise ValueError("max_chats must be 1, 2 or 4")
-        if mtp_drafts not in (0, 1, 2):
-            raise ValueError("mtp_drafts must be 0, 1 or 2")
+        if not isinstance(mtp_drafts, int) or mtp_drafts < 0 or mtp_drafts > 7:
+            raise ValueError("mtp_drafts must be between 0 and 7")
         self.generation_defaults = {}
         self.max_chats = max_chats
         self.mtp_drafts = mtp_drafts
@@ -256,6 +256,7 @@ class Session:
                 first=slot.first,
                 last=slot.last,
                 slot=requested,
+                slots=self.max_chats,
                 context=self.config["context"],
                 identity=self.identity,
             )
