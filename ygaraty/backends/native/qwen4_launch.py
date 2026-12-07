@@ -14,7 +14,12 @@ from ygaraty.backend_contracts.models import SessionState
 from ..webgpu.lan import check_address, lan_address, lan_certificate
 from ..webgpu.launch import public_origin
 from ..webgpu.sharing import serve_launch
-from .qwen4_session import MAX_REPLY_TOKENS, handler, load_session
+from .qwen4_session import (
+    DEFAULT_REPLY_TOKENS,
+    MAX_REPLY_TOKENS,
+    handler,
+    load_session,
+)
 
 REVISION = "06c1bf24df22f0045948928730f4ac8169a81f30"
 SHARD = "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
@@ -73,7 +78,9 @@ def run(args):
         raise ValueError(
             "Qwen4 supports 1 or 2 workers and 1, 2 or 4 chat slots"
         )
-    output_limit = MAX_REPLY_TOKENS if args.generate is None else args.generate
+    output_limit = (
+        DEFAULT_REPLY_TOKENS if args.generate is None else args.generate
+    )
     context = 32768 if args.context is None else args.context
     if not 2048 <= context <= 32768 or not 1 <= output_limit <= MAX_REPLY_TOKENS:
         raise ValueError(

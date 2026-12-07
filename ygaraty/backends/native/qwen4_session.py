@@ -28,7 +28,8 @@ CHAT_ASSETS = {
     "/public_chat.mjs": ("public_chat.mjs", "text/javascript"),
     "/session_stats_view.mjs": ("session_stats_view.mjs", "text/javascript"),
 }
-MAX_REPLY_TOKENS = 256
+DEFAULT_REPLY_TOKENS = 2048
+MAX_REPLY_TOKENS = 8192
 MAX_BODY = 2 << 20
 
 
@@ -397,7 +398,7 @@ class Session:
         batch_size = data.get("prefill_batch_size", 4 if share else 1)
         if type(batch_size) is not int or batch_size not in (1, 2, 3, 4, 8, 16, 32):
             raise ValueError("prefill_batch_size must be 1–4, 8, 16 or 32")
-        maximum = data.get("max_tokens", 32)
+        maximum = data.get("max_tokens", DEFAULT_REPLY_TOKENS)
         if type(maximum) is not int or not 1 <= maximum <= MAX_REPLY_TOKENS:
             raise ValueError(f"max_tokens must be 1–{MAX_REPLY_TOKENS}")
         ids = self.tokenizer.chat(data.get("messages", []))
