@@ -17,6 +17,18 @@ test('expert eviction happens after submission, with byte-bounded LRU retention'
  assert.equal(new Set(released).size,5);assert.equal(cache.snapshot().residentBytes,0);
  cache.clear();assert.equal(released.length,5);
 });
+test('aged-LFU pins frequent anchor experts over recent one-off misses',()=>{
+ const released=[];const cache=new ExpertCache(8,b=>released.push(b.id));
+ cache.stage('anchor',matrix('anchor'));cache.stage('cold',matrix('cold'));cache.submitted();
+ // Hit anchor 4 times, then touch cold once so cold is more recent than anchor
+ for(let i=0;i<4;i++) assert.equal(cache.get('anchor').buffer.id,'anchor');
+ assert.equal(cache.get('cold').buffer.id,'cold');
+ // Admitting a new expert must evict 'cold' (score 2) rather than 'anchor' (score 5)
+ cache.stage('new1',matrix('new1'));cache.submitted();
+ assert.deepEqual(released,['cold']);
+ assert.equal(cache.get('anchor').buffer.id,'anchor');
+ assert.equal(cache.get('cold'),undefined);
+});
 test('zero cache reproduces streaming lifetime; invalid budgets fail',()=>{
  const released=[];const cache=new ExpertCache(0,b=>released.push(b.id));
  cache.stage('a',matrix('a'));assert.equal(released.length,0);cache.submitted();
