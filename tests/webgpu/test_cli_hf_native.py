@@ -220,6 +220,62 @@ class GeneralCliTests(unittest.TestCase):
         self.assertNotIn("--tensor-io", text)
         self.assertNotIn("--dawn-option", text)
 
+    def test_no_auth_flag_parses_on_launch_and_run(self):
+        top = argparse.ArgumentParser()
+        subs = top.add_subparsers(dest="command")
+        launch.add_parser(subs)
+        launch.add_run_parser(subs)
+        args = top.parse_args(["run", "qwen4-35b-a3b", "--no-auth"])
+        self.assertTrue(args.no_auth)
+
+
+class ToolCallingTests(unittest.TestCase):
+    def test_prepare_messages_and_parse_tool_calls(self):
+        from ygaraty.backends.native.qwen4_tools import (
+            parse_tool_calls,
+            prepare_messages_with_tools,
+        )
+
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get weather",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                },
+            }
+        ]
+        msgs = [
+            {"role": "user", "content": "Weather in Lisbon?"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": '{"city":"Lisbon"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "content": '{"temp_c": 22}'},
+        ]
+        prepared = prepare_messages_with_tools(msgs, tools=tools)
+        self.assertEqual(prepared[0]["role"], "system")
+        self.assertIn("<tools>", prepared[0]["content"])
+        self.assertIn("get_weather", prepared[0]["content"])
+        self.assertIn("<tool_call>", prepared[2]["content"])
+        self.assertIn("<tool_response>", prepared[3]["content"])
+
+        raw = 'Let me check.\n<tool_call>\n{"name": "get_weather", "arguments": {"city": "Lisbon"}}\n</tool_call>'
+        clean, calls = parse_tool_calls(raw)
+        self.assertEqual(clean, "Let me check.")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["type"], "function")
+        self.assertEqual(calls[0]["function"]["name"], "get_weather")
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"city": "Lisbon"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,6 +19,7 @@ METAL_SOURCES = (
     "qwen4_metal_stage.metal",
     "qwen4_metal_moe.metal",
     "qwen4_metal_iq_tables.h",
+    "qwen4_sampler.h",
     "build_metal_stage.sh",
 )
 
@@ -27,6 +28,7 @@ VULKAN_SOURCES = (
     "qwen4_vulkan_stage.comp",
     "qwen4_vk_min.h",
     "qwen4_metal_iq_tables.h",
+    "qwen4_sampler.h",
     "build_vulkan_stage.sh",
 )
 

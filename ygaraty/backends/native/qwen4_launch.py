@@ -206,6 +206,9 @@ def run(args, resolved=None):
         args.tls = lan_certificate(args.workspace / ".lan", address)
     if args.share and args.host not in ("127.0.0.1", "localhost"):
         raise ValueError("Use a loopback --host for the public Qwen4 tunnel")
+    no_auth = getattr(args, "no_auth", False)
+    if no_auth and (args.lan or args.public or args.public_url or args.host not in ("127.0.0.1", "localhost", "::1")):
+        raise ValueError("--no-auth is only allowed on loopback (127.0.0.1 / localhost)")
     ensure_keys(args.keys)
     mtp_drafts = getattr(args, "mtp_drafts", 1)
     if getattr(args, "speculative", "auto") == "off":
@@ -220,6 +223,7 @@ def run(args, resolved=None):
         context=context,
         warmup=getattr(args, "warmup", False),
         mtp_drafts=mtp_drafts,
+        no_auth=no_auth,
     )
     session.generation_defaults = dict(
         max_tokens=output_limit,

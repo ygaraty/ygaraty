@@ -469,6 +469,11 @@ def _add_launch_arguments(parser):
         help="Download public weights here and serve them to contributors "
         "(default: contributors download directly from public storage)",
     )
+    parser.add_argument(
+        "--no-auth",
+        action="store_true",
+        help="Allow unauthenticated local API/chat access on loopback (127.0.0.1/localhost only)",
+    )
 
 
 def add_parser(commands):

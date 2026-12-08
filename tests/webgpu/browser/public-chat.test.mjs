@@ -181,3 +181,36 @@ test('markdown and inline/display LaTeX render cleanly without corrupting code o
   assert.match(html, /<pre><code>x = \$not_math\$<\/code><\/pre>/);
   assert.equal(katexCalls.length, 3);
 });
+
+test('collapsible <think> blocks render closed, streaming-open, and strip empty blocks', () => {
+  const dom = {};
+  const ctx = {
+    window: {},
+    document: {
+      body: {},
+      getElementById: id => dom[id] || (dom[id] = new Node(id)),
+      createElement: () => { const n = new Node(); n.innerHTML = ''; return n; },
+      execCommand: () => true,
+    },
+    localStorage: {getItem: () => '[]', setItem: () => {}},
+    navigator: {clipboard: {writeText: async () => {}}},
+    performance: {now: () => 1000},
+    location: {hash: '#key=k', origin: 'https://ai.example.com', pathname: '/chat', search: ''},
+    history: {replaceState: () => {}},
+    crypto: {randomUUID}, URLSearchParams, AbortController, AbortSignal, TextDecoder,
+    setTimeout: () => 1, clearTimeout: () => {},
+    fetch: async () => Response.json({state: 'ready', data: [{id: 'qwen4'}]}),
+  };
+  dom.answer = new Node('answer');
+  dom.answer.addEventListener = () => {};
+  const [closed, streaming, empty] = runInNewContext(
+    source + '\n;[renderRich("<think>step 1\\nstep 2</think>\\n\\nFinal answer."), renderRich("<think>still working"), renderRich("<think>\\n\\n</think>\\n\\nHello!")]',
+    ctx,
+  );
+  assert.match(closed, /<details class="think-block"><summary>Thought<\/summary>/);
+  assert.match(closed, /step 1<br>step 2/);
+  assert.match(closed, /Final answer\./);
+  assert.match(streaming, /<details class="think-block" open><summary>Thinking…<\/summary>/);
+  assert.doesNotMatch(empty, /think-block/);
+  assert.match(empty, /Hello!/);
+});

@@ -5,6 +5,7 @@
 // constants and wave32 subgroup reductions.
 #define _POSIX_C_SOURCE 200809L
 #include "qwen4_vk_min.h"
+#include "qwen4_sampler.h"
 #include <ctype.h>
 #include <fcntl.h>
 #include <math.h>
@@ -119,6 +120,7 @@ typedef struct {
     VkBuf routerScoresBuf, topIdsBuf, topWeightsBuf, moeMidBuf, moeOutBuf;
     VkBuf sGateBuf, sUpBuf, sOutBuf, sScaleBuf;
     VkBuf logitsBuf, tokOutBuf;
+    Qwen4Sampler sampler;
 
     // Track all allocated VkBufs for clean destruction
     VkBuf *owned;
@@ -794,7 +796,7 @@ void *qwen4_vulkan_stage_create(const char *spv_dir, const char *manifest_path,
     vk_alloc_buf(ctx, &ctx->sUpBuf, T * 512 * 4, true, false);
     vk_alloc_buf(ctx, &ctx->sOutBuf, T * 2048 * 4, true, false);
     vk_alloc_buf(ctx, &ctx->sScaleBuf, T * 4, true, false);
-    vk_alloc_buf(ctx, &ctx->logitsBuf, (uint64_t)T * ctx->vocab * 4ULL, true, false);
+    vk_alloc_buf(ctx, &ctx->logitsBuf, (uint64_t)T * ctx->vocab * 4ULL, false, true);
     vk_alloc_buf(ctx, &ctx->tokOutBuf, T * 4, false, true);
     return ctx;
 }
@@ -1058,9 +1060,28 @@ int qwen4_vulkan_stage_forward(void *handle, const uint32_t *tokens, const float
 
     ctx->position += count;
     if (capture_snaps) { ctx->verifyStartPos = startPos; ctx->verifyCount = count; }
-    if (out_tokens) memcpy(out_tokens, ctx->tokOutBuf.mapped, count * 4);
+    if (out_tokens) {
+        if (ctx->last == ctx->totalLayers && ctx->sampler.temperature > 0.0f && ctx->logitsBuf.mapped) {
+            const float *lp = (const float *)ctx->logitsBuf.mapped;
+            if (count > 1 && !capture_snaps) {
+                out_tokens[count - 1] = qwen4_sample_logits(lp, ctx->vocab, &ctx->sampler);
+            } else {
+                for (uint32_t j = 0; j < count; j++) {
+                    out_tokens[j] = qwen4_sample_logits(lp + (size_t)j * ctx->vocab, ctx->vocab, &ctx->sampler);
+                }
+            }
+        } else {
+            memcpy(out_tokens, ctx->tokOutBuf.mapped, count * 4);
+        }
+    }
     if (out_hidden) memcpy(out_hidden, ctx->resBuf.mapped, (size_t)count * 8192 * 4);
     return 0;
+}
+
+void qwen4_vulkan_stage_set_sampling(void *handle, float temperature, float top_p, uint32_t top_k, uint64_t seed) {
+    if (!handle) return;
+    VkStageCtx *ctx = (VkStageCtx *)handle;
+    qwen4_sampler_configure(&ctx->sampler, temperature, top_p, top_k, seed);
 }
 
 int qwen4_vulkan_stage_commit_verify(void *handle, uint32_t accepted) {

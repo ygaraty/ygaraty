@@ -190,6 +190,7 @@ class Session:
         *,
         warmup=False,
         mtp_drafts=1,
+        no_auth=False,
     ):
         c = manifest["config"]
         bounds = [0, c["layers"]] if workers == 1 else [0, split, c["layers"]]
@@ -210,6 +211,8 @@ class Session:
         self.generation_defaults = {}
         self.max_chats = max_chats
         self.mtp_drafts = mtp_drafts
+        self.no_auth = bool(no_auth)
+        self._last_sampling = (0.0, 1.0, 0, 0)
         self.warmup_enabled = bool(warmup)
         self.warmed = not self.warmup_enabled
         self._warmup_started = False
@@ -357,6 +360,11 @@ class Session:
             "max_tokens",
             "max_completion_tokens",
             "temperature",
+            "top_p",
+            "top_k",
+            "seed",
+            "tools",
+            "tool_choice",
             "stream",
             "stream_options",
             "prefill_pipeline",
@@ -378,13 +386,37 @@ class Session:
         batch_activations = data.get("batch_activations", True)
         if type(batch_activations) is not bool:
             raise ValueError("batch_activations must be boolean")
+        if str(data.get("model", "qwen4")).lower() not in ("qwen4", "qwen4-35b-a3b"):
+            raise ValueError("Unsupported model; expected qwen4 or qwen4-35b-a3b")
+        temperature = data.get("temperature", 0.0)
+        top_p = data.get("top_p", 1.0)
+        top_k = data.get("top_k", 0)
+        seed = data.get("seed", 0)
         if (
-            str(data.get("model", "qwen4")).lower() not in ("qwen4", "qwen4-35b-a3b")
-            or data.get("temperature", 0) != 0
+            not isinstance(temperature, (int, float))
+            or isinstance(temperature, bool)
+            or not 0.0 <= float(temperature) <= 2.0
         ):
-            raise ValueError(
-                "This preview supports model=qwen4 and greedy temperature=0"
-            )
+            raise ValueError("temperature must be between 0.0 and 2.0")
+        if (
+            not isinstance(top_p, (int, float))
+            or isinstance(top_p, bool)
+            or not 0.0 < float(top_p) <= 1.0
+        ):
+            raise ValueError("top_p must be in (0.0, 1.0]")
+        if type(top_k) is not int or not 0 <= top_k <= 256:
+            raise ValueError("top_k must be an integer between 0 and 256")
+        if seed is None:
+            seed = 0
+        if type(seed) is not int or seed < 0:
+            raise ValueError("seed must be a non-negative integer")
+        temperature = float(temperature)
+        top_p = float(top_p)
+        sampling_cfg = (temperature, top_p, top_k, seed & 0xFFFFFFFFFFFFFFFF)
+        tools = data.get("tools")
+        tool_choice = data.get("tool_choice")
+        if tools is not None and not isinstance(tools, list):
+            raise ValueError("tools must be a list of tool definitions")
         pipeline = data.get("prefill_pipeline", False)
         verify = data.get("verify_logits", self.max_chats == 1)
         if type(pipeline) is not bool or type(verify) is not bool:
@@ -407,7 +439,12 @@ class Session:
         max_allowed = max(MAX_REPLY_TOKENS, self.config["context"])
         if type(maximum) is not int or not 1 <= maximum <= max_allowed:
             raise ValueError(f"max_tokens must be 1–{max_allowed}")
-        ids = self.tokenizer.chat(data.get("messages", []))
+        from .qwen4_tools import parse_tool_calls, prepare_messages_with_tools
+
+        norm_messages = prepare_messages_with_tools(
+            data.get("messages", []), tools=tools, tool_choice=tool_choice
+        )
+        ids = self.tokenizer.chat(norm_messages)
         maximum = min(maximum, self.config["context"] - len(ids))
         if not ids or maximum < 1:
             raise ValueError("Prompt leaves no room for a reply in the context window")
@@ -457,6 +494,10 @@ class Session:
         try:
             if not all(w["ready"] for w in self.status()["workers"]):
                 raise RuntimeError("Waiting for contributors")
+            if sampling_cfg != self._last_sampling:
+                samp_body = struct.pack("<ffIQ", *sampling_cfg)
+                dispatch(self.slots[-1], "sampling", samp_body)
+                self._last_sampling = sampling_cfg
             if not resumed:
                 for slot in self.slots:
                     body, _, _, _, _ = dispatch(slot, "reset")
@@ -781,11 +822,22 @@ class Session:
                 else generated
             )
             text = self.tokenizer.decode(visible)
+            clean_text, tool_calls = (
+                parse_tool_calls(text) if tools else (text, [])
+            )
             elapsed = time.perf_counter() - started
             decode = sum(s["totalSeconds"] for s in samples[len(ids) - resumed :])
             if conversation:
                 # The last sampled token has not been consumed by either worker.
                 retain = (conversation, settings, ids + generated[:-1])
+            msg_obj = dict(role="assistant", content=clean_text if not tool_calls else (clean_text or None))
+            if tool_calls:
+                msg_obj["tool_calls"] = tool_calls
+            finish_reason = (
+                "tool_calls"
+                if tool_calls
+                else ("stop" if generated[-1] in (248044, 248046) else "length")
+            )
             return dict(
                 id="chatcmpl-" + secrets.token_hex(8),
                 object="chat.completion",
@@ -794,10 +846,8 @@ class Session:
                 choices=[
                     dict(
                         index=0,
-                        message=dict(role="assistant", content=text),
-                        finish_reason="stop"
-                        if generated[-1] in (248044, 248046)
-                        else "length",
+                        message=msg_obj,
+                        finish_reason=finish_reason,
                     )
                 ],
                 usage=dict(
@@ -894,6 +944,9 @@ def handler(session):
                     chunk({"content": text})
             result = session.generate(data, on_text=emit)
             emit("")
+            tcs = result["choices"][0]["message"].get("tool_calls")
+            if tcs:
+                chunk({"tool_calls": [dict(index=i, **tc) for i, tc in enumerate(tcs)]})
             chunk({}, result["choices"][0]["finish_reason"])
             if data.get("stream_options", {}).get("include_usage"):
                 stats = result["ygaraty"]
@@ -924,16 +977,14 @@ def handler(session):
                             "X-Frame-Options": "DENY",
                         },
                     )
-                key = (
-                    session.key
-                    if path.startswith("/qwen4/")
-                    else session.api_key
-                )
-                if not hmac.compare_digest(
-                    self.headers.get("Authorization", ""), "Bearer " + key
-                ):
-                    self.close_connection = True
-                    return self.send(401)
+                is_worker = path.startswith("/qwen4/")
+                if is_worker or not session.no_auth:
+                    key = session.key if is_worker else session.api_key
+                    if not hmac.compare_digest(
+                        self.headers.get("Authorization", ""), "Bearer " + key
+                    ):
+                        self.close_connection = True
+                        return self.send(401)
                 if self.headers.get("Transfer-Encoding"):
                     raise ValueError("Chunked requests are unsupported")
                 size = int(self.headers.get("Content-Length", "0"))
@@ -1061,6 +1112,7 @@ def load_session(
     *,
     warmup=False,
     mtp_drafts=1,
+    no_auth=False,
 ):
     from ..webgpu.checkpoints.qwen4_gguf import Model
     from ..webgpu.checkpoints.qwen4_tokenizer import TextTokenizer
@@ -1087,6 +1139,7 @@ def load_session(
         max_chats,
         warmup=warmup,
         mtp_drafts=mtp_drafts,
+        no_auth=no_auth,
     )
 
 
