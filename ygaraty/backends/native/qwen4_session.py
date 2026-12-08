@@ -355,6 +355,7 @@ class Session:
             "messages",
             "conversation_id",
             "max_tokens",
+            "max_completion_tokens",
             "temperature",
             "stream",
             "stream_options",
@@ -399,9 +400,13 @@ class Session:
         batch_size = data.get("prefill_batch_size", 4 if share else 1)
         if type(batch_size) is not int or batch_size not in (1, 2, 3, 4, 8, 16, 32):
             raise ValueError("prefill_batch_size must be 1–4, 8, 16 or 32")
-        maximum = data.get("max_tokens", DEFAULT_REPLY_TOKENS)
-        if type(maximum) is not int or not 1 <= maximum <= MAX_REPLY_TOKENS:
-            raise ValueError(f"max_tokens must be 1–{MAX_REPLY_TOKENS}")
+        req_max = data.get("max_completion_tokens")
+        if req_max is None:
+            req_max = data.get("max_tokens")
+        maximum = DEFAULT_REPLY_TOKENS if req_max is None else req_max
+        max_allowed = max(MAX_REPLY_TOKENS, self.config["context"])
+        if type(maximum) is not int or not 1 <= maximum <= max_allowed:
+            raise ValueError(f"max_tokens must be 1–{max_allowed}")
         ids = self.tokenizer.chat(data.get("messages", []))
         maximum = min(maximum, self.config["context"] - len(ids))
         if not ids or maximum < 1:
