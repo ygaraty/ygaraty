@@ -332,6 +332,17 @@ kernel void moe_down_##KIND( \
     } \
 }
 
+static inline float dot_sub_Q4_0(const device uchar *blk, uint sub, const device float *x) {
+    const device uchar *b = blk + sub * 18u;
+    float d = float(as_type<half>(uint16_t(uint16_t(b[0]) | (uint16_t(b[1]) << 8))));
+    float s = 0.0f;
+    for (uint i = 0u; i < 16u; i++) {
+        uchar q = b[2u + i];
+        s += (float(int(q & 15u) - 8) * x[i] + float(int(q >> 4u) - 8) * x[16u + i]);
+    }
+    return d * s;
+}
+
 DEFINE_MOE_KERNELS(IQ3_S, 110)
 DEFINE_MOE_KERNELS(IQ3_XXS, 98)
 DEFINE_MOE_KERNELS(IQ2_S, 82)
@@ -340,3 +351,4 @@ DEFINE_MOE_KERNELS(IQ2_XXS, 66)
 DEFINE_MOE_KERNELS(IQ1_M, 56)
 DEFINE_MOE_KERNELS(IQ1_S, 50)
 DEFINE_MOE_KERNELS(Q4_K, 144)
+DEFINE_MOE_KERNELS(Q4_0, 144)

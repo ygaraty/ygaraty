@@ -138,7 +138,9 @@ def main(argv=None):
         dflash_dir = dflash_arg.resolve() if dflash_arg else (Path(dflash_env).resolve() if dflash_env else None)
         metal_moe_env = os.getenv("YGARATY_QWEN4_METAL_MOE")
         metal_moe_lib = Path(metal_moe_env).resolve() if metal_moe_env else None
-        metal_moe_shader_dir = Path(__file__).resolve().parent
+        metal_stage_env = os.getenv("YGARATY_QWEN4_METAL_STAGE")
+        metal_stage_lib = Path(metal_stage_env).resolve() if metal_stage_env else None
+        metal_shader_dir = Path(__file__).resolve().parent
         gpu_budget_mib = int(os.getenv("YGARATY_GPU_BUDGET_MIB", "0") or "0")
         config = root / "contributor.json"
         config.write_text(
@@ -152,7 +154,9 @@ def main(argv=None):
                     mtpManifest=str(mtp_manifest_file) if mtp_manifest_file else None,
                     dflashDir=str(dflash_dir) if dflash_dir else None,
                     metalMoeLibrary=str(metal_moe_lib) if metal_moe_lib else None,
-                    metalMoeShaderDir=str(metal_moe_shader_dir) if metal_moe_lib else None,
+                    metalMoeShaderDir=str(metal_shader_dir) if metal_moe_lib else None,
+                    metalStageLibrary=str(metal_stage_lib) if metal_stage_lib else None,
+                    metalStageShaderDir=str(metal_shader_dir) if metal_stage_lib else None,
                     gpuBudgetMiB=gpu_budget_mib if gpu_budget_mib > 0 else None,
                     cpuExpertLayerBatch=args.cpu_expert_layer_batch,
                     cpuExpertThreads=args.cpu_expert_threads or 4,
@@ -179,6 +183,8 @@ def main(argv=None):
             libraries.append(args.cpu_expert_library.resolve())
         if metal_moe_lib:
             libraries.append(metal_moe_lib)
+        if metal_stage_lib:
+            libraries.append(metal_stage_lib)
         command = [
             deno,
             "run",

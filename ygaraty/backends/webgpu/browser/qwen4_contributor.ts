@@ -6,6 +6,7 @@ import { Qwen4DFlashDrafter } from "./qwen4_dflash.ts";
 import { Qwen4GpuMoe } from "./qwen4_gpu_moe.ts";
 import { planQwen4Memory } from "./qwen4_memory_plan.mjs";
 import { Qwen4MetalMoe } from "./qwen4_metal_moe.ts";
+import { Qwen4MetalStage } from "./qwen4_metal_stage.ts";
 import { Qwen4MtpHead } from "./qwen4_mtp.ts";
 import { openStage } from "./qwen4_native.ts";
 import { tokenBody, topToken } from "./qwen4_response.mjs";
@@ -20,6 +21,8 @@ interface Config {
   dflashDir?: string | null;
   metalMoeLibrary?: string | null;
   metalMoeShaderDir?: string | null;
+  metalStageLibrary?: string | null;
+  metalStageShaderDir?: string | null;
   gpuBudgetMiB?: number | null;
   nativeLibrary: string;
   cpuExpertLibrary?: string;
@@ -72,6 +75,7 @@ async function request(
 }
 let cpu: ReturnType<typeof cpuExperts> | undefined;
 let metalMoe: Qwen4MetalMoe | undefined;
+let metalStage: Qwen4MetalStage | undefined;
 let model: Awaited<ReturnType<typeof openStage>> | undefined;
 let mtp: Qwen4MtpHead | undefined;
 let dflash: Qwen4DFlashDrafter | undefined;
@@ -80,19 +84,25 @@ let pleBeforeVerify: ReturnType<NonNullable<typeof model>["ple"]["snapshot"]> | 
 let verifyHeadTokens: Uint32Array | null = null;
 let verifyHeadStart = 0;
 try {
+  const useMetalStage = Deno.build.os === "darwin" &&
+    Boolean(config.metalStageLibrary && config.metalStageShaderDir);
   const joined = await (await request(
     "/qwen4/join",
     new TextEncoder().encode(JSON.stringify({
       identity: config.identity,
       executor: "c-wgpu",
       slot: config.slot,
-      decodeBatch: 4,
-      prefixFork: true,
+      decodeBatch: useMetalStage ? 1 : 4,
+      prefixFork: !useMetalStage,
       activationBatch: true,
-      activationBatchMax: 32,
+      activationBatchMax: useMetalStage ? 8 : 32,
       mtpVerify: true,
-      mtpHead: Boolean(config.mtpManifest || dflashDir),
-      prefillBatch: config.slot === 0 && config.cpuExpertLibrary && Deno.build.os === "linux" ? 32 : 1,
+      mtpHead: useMetalStage
+        ? Boolean(config.mtpManifest)
+        : Boolean(config.mtpManifest || dflashDir),
+      prefillBatch: useMetalStage
+        ? 8
+        : (config.slot === 0 && config.cpuExpertLibrary && Deno.build.os === "linux" ? 32 : 1),
     })),
   )).json();
   worker = joined.worker;
@@ -101,6 +111,218 @@ try {
     joined.identity !== config.identity ||
     !Number.isInteger(joined.first) || !Number.isInteger(joined.last)
   ) throw Error("Invalid assignment");
+  if (useMetalStage) {
+    metalStage = new Qwen4MetalStage(
+      config.metalStageLibrary!,
+      config.metalStageShaderDir!,
+      config.manifest,
+      joined.first,
+      joined.last,
+      joined.context,
+      config.mtpManifest,
+    );
+    await (await request("/qwen4/ready", new Uint8Array())).arrayBuffer();
+    console.log(
+      JSON.stringify({
+        ready: true,
+        executor: "metal-native",
+        routedExperts: "metal-resident",
+        mtpHead: metalStage.hasMtp,
+        drafter: metalStage.hasMtp ? "metal-mtp" : "none",
+        slot: config.slot,
+        layers: [metalStage.first, metalStage.last],
+      }),
+    );
+    let body: Uint8Array<ArrayBuffer> = new Uint8Array(),
+      task = 0,
+      seconds = 0,
+      digest = "";
+    const width = metalStage.manifest.config.hidden * metalStage.manifest.config.hc;
+    while (!stopped) {
+      const response = await request("/qwen4/exchange", body, {
+        "X-Task": String(task),
+        "X-Seconds": String(seconds),
+        "X-GPU-Peak-Bytes": "0",
+        "X-Logits-SHA256": digest,
+      });
+      body = new Uint8Array();
+      task = 0;
+      seconds = 0;
+      digest = "";
+      if (response.status === 204) continue;
+      const next = Number(response.headers.get("X-Task"));
+      let position = Number(response.headers.get("X-Position"));
+      let operation = response.headers.get("X-Operation");
+      if (operation?.startsWith("chat-")) {
+        position = Math.floor(position / 4);
+        operation = operation.slice(5);
+      }
+      if (!Number.isSafeInteger(next) || next < 1) throw Error("Invalid task identity");
+      const raw = await response.arrayBuffer();
+      const started = performance.now();
+      if (operation === "reset") {
+        metalStage.reset();
+        pleBeforeVerify = null;
+        verifyHeadTokens = null;
+      } else if (operation === "commit-verify") {
+        const accepted = new DataView(raw).getUint32(0, true);
+        metalStage.commitVerify(accepted);
+        if (pleBeforeVerify && verifyHeadTokens && metalStage.ple && accepted < verifyHeadTokens.length) {
+          metalStage.ple.restore(pleBeforeVerify);
+          for (let j = 0; j < accepted; j++) {
+            await metalStage.ple.lookup(verifyHeadTokens[j], verifyHeadStart + j);
+          }
+        }
+        pleBeforeVerify = null;
+        verifyHeadTokens = null;
+      } else if (operation === "step-token-mtp") {
+        const view = new DataView(raw);
+        const K = view.getUint32(0, true);
+        const token = view.getUint32(4, true);
+        const hidden = metalStage.first === 0 ? undefined : new Float32Array(raw.slice(8));
+        const nextTok = await metalStage.runToken(token, hidden);
+        const out = new Uint32Array(1 + K);
+        out[0] = nextTok;
+        if (K > 0 && metalStage.hasMtp) {
+          let dTok = metalStage.mtpStep(nextTok, 0, true);
+          out[1] = dTok;
+          for (let k = 1; k < K; k++) {
+            dTok = metalStage.mtpStep(dTok, 0xffffffff, true);
+            out[1 + k] = dTok;
+          }
+        }
+        body = new Uint8Array(out.buffer);
+      } else if (operation === "verify") {
+        const view = new DataView(raw);
+        const singleWorker = metalStage.first === 0 && metalStage.last === metalStage.totalLayers;
+        if (singleWorker) {
+          const K = view.getUint32(0, true);
+          const M = view.getUint32(4, true);
+          const tokens = Uint32Array.from({ length: M }, (_, j) => view.getUint32((2 + j) * 4, true));
+          const pleSnap = metalStage.ple ? metalStage.ple.snapshot() : null;
+          const startPos = metalStage.position;
+          const preds = (await metalStage.verify(tokens)) as Uint32Array;
+          let accepted = 1;
+          for (let k = 0; k < M - 1; k++) {
+            if (preds[k] === tokens[k + 1]) accepted++;
+            else break;
+          }
+          metalStage.commitVerify(accepted);
+          if (pleSnap && metalStage.ple && accepted < M) {
+            metalStage.ple.restore(pleSnap);
+            for (let j = 0; j < accepted; j++) {
+              await metalStage.ple.lookup(tokens[j], startPos + j);
+            }
+          }
+          if (metalStage.hasMtp) {
+            const rejectedExtra = Math.max(0, (M - 2) - Math.max(0, accepted - 2));
+            metalStage.mtpPosition = Math.max(0, metalStage.mtpPosition - rejectedExtra);
+          }
+          const out = new Uint32Array(1 + accepted + K);
+          out[0] = accepted;
+          for (let j = 0; j < accepted; j++) out[1 + j] = preds[j];
+          if (K > 0 && metalStage.hasMtp) {
+            for (let j = 0; j + 1 < accepted; j++) {
+              metalStage.mtpStep(preds[j], j, false);
+            }
+            let dTok = metalStage.mtpStep(preds[accepted - 1], accepted - 1, true);
+            out[1 + accepted] = dTok;
+            for (let k = 1; k < K; k++) {
+              dTok = metalStage.mtpStep(dTok, 0xffffffff, true);
+              out[1 + accepted + k] = dTok;
+            }
+          }
+          body = new Uint8Array(out.buffer);
+        } else if (metalStage.first === 0) {
+          const prevCommit = view.getUint32(0, true);
+          const M = view.getUint32(4, true);
+          if (prevCommit > 0) {
+            metalStage.commitVerify(prevCommit);
+            if (pleBeforeVerify && verifyHeadTokens && metalStage.ple && prevCommit < verifyHeadTokens.length) {
+              metalStage.ple.restore(pleBeforeVerify);
+              for (let j = 0; j < prevCommit; j++) {
+                await metalStage.ple.lookup(verifyHeadTokens[j], verifyHeadStart + j);
+              }
+            }
+            pleBeforeVerify = null;
+            verifyHeadTokens = null;
+          }
+          const tokens = Uint32Array.from({ length: M }, (_, j) => view.getUint32((2 + j) * 4, true));
+          pleBeforeVerify = metalStage.ple ? metalStage.ple.snapshot() : null;
+          verifyHeadTokens = tokens;
+          verifyHeadStart = metalStage.position;
+          const res = (await metalStage.verify(tokens)) as Float32Array<ArrayBuffer>;
+          body = new Uint8Array(res.buffer);
+        } else {
+          const K = view.getUint32(0, true);
+          const M = view.getUint32(4, true);
+          const floatBase = (2 + M) * 4;
+          const tokens = Uint32Array.from({ length: M }, (_, j) => view.getUint32((2 + j) * 4, true));
+          const inputs = Array.from({ length: M }, (_, j) =>
+            new Float32Array(raw.slice(floatBase + j * width * 4, floatBase + (j + 1) * width * 4)));
+          const preds = (await metalStage.verify(tokens, inputs)) as Uint32Array;
+          let accepted = 1;
+          for (let k = 0; k < M - 1; k++) {
+            if (preds[k] === tokens[k + 1]) accepted++;
+            else break;
+          }
+          metalStage.commitVerify(accepted);
+          if (metalStage.hasMtp) {
+            const rejectedExtra = Math.max(0, (M - 2) - Math.max(0, accepted - 2));
+            metalStage.mtpPosition = Math.max(0, metalStage.mtpPosition - rejectedExtra);
+          }
+          const out = new Uint32Array(1 + accepted + K);
+          out[0] = accepted;
+          for (let j = 0; j < accepted; j++) out[1 + j] = preds[j];
+          if (K > 0 && metalStage.hasMtp) {
+            for (let j = 0; j + 1 < accepted; j++) {
+              metalStage.mtpStep(preds[j], j, false);
+            }
+            let dTok = metalStage.mtpStep(preds[accepted - 1], accepted - 1, true);
+            out[1 + accepted] = dTok;
+            for (let k = 1; k < K; k++) {
+              dTok = metalStage.mtpStep(dTok, 0xffffffff, true);
+              out[1 + accepted + k] = dTok;
+            }
+          }
+          body = new Uint8Array(out.buffer);
+        }
+      } else if (operation === "prefill-activations") {
+        const count = raw.byteLength / (4 + width * 4);
+        const ids = new DataView(raw, 0, count * 4);
+        const inputs = Array.from({ length: count }, (_, j) =>
+          new Float32Array(raw, (count + j * width) * 4, width));
+        const tokens = Uint32Array.from(inputs, (_, j) => ids.getUint32(j * 4, true));
+        await metalStage.prefillResiduals(tokens, inputs);
+      } else if (operation === "prefill-batch") {
+        const view = new DataView(raw);
+        const tokens = Uint32Array.from({ length: raw.byteLength / 4 }, (_, j) => view.getUint32(4 * j, true));
+        body = new Uint8Array((await metalStage.prefill(tokens)).buffer);
+      } else if (operation === "prefill") {
+        const token = new DataView(raw).getUint32(0, true);
+        const hidden = metalStage.first === 0 ? undefined : new Float32Array(raw.slice(4));
+        await metalStage.advance(token, hidden);
+      } else if (operation === "step-token" || operation === "step") {
+        const token = new DataView(raw).getUint32(0, true);
+        const hidden = metalStage.first === 0 ? undefined : new Float32Array(raw.slice(4));
+        if (metalStage.last === metalStage.totalLayers) {
+          body = new Uint8Array(tokenBody(await metalStage.runToken(token, hidden)));
+          if (operation === "step") {
+            digest = Array.from(
+              new Uint8Array(await crypto.subtle.digest("SHA-256", body)),
+            ).map((x) => x.toString(16).padStart(2, "0")).join("");
+          }
+        } else {
+          body = new Uint8Array((await metalStage.runHidden(token, hidden)).buffer);
+        }
+      } else {
+        throw Error(`Unknown work operation: ${operation}`);
+      }
+      seconds = (performance.now() - started) / 1000;
+      task = next;
+    }
+    throw Error("STOPPED_CLEAN");
+  }
   model = await openStage(
     config.manifest,
     joined.first,
@@ -571,7 +793,7 @@ try {
     task = next;
   }
 } catch (error) {
-  if (!stopped) {
+  if (!stopped && !(error instanceof Error && error.message === "STOPPED_CLEAN")) {
     console.error(
       error instanceof Error ? error.message : "Contributor failed",
     );
@@ -591,6 +813,7 @@ try {
   }
   cpu?.close();
   metalMoe?.close();
+  metalStage?.close();
   dflash?.destroy();
   mtp?.destroy();
   model?.close();
