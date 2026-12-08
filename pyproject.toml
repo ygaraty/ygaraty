@@ -31,7 +31,7 @@ include = ["ygaraty", "ygaraty.*"]
 [tool.setuptools.package-data]
 "ygaraty.compiler" = ["qwen9b_wgsl/*.wgsl", "qwen9b_spirv.json.gz", "packed_stage.mjs", "metal_kernels/*.metal", "metal_kernels/index.json"]
 "*" = ["README.md", "py.typed"]
-"ygaraty.backends.native" = ["stage.c", "c_webgpu.c", "qwen4_cpu_experts.cpp", "agent/*.c", "agent/*.cpp", "agent/*.inc", "agent/*.m", "c_webgpu.h", "stage_commands.h", "agent/*.sh", "agent/*.mjs", "*.patch", "*.sh", "*.m", "*.metal", "*.cl", "layer_encoding.h"]
+"ygaraty.backends.native" = ["*.c", "*.cpp", "*.h", "*.comp", "*.m", "*.metal", "*.cl", "*.sh", "*.patch", "agent/*.c", "agent/*.cpp", "agent/*.inc", "agent/*.m", "agent/*.sh", "agent/*.mjs"]
 "ygaraty.backends.webgpu" = ["models.toml", "browser/*.mts", "browser/*.ts", "browser/*.mjs", "browser/*.js", "browser/*.html", "browser/*.css", "browser/README.md", "contributors/*.sh", "contributors/README.md"]
 
 [tool.ruff]
