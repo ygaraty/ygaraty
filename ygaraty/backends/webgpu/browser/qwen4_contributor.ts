@@ -5,6 +5,7 @@ import { cpuExperts } from "./qwen4_cpu_experts.ts";
 import { Qwen4DFlashDrafter } from "./qwen4_dflash.ts";
 import { Qwen4GpuMoe } from "./qwen4_gpu_moe.ts";
 import { planQwen4Memory } from "./qwen4_memory_plan.mjs";
+import { Qwen4MetalMoe } from "./qwen4_metal_moe.ts";
 import { Qwen4MtpHead } from "./qwen4_mtp.ts";
 import { openStage } from "./qwen4_native.ts";
 import { tokenBody, topToken } from "./qwen4_response.mjs";
@@ -17,6 +18,8 @@ interface Config {
   manifest: string;
   mtpManifest?: string | null;
   dflashDir?: string | null;
+  metalMoeLibrary?: string | null;
+  metalMoeShaderDir?: string | null;
   gpuBudgetMiB?: number | null;
   nativeLibrary: string;
   cpuExpertLibrary?: string;
@@ -68,6 +71,7 @@ async function request(
   return response;
 }
 let cpu: ReturnType<typeof cpuExperts> | undefined;
+let metalMoe: Qwen4MetalMoe | undefined;
 let model: Awaited<ReturnType<typeof openStage>> | undefined;
 let mtp: Qwen4MtpHead | undefined;
 let dflash: Qwen4DFlashDrafter | undefined;
@@ -152,7 +156,25 @@ try {
       : new Qwen4GpuMoe(model.gpu, model.manifest, stage.first, stage.last, memPlan.moeLayers);
     stage.gpuMoe = gpuMoe;
   }
-  if (config.cpuExpertLibrary && stage.first < gpuFirst) {
+  const moeSet = new Set(memPlan.moeLayers);
+  const overflowLayers = Array.from({ length: stage.last - stage.first }, (_, idx) => stage.first + idx)
+    .filter((i) => !moeSet.has(i));
+  if (Deno.build.os === "darwin" && config.metalMoeLibrary && config.metalMoeShaderDir && overflowLayers.length > 0) {
+    metalMoe = new Qwen4MetalMoe(
+      config.metalMoeLibrary,
+      config.metalMoeShaderDir,
+      model.manifest,
+      stage.first,
+      stage.last,
+      32,
+      overflowLayers,
+    );
+    const runMetal = (layer: number, x: Float32Array, ids: Int32Array, weights: Float32Array) =>
+      metalMoe!.run(layer, x, ids, weights);
+    stage.cpuExperts = runMetal;
+    stage.cpuExpertBatch = runMetal;
+  }
+  if (!metalMoe && config.cpuExpertLibrary && stage.first < gpuFirst) {
     cpu = cpuExperts(model, config.cpuExpertLibrary, config.cpuExpertThreads, gpuFirst);
     if (
       (Deno.build.os === "darwin" || config.cpuExpertLayerBatch) &&
@@ -200,7 +222,7 @@ try {
     JSON.stringify({
       ready: true,
       executor: "c-wgpu",
-      routedExperts: cpu ? "cpu-repack" : "gpu",
+      routedExperts: metalMoe ? "metal-moe" : (cpu ? "cpu-repack" : "gpu"),
       mtpHead: Boolean(mtp || dflash),
       drafter: dflash ? "dflash2" : (mtp ? "mtp" : "none"),
       memoryPlan: {
@@ -568,6 +590,7 @@ try {
     } catch { /* Coordinator may already be stopped. */ }
   }
   cpu?.close();
+  metalMoe?.close();
   dflash?.destroy();
   mtp?.destroy();
   model?.close();

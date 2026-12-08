@@ -1521,7 +1521,7 @@ export class Qwen4TokenStage {
         }
       }
       let inj = await this.mixPrefill(prefix + "hc_attn", rows, hidden, packedRows);
-      if (this.onAttnInput) await this.onAttnInput(i, hidden, count, this.fusedOpen);
+      if (this.onAttnInput) await this.onAttnInput(i, hidden, count, this.fusedOpen || this.joiningRouterBatch);
       const out = c.recurrent[i]
         ? await this.linear(i, hidden, count, activate, captureSnaps)
         : await this.attention(i, hidden, this.position, count, activate);
@@ -1677,7 +1677,7 @@ export class Qwen4TokenStage {
         this.joiningRouterBatch = true;
       }
       let mix = await this.mix(`blk.${i}.hc_attn`);
-      if (this.onAttnInput) await this.onAttnInput(i, mix.h, 1, this.fusedOpen);
+      if (this.onAttnInput) await this.onAttnInput(i, mix.h, 1, this.fusedOpen || this.joiningRouterBatch);
       let out = c.recurrent[i]
         ? await this.linear(i, mix.h)
         : await this.attention(i, mix.h);
