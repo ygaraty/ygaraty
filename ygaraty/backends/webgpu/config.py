@@ -26,6 +26,8 @@ SAVED = {
         "bundle_url",
         "checkpoint",
         "gguf",
+        "splits",
+        "generate",
         "context",
         "memory_gb",
         "slots",

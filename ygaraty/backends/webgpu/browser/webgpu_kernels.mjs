@@ -3,6 +3,8 @@
 // No model topology, layer count, hidden width or persistent model state.
 // Matrix weights are row-major packed GGUF rows; activations/arithmetic are F32.
 // Consumers own buffers and sequence operations inside begin()/end().
+import { IQ_DEQ } from "./gguf_iq_quants.mjs";
+import { IQ3_S_ARRAY } from "./gguf_iq_tables.mjs";
 /** Structural boundary helpers: JSON is unknown until checked. */
 export function objectRecord(value, label) {
     if (typeof value !== "object" || value === null || Array.isArray(value))
@@ -43,6 +45,8 @@ export function wgslMemo(generate) {
     };
 }
 export const BYTES = /* wgsl */ `
+var<private> IQ4_NL_T: array<f32, 16> = array<f32, 16>(
+  -127.0,-104.0,-83.0,-65.0,-49.0,-35.0,-22.0,-10.0,1.0,13.0,25.0,38.0,53.0,69.0,89.0,113.0);
 fn byte_at(o: u32) -> u32 { return (w[o >> 2u] >> ((o & 3u) * 8u)) & 0xffu; }
 fn word_at(o: u32) -> u32 {
   let s = (o & 3u) * 8u; let i = o >> 2u;
@@ -61,7 +65,8 @@ fn scale_min(b: u32, j: u32) -> vec2<f32> {
   let m = (byte_at(b + j + 4u) >> 4u) | ((byte_at(b + j) >> 6u) << 4u);
   return vec2<f32>(f32(s), f32(m));
 }`;
-const DEQ = {
+export const DEQ = {
+    ...IQ_DEQ,
     Q4_0: /* wgsl */ `fn deq(base: u32, e: u32) -> f32 {
     let b = base + (e / 32u) * 18u; let j = e % 32u;
     let q = (byte_at(b + 2u + j % 16u) >> ((j / 16u) * 4u)) & 15u;
@@ -175,6 +180,61 @@ const matmulShader = wgslMemo(matmulShaderSource); // WS-33: one source string o
 // the scales and the units' first elements el, eh; `word` (given i in 0..7)
 // decodes elements el+4i..+3 into `lo` and eh+4i..+3 into `hi`.
 export const PAIR = {
+    IQ4_XS: {
+        block: 136,
+        setup: `
+      let d4 = half_at(b);
+      let hi4 = byte_at(b + 2u) | (byte_at(b + 3u) << 8u);
+      let scb = byte_at(b + 4u + g);
+      let sl = d4 * (f32((scb & 15u) | (((hi4 >> (4u * g)) & 3u) << 4u)) - 32.0);
+      let sh = d4 * (f32((scb >> 4u) | (((hi4 >> (4u * g + 2u)) & 3u) << 4u)) - 32.0);
+      let qo = b + 8u + 32u * g; let ho = qo + 16u;
+      let el = 64u * g; let eh = el + 32u;`,
+        word: `
+      let bi = i & 3u; let shft = (i >> 2u) * 4u;
+      let lv = (bytes4(word_at(qo + 4u * bi)) >> vec4<u32>(shft)) & vec4<u32>(15u);
+      let hv = (bytes4(word_at(ho + 4u * bi)) >> vec4<u32>(shft)) & vec4<u32>(15u);
+      let lo = sl * vec4<f32>(IQ4_NL_T[lv.x], IQ4_NL_T[lv.y], IQ4_NL_T[lv.z], IQ4_NL_T[lv.w]);
+      let hi = sh * vec4<f32>(IQ4_NL_T[hv.x], IQ4_NL_T[hv.y], IQ4_NL_T[hv.z], IQ4_NL_T[hv.w]);`,
+    },
+    IQ3_S: {
+        block: 110,
+        setup: `
+      let d3 = half_at(b);
+      let scb = byte_at(b + 106u + g);
+      let sl = d3 * f32(1u + 2u * (scb & 15u));
+      let sh = d3 * f32(1u + 2u * (scb >> 4u));
+      let qhl = byte_at(b + 66u + 2u * g);
+      let qhh = byte_at(b + 67u + 2u * g);
+      let qsl = b + 2u + 16u * g; let qsh = qsl + 8u;
+      let sgl = b + 74u + 8u * g; let sgh = sgl + 4u;
+      let el = 64u * g; let eh = el + 32u;`,
+        word: `
+      let il = byte_at(qsl + i) | (((qhl >> i) & 1u) << 8u);
+      let ih = byte_at(qsh + i) | (((qhh >> i) & 1u) << 8u);
+      let gl = bytes4(iq3s_lut[il]);
+      let gh = bytes4(iq3s_lut[ih]);
+      let bsl = (byte_at(sgl + (i >> 1u)) >> ((i & 1u) * 4u)) & 15u;
+      let bsh = (byte_at(sgh + (i >> 1u)) >> ((i & 1u) * 4u)) & 15u;
+      let sgnl = select(vec4<f32>(1.0), vec4<f32>(-1.0), ((vec4<u32>(bsl) >> vec4<u32>(0u, 1u, 2u, 3u)) & vec4<u32>(1u)) != vec4<u32>(0u));
+      let sgnh = select(vec4<f32>(1.0), vec4<f32>(-1.0), ((vec4<u32>(bsh) >> vec4<u32>(0u, 1u, 2u, 3u)) & vec4<u32>(1u)) != vec4<u32>(0u));
+      let lo = sl * vec4<f32>(gl) * sgnl;
+      let hi = sh * vec4<f32>(gh) * sgnh;`,
+    },
+    Q4_0: {
+        block: 144,
+        setup: `
+      let qa = b + 36u * g;
+      let sl = half_at(qa); let sh = half_at(qa + 18u);
+      let qo = qa + 2u; let ho = qa + 20u;
+      let el = 64u * g; let eh = el + 32u;`,
+        word: `
+      let bi = i & 3u; let shft = (i >> 2u) * 4u;
+      let lv = (bytes4(word_at(qo + 4u * bi)) >> vec4<u32>(shft)) & vec4<u32>(15u);
+      let hv = (bytes4(word_at(ho + 4u * bi)) >> vec4<u32>(shft)) & vec4<u32>(15u);
+      let lo = sl * (vec4<f32>(lv) - 8.0);
+      let hi = sh * (vec4<f32>(hv) - 8.0);`,
+    },
     // WS-46: Q8_0 in the same shape: a 256-element "block" is 8 Q8_0 blocks of 34 bytes (f16 scale, 32 int8);
     // pair g is Q8_0 blocks 2g (elements el..el+31) and 2g+1 (eh..eh+31).
     Q8_0: {
@@ -273,7 +333,7 @@ export const PAIR = {
 };
 const FAST = new Set(Object.keys(PAIR));
 export function fastKind(kind) {
-    if (kind === "Q4_K" || kind === "Q5_K" || kind === "Q6_K" || kind === "Q8_0" || kind === "Q4_KR" || kind === "Q5_KR" || kind === "Q6_KR")
+    if (kind === "IQ4_XS" || kind === "IQ3_S" || kind === "Q4_0" || kind === "Q4_K" || kind === "Q5_K" || kind === "Q6_K" || kind === "Q8_0" || kind === "Q4_KR" || kind === "Q5_KR" || kind === "Q6_KR")
         return kind;
     throw new Error(`No vectorized decoder for ${kind}`);
 }
@@ -295,6 +355,7 @@ const store = (rowExpr, tokenExpr, value) => `{
 const VT = 4, MR = 4, MT = 64 / MR;
 const matvecShaderSource = (kind, VT) => /* wgsl */ `
 ${MATMUL_PARAMS}
+${String(kind) === "IQ3_S" ? IQ3_S_ARRAY : ""}
 var<workgroup> part: array<vec4<f32>, 64>;
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: vec3<u32>) {
@@ -340,6 +401,7 @@ const matvecRowsShaderSource = (kind, VT, R) => {
     const Q = Math.ceil(VT / 4), J = [...Array(R).keys()], T = [...Array(VT).keys()], Qs = [...Array(Q).keys()];
     return /* wgsl */ `
 ${MATMUL_PARAMS}
+${String(kind) === "IQ3_S" ? IQ3_S_ARRAY : ""}
 var<workgroup> part: array<vec4<f32>, ${64 * R * Q}>;
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: vec3<u32>) {
@@ -380,6 +442,7 @@ const matvecRowsShader = wgslMemo(matvecRowsShaderSource); // WS-33: one source 
 // same for every W, so W changes only the scheduling, never a sum.
 const matvecCShaderSource = (kind, TPR, L, W = 64) => /* wgsl */ `
 ${MATMUL_PARAMS}
+${String(kind) === "IQ3_S" ? IQ3_S_ARRAY : ""}
 var<workgroup> part: array<vec4<f32>, ${W}>;
 @compute @workgroup_size(${W})
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: vec3<u32>) {
@@ -418,6 +481,7 @@ const matvecBShaderSource = (kind, TPR, L, T, W = 64) => {
     const Ts = [...Array(T).keys()];
     return /* wgsl */ `
 ${MATMUL_PARAMS}
+${String(kind) === "IQ3_S" ? IQ3_S_ARRAY : ""}
 var<workgroup> part: array<vec4<f32>, ${W * T}>;
 @compute @workgroup_size(${W})
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: vec3<u32>) {
@@ -460,6 +524,7 @@ const matvecBShader = wgslMemo(matvecBShaderSource); // WS-33: one source string
 const TR = 16, TQ = 16;
 const tiledShaderSource = (kind) => /* wgsl */ `
 ${MATMUL_PARAMS}
+${String(kind) === "IQ3_S" ? IQ3_S_ARRAY : ""}
 var<workgroup> xs: array<vec4<f32>, ${TQ * 64}>;
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: vec3<u32>) {
@@ -585,6 +650,7 @@ const gemmShaderSource = (kind, { GR, GT, RR, RT, V = false }) => {
     const acc = [...Array(RR).keys()].flatMap((r) => [...Array(RT / 4).keys()].map((c) => `a${r}_${c}`));
     return /* wgsl */ `
 ${MATMUL_PARAMS}
+${String(kind) === "IQ3_S" ? IQ3_S_ARRAY : ""}
 ${wsDecl}
 ${xsDecl}
 @compute @workgroup_size(${N})
@@ -672,7 +738,7 @@ const NORM = /* wgsl */ `
 struct P { size: u32, groups: u32, in_stride: u32, in_group: u32,
            out_stride: u32, out_group: u32, gate_stride: u32, gate_group: u32,
            in_offset: u32, out_offset: u32, gate_offset: u32, use_gate: u32,
-           eps: f32, p0: u32, p1: u32, p2: u32 };
+           eps: f32, weight_group_stride: u32, p1: u32, p2: u32 };
 @group(0) @binding(0) var<storage, read> x: array<f32>;
 @group(0) @binding(1) var<storage, read> wt: array<f32>;
 @group(0) @binding(2) var<storage, read> gate: array<f32>;
@@ -695,7 +761,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: 
   let yi = t * p.out_stride + g * p.out_group + p.out_offset;
   let gi = t * p.gate_stride + g * p.gate_group + p.gate_offset;
   for (var e = li.x; e < p.size; e += 256u) {
-    var v = x[xi + e] * r * wt[e];
+    var v = x[xi + e] * r * wt[g * p.weight_group_stride + e];
     if (p.use_gate == 1u) { let z = gate[gi + e]; v = v * (z / (1.0 + exp(-z))); }
     y[yi + e] = v;
   }
@@ -784,22 +850,26 @@ struct P { n: u32, p0: u32, p1: u32, p2: u32 };
 @group(0) @binding(2) var<uniform> p: P;
 var<workgroup> bv: array<f32, 256>;
 var<workgroup> bi: array<u32, 256>;
+var<workgroup> bad: array<u32, 256>;
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_id) li: vec3<u32>) {
-  var v = -3.0e38; var i = 0xffffffffu;
+  var v = bitcast<f32>(0xff7fffffu); var i = 0xffffffffu;
+  var invalid = 0u;
   for (var e = li.x; e < p.n; e += 256u) {
-    if (x[e] > v) { v = x[e]; i = e; }
+    if ((bitcast<u32>(x[e]) & 0x7f800000u) == 0x7f800000u) { invalid = 1u; }
+    if (x[e] > v || (x[e] == v && e < i)) { v = x[e]; i = e; }
   }
-  bv[li.x] = v; bi[li.x] = i;
+  bv[li.x] = v; bi[li.x] = i; bad[li.x] = invalid;
   workgroupBarrier();
   for (var s = 128u; s > 0u; s >>= 1u) {
     if (li.x < s) {
+      bad[li.x] |= bad[li.x + s];
       let ov = bv[li.x + s]; let oi = bi[li.x + s];
       if (ov > bv[li.x] || (ov == bv[li.x] && oi < bi[li.x])) { bv[li.x] = ov; bi[li.x] = oi; }
     }
     workgroupBarrier();
   }
-  if (li.x == 0u) { out[0] = bi[0]; }
+  if (li.x == 0u) { out[0] = select(bi[0], 0xffffffffu, bad[0] != 0u); }
 }`;
 // WS-36: one decode token through several matrices that read the same input, in one dispatch: segment s (its own
 // weight binding w<s>, decoder and output) takes consecutive workgroups, each row exactly as matvecC computes it
@@ -1031,6 +1101,7 @@ export class Gpu {
     matvec;
     // DO-74: wg = threads per workgroup (default 64); kinds = per-format overrides, e.g. { Q4_K: { tpr: 8, lanes: 2, wg: 256 } }
     matvecC; // WS-34 diagnostic: the coalesced one-token kernel
+    q8DecodeShape; // Optional coalesced Q8_0 geometry for single-token projections.
     batchKernel;
     batchGemm; // experiment 127: batches of `from` or more through the GEMM with this tile  // WS-45: decode batches through a many-token kernel instead of the matrix-vector ones
     repackQ4K = false; // experiment 141 (opt-in): layer Q4_K matrices repacked at load into Q4_KR (exact)
@@ -1440,26 +1511,29 @@ export class Gpu {
         if (this.errors.length)
             throw new Error(`WebGPU errors: ${this.errors.slice(0, 5).join(" | ")}`);
     }
-    async read(buffer, bytes) {
-        const staging = this.device.createBuffer({ size: bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-        const encoder = this.device.createCommandEncoder();
-        encoder.copyBufferToBuffer(buffer, 0, staging, 0, bytes);
-        {
-            const t = this.hostAt();
+    async read(buffer, bytes, tail) {
+        const size = bytes + (tail?.bytes ?? 0);
+        const staging = this.device.createBuffer({ size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+        try {
+            const encoder = this.device.createCommandEncoder();
+            encoder.copyBufferToBuffer(buffer, 0, staging, 0, bytes);
+            if (tail)
+                encoder.copyBufferToBuffer(tail.buffer, 0, staging, bytes, tail.bytes);
+            const start = this.hostAt();
             this.device.queue.submit([encoder.finish()]);
-            this.host.submit += this.hostAt() - t;
+            this.host.submit += this.hostAt() - start;
             this.host.submits++;
-        }
-        {
-            const t = this.hostAt();
+            const submitted = this.hostAt();
             await staging.mapAsync(GPUMapMode.READ);
-            this.host.map += this.hostAt() - t;
+            this.host.map += this.hostAt() - submitted;
             this.host.maps++;
+            const out = new Float32Array(staging.getMappedRange().slice(0));
+            staging.unmap();
+            return out;
         }
-        const out = new Float32Array(staging.getMappedRange().slice(0));
-        staging.unmap();
-        staging.destroy();
-        return out;
+        finally {
+            staging.destroy();
+        }
     }
     // --- operations -------------------------------------------------------
     matmul(W, x, y, tokens, { xStride, xOffset = 0, yStride, yOffset = 0, accumulate = false, rows, rowBase = 0 } = {}) {
@@ -1506,17 +1580,25 @@ export class Gpu {
             : tokens <= (this.matvec?.tokens ?? VT) ? "matvec" : this.prefill || (tokens >= GEMM_MIN ? "gemm" : "tiled");
         // WS-46: the GEMM has no Q8_0 decoder (its matrices are 32 rows in Qwen3.5): the tiled kernel instead.
         const many = kernel === "gemm" && !Object.hasOwn(UNIT, W.kind) ? "tiled" : kernel;
+        const singleShape = (W.kind === "Q8_0" ? this.q8DecodeShape : undefined)
+            ?? this.matvecC?.kinds?.[W.kind] ?? this.matvecC;
         if (many === "gemm") {
             const g = this.gemm || GEMM, key = `${g.GR}x${g.GT}_${g.RR}x${g.RT}${g.V ? "v" : ""}`;
             this.dispatch(`gemm${key}_${W.kind}`, gemmShader(fastKind(W.kind), g), [W.buffer, x, y, u], [Math.ceil(rows / g.GR), Math.ceil(tokens / g.GT), 1]);
         }
-        else if (many === "matvec" && tokens === 1 && this.matvecC && ((this.matvecC.kinds?.[W.kind] ?? this.matvecC).rows ?? 1) > 1) {
+        else if (many === "matvec" && tokens === 1 && singleShape && (singleShape.rows ?? 1) > 1) {
             // DO-76: several rows per thread through the grouped kernel (one product; same sums as matvecC)
-            this.groupDispatch(this.matvecC.kinds?.[W.kind] ?? this.matvecC, [{ W, y, yOffset: yOffset + rowBase, rows }], x, false, null, xOffset, accumulate);
+            this.groupDispatch(singleShape, [{ W, y, yOffset: yOffset + rowBase, rows }], x, false, null, xOffset, accumulate);
         }
-        else if (many === "matvec" && tokens === 1 && this.matvecC) {
-            const { tpr, lanes, wg = 64 } = this.matvecC.kinds?.[W.kind] ?? this.matvecC, groups = Math.ceil(rows / (wg / tpr));
+        else if (many === "matvec" && tokens === 1 && singleShape) {
+            const { tpr, lanes, wg = 64 } = singleShape, groups = Math.ceil(rows / (wg / tpr));
             this.dispatch(`matvecC${tpr}x${lanes}${wg === 64 ? "" : `w${wg}`}_${W.kind}`, matvecCShader(fastKind(W.kind), tpr, lanes, wg), [W.buffer, x, y, u], [Math.min(groups, MAX_DISPATCH), 1, Math.ceil(groups / MAX_DISPATCH)]);
+        }
+        else if ((many === "matvec" || (tokens > 4 && tokens <= 32)) && tokens >= 2 && W.kind === "Q8_0" && this.q8DecodeShape) {
+            // Preserve the single-token reduction order for recurrent prompt projections.
+            const { tpr, lanes, wg = 64 } = this.q8DecodeShape, T = tokens <= 2 ? 2 : 4;
+            const groups = Math.ceil(rows / (wg / tpr));
+            this.dispatch(`matvecB${tpr}x${lanes}x${T}w${wg}_Q8_0`, matvecBShader("Q8_0", tpr, lanes, T, wg), [W.buffer, x, y, u], [Math.min(groups, MAX_DISPATCH), 1, Math.ceil(groups / MAX_DISPATCH)]);
         }
         else if (many === "matvec" && tokens > 1 && this.matvecC && this.matvecB) {
             if (![2, 4, 8].includes(this.matvecB))
@@ -1534,7 +1616,7 @@ export class Gpu {
             this.dispatch(`matvecR${R}x${vt}_${W.kind}`, matvecRowsShader(fastKind(W.kind), vt, R), [W.buffer, x, y, u], [Math.min(groups, MAX_DISPATCH), Math.ceil(tokens / vt), Math.ceil(groups / MAX_DISPATCH)]);
         }
         else if (many === "matvec") {
-            const vt = tokens === 1 ? 1 : VT, groups = Math.ceil(rows / MR);
+            const vt = tokens === 1 ? 1 : tokens === 2 ? 2 : VT, groups = Math.ceil(rows / MR);
             this.dispatch(`matvec${vt}_${W.kind}`, matvecShader(fastKind(W.kind), vt), [W.buffer, x, y, u], [Math.min(groups, MAX_DISPATCH), Math.ceil(tokens / vt), Math.ceil(groups / MAX_DISPATCH)]);
         }
         else if (many === "tiled") {
@@ -1552,12 +1634,12 @@ export class Gpu {
             this.dispatch(`gather_${c.kind}`, gatherShader(c.kind), [c.buffer, ids, y, u], [tokens, 1, 1]);
         }
     }
-    norm(x, weight, y, tokens, { size, groups = 1, inStride, inGroup = 0, inOffset = 0, outStride, outGroup = 0, outOffset = 0, gate = null, gateStride = 0, gateGroup = 0, gateOffset = 0, eps = 1e-6 }) {
+    norm(x, weight, y, tokens, { size, groups = 1, inStride, inGroup = 0, inOffset = 0, outStride, outGroup = 0, outOffset = 0, weightGroupStride = 0, gate = null, gateStride = 0, gateGroup = 0, gateOffset = 0, eps = 1e-6 }) {
         const u = this.uniform([
             ["u", size], ["u", groups], ["u", inStride ?? size * groups], ["u", inGroup || size],
             ["u", outStride ?? size * groups], ["u", outGroup || size], ["u", gateStride], ["u", gateGroup || size],
             ["u", inOffset], ["u", outOffset], ["u", gateOffset], ["u", gate ? 1 : 0],
-            ["f", eps], ["u", 0], ["u", 0], ["u", 0],
+            ["f", eps], ["u", weightGroupStride], ["u", 0], ["u", 0],
         ]);
         this.dispatch("norm", NORM, [x, weight, gate ?? weight, y, u], [tokens * groups, 1, 1]);
     }

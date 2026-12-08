@@ -125,7 +125,7 @@ class _Source:
             )
 
 
-def read_header(where, first=8 << 20) -> Header:
+def read_header(where, first=8 << 20, *, include_tokenizer=False) -> Header:
     """The GGUF header (metadata and tensor table) of a local file."""
     src = _Source(where, first)
     pos = 0
@@ -172,7 +172,7 @@ def read_header(where, first=8 << 20) -> Header:
         key = string()
         kind = take("I")
         metadata[key] = value(
-            kind, summarize=key.startswith("tokenizer.ggml.") and kind == 9
+            kind, summarize=not include_tokenizer and key.startswith("tokenizer.ggml.") and kind == 9
         )
     tensors = {}
     for _ in range(n_tensors):

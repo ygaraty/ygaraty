@@ -1,0 +1,218 @@
+"""Join Qwen4 sessions using verified local weights and C/wgpu."""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from .qwen4_session import model_identity
+
+
+def invitation(value):
+    url = urlsplit(value)
+    fragment = parse_qs(url.fragment)
+    if (
+        url.scheme != "https"
+        or not url.hostname
+        or url.username
+        or url.password
+        or url.query
+        or url.path != "/qwen4"
+        or fragment.get("family") != ["qwen4"]
+        or len(fragment.get("key", [])) != 1
+        or len(fragment["key"][0]) < 32
+    ):
+        raise ValueError("Expected an HTTPS Qwen4 contributor invitation")
+    return url._replace(fragment="", path="").geturl(), fragment["key"][0]
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("url")
+    p.add_argument("--gguf", type=Path, required=True)
+    p.add_argument("--cpu-expert-layer-batch", action="store_true")
+    p.add_argument("--cpu-expert-library", type=Path)
+    p.add_argument("--cpu-expert-threads", type=int, choices=range(1, 65), metavar="N")
+    p.add_argument("--native-library", type=Path, required=True)
+    p.add_argument("--dflash", type=Path, help="DFlash2 drafter directory")
+    p.add_argument(
+        "--profile-host",
+        action="store_true",
+        help="Print host timing counters per token",
+    )
+    p.add_argument(
+        "--tensor-io",
+        choices=("auto", "async", "sync"),
+        default="auto",
+        help="Local tensor reads; auto uses sync with C/wgpu",
+    )
+    p.add_argument(
+        "--moe-batch-size",
+        type=int,
+        choices=(1, 2, 4, 8),
+        default=1,
+        help="Selected experts per GPU submission",
+    )
+    p.add_argument("--slot", type=int, default=0)
+    p.add_argument("--expert-cache-mib", type=int, default=1024)
+    p.add_argument(
+        "--kernels", choices=("reference", "fast-q8"), default="fast-q8"
+    )
+    args = p.parse_args(argv)
+    if args.cpu_expert_layer_batch and not args.cpu_expert_library:
+        p.error("--cpu-expert-layer-batch requires --cpu-expert-library")
+    if args.cpu_expert_threads is not None and not args.cpu_expert_library:
+        p.error("--cpu-expert-threads requires --cpu-expert-library")
+    url, key = invitation(args.url)
+    if (
+        not args.native_library.is_file()
+        or (args.cpu_expert_library and not args.cpu_expert_library.is_file())
+        or not 0 <= args.expert_cache_mib <= 65536
+        or args.slot not in (0, 1)
+    ):
+        p.error("Invalid native library, expert cache or slot")
+    deno = shutil.which("deno")
+    if not deno:
+        p.error("Deno 2 is required for Qwen4 host scheduling")
+    from ..webgpu.checkpoints import gguf_remote
+    from ..webgpu.checkpoints.qwen4_gguf import Model
+
+    with Model(args.gguf) as model:
+        manifest = model.manifest()
+    print("Verifying local Qwen4 shards…", flush=True)
+    identity = model_identity(manifest)
+    mtp_env = os.getenv("YGARATY_QWEN4_MTP_GGUF")
+    mtp_gguf = (
+        Path(mtp_env).expanduser()
+        if mtp_env
+        else args.gguf.parent / "mtp-Qwen4-35B-A3B-Q4_0.gguf"
+    )
+    mtp_manifest = None
+    if mtp_gguf.is_file():
+        mtp_header = gguf_remote.read_split_headers([mtp_gguf])
+        cfg = manifest["config"]
+        mtp_manifest = dict(
+            path=str(mtp_gguf.resolve()),
+            config=dict(
+                hidden=cfg["hidden"],
+                hc=cfg["hc"],
+                eps=cfg["eps"],
+                heads=cfg["heads"],
+                kv_heads=cfg["kv_heads"],
+                head_dim=cfg["head_dim"],
+                rope_dims=cfg["rope_dims"],
+                rope_theta=cfg["rope_theta"],
+                experts=cfg["experts"],
+                top_k=cfg["top_k"],
+                context=cfg["context"],
+                layer=cfg["layers"],
+            ),
+            tensors={
+                name: dict(
+                    kind=t.kind,
+                    shape=list(t.shape),
+                    offset=t.offset,
+                    nbytes=t.nbytes,
+                    row_bytes=t.row_bytes,
+                    shard=0,
+                )
+                for name, t in mtp_header.tensors.items()
+            },
+        )
+    with tempfile.TemporaryDirectory(
+        prefix="ygaraty-qwen4-contributor-"
+    ) as temporary:
+        root = Path(temporary)
+        manifest_file = root / "manifest.json"
+        manifest_file.write_text(json.dumps(manifest))
+        mtp_manifest_file = None
+        if mtp_manifest is not None:
+            mtp_manifest_file = root / "mtp_manifest.json"
+            mtp_manifest_file.write_text(json.dumps(mtp_manifest))
+        dflash_arg = getattr(args, "dflash", None)
+        dflash_env = os.getenv("YGARATY_QWEN4_DFLASH_DIR")
+        dflash_dir = dflash_arg.resolve() if dflash_arg else (Path(dflash_env).resolve() if dflash_env else None)
+        metal_moe_env = os.getenv("YGARATY_QWEN4_METAL_MOE")
+        metal_moe_lib = Path(metal_moe_env).resolve() if metal_moe_env else None
+        metal_stage_env = os.getenv("YGARATY_QWEN4_METAL_STAGE")
+        metal_stage_lib = Path(metal_stage_env).resolve() if metal_stage_env else None
+        metal_shader_dir = Path(__file__).resolve().parent
+        vulkan_stage_env = os.getenv("YGARATY_QWEN4_VULKAN_STAGE")
+        vulkan_stage_lib = Path(vulkan_stage_env).resolve() if vulkan_stage_env else None
+        vulkan_spv_env = os.getenv("YGARATY_QWEN4_VULKAN_SPV_DIR")
+        vulkan_spv_dir = (
+            Path(vulkan_spv_env).resolve()
+            if vulkan_spv_env
+            else (vulkan_stage_lib.parent / "spv" if vulkan_stage_lib else None)
+        )
+        gpu_budget_mib = int(os.getenv("YGARATY_GPU_BUDGET_MIB", "0") or "0")
+        config = root / "contributor.json"
+        config.write_text(
+            json.dumps(
+                dict(
+                    url=url,
+                    key=key,
+                    identity=identity,
+                    slot=args.slot,
+                    manifest=str(manifest_file),
+                    mtpManifest=str(mtp_manifest_file) if mtp_manifest_file else None,
+                    dflashDir=str(dflash_dir) if dflash_dir else None,
+                    metalMoeLibrary=str(metal_moe_lib) if metal_moe_lib else None,
+                    metalMoeShaderDir=str(metal_shader_dir) if metal_moe_lib else None,
+                    metalStageLibrary=str(metal_stage_lib) if metal_stage_lib else None,
+                    metalStageShaderDir=str(metal_shader_dir) if metal_stage_lib else None,
+                    vulkanStageLibrary=str(vulkan_stage_lib) if vulkan_stage_lib else None,
+                    vulkanStageSpvDir=str(vulkan_spv_dir) if vulkan_stage_lib else None,
+                    gpuBudgetMiB=gpu_budget_mib if gpu_budget_mib > 0 else None,
+                    cpuExpertLayerBatch=args.cpu_expert_layer_batch,
+                    cpuExpertThreads=args.cpu_expert_threads or 4,
+                    cpuExpertLibrary=str(args.cpu_expert_library.resolve()) if args.cpu_expert_library else None,
+                    nativeLibrary=str(args.native_library.resolve()),
+                    expertCacheBytes=args.expert_cache_mib * 2**20,
+                    kernels=args.kernels,
+                    profileHost=args.profile_host,
+                    tensorIO=args.tensor_io,
+                    moeBatchSize=args.moe_batch_size,
+                )
+            )
+        )
+        config.chmod(0o600)
+        script = (
+            Path(__file__).parents[1] / "webgpu/browser/qwen4_contributor.ts"
+        )
+        host = urlsplit(url)
+        hostname = (
+            f"[{host.hostname}]" if ":" in host.hostname else host.hostname
+        )
+        libraries = [args.native_library.resolve()]
+        if args.cpu_expert_library:
+            libraries.append(args.cpu_expert_library.resolve())
+        if metal_moe_lib:
+            libraries.append(metal_moe_lib)
+        if metal_stage_lib:
+            libraries.append(metal_stage_lib)
+        if vulkan_stage_lib:
+            libraries.append(vulkan_stage_lib)
+        command = [
+            deno,
+            "run",
+            "--unstable-webgpu",
+            "--allow-read",
+            f"--allow-net={hostname}:{host.port or 443}",
+            "--allow-ffi=" + ",".join(map(str, libraries)),
+        ]
+        certificate = os.getenv("YGARATY_LAN_CERT")
+        if certificate:
+            ca = Path(certificate).resolve()
+            if not ca.is_file():
+                p.error("YGARATY_LAN_CERT must name an existing certificate")
+            command.append(f"--cert={ca}")
+        return subprocess.call([*command, str(script), str(config)])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -168,6 +168,13 @@ Placement, memory, storage, transport, relays, handoffs and recovery across hete
 
 ### Inference and model support
 
+- [Qwen4-35B-A3B over Wi-Fi: 31.95 tok/s aggregate, 13.03 tok/s single-chat (MTP), and 32K context](qwen4-hybrid-moe-mtp-32k.md)
+- [Qwen4 inference performance development](qwen4-performance-development.md)
+- [Qwen4 Wi-Fi layer placement and two-chat comparison](qwen4-wifi-placement.md)
+- [Qwen4 Q8 kernel profiling: correctness and Linux/M5 Wi-Fi timing comparison](qwen4-kernel-profile.md)
+- [Qwen4 expert caching and token-only responses: paired Linux/M5 Thunderbolt measurements](qwen4-expert-cache.md)
+- [Qwen4 Q4_K_M: experimental native WebGPU, disk-backed n-grams, Linux + M5 and llama.cpp validation](qwen4-q4-k-m.md)
+
 Model bring-up, quantization, sessions, context, concurrent chats and end-to-end correctness. Current validated product behavior: [TESTED.md](../TESTED.md).
 
 - [079: Phi-4 runs on Ygaraty locally: kernels, KV cache and the two-worker loop give the reference's tokens](079-phi4-local-engine.md)

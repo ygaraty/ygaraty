@@ -140,3 +140,44 @@ test('failed replies are marked and left out of the history', async () => {
   assert.deepEqual(last.messages, [{role: 'user', content: 'Again'}]);
   assert.equal(b.elements.send.disabled, false);
 });
+
+test('markdown and inline/display LaTeX render cleanly without corrupting code or prices', async () => {
+  const katexCalls = [];
+  const dom = {};
+  const ctx = {
+    window: {
+      katex: {
+        renderToString(expr, opts) {
+          katexCalls.push({expr, displayMode: opts.displayMode});
+          return `<katex data-display="${opts.displayMode}">${expr}</katex>`;
+        },
+      },
+    },
+    document: {
+      body: {},
+      getElementById: id => dom[id] || (dom[id] = new Node(id)),
+      createElement: () => { const n = new Node(); n.innerHTML = ''; return n; },
+      execCommand: () => true,
+    },
+    localStorage: {getItem: () => '[]', setItem: () => {}},
+    navigator: {clipboard: {writeText: async () => {}}},
+    performance: {now: () => 1000},
+    location: {hash: '#key=k', origin: 'https://ai.example.com', pathname: '/chat', search: ''},
+    history: {replaceState: () => {}},
+    crypto: {randomUUID}, URLSearchParams, AbortController, AbortSignal, TextDecoder,
+    setTimeout: () => 1, clearTimeout: () => {},
+    fetch: async () => Response.json({state: 'ready', data: [{id: 'qwen4'}]}),
+  };
+  dom.answer = new Node('answer');
+  dom.answer.addEventListener = () => {};
+  const html = runInNewContext(
+    source + '\n;renderRich("Cost is $100. Inline $E = mc^2$ and \\\\(a+b\\\\).\\n\\n$$\\\\sum_{i=1}^n i$$\\n\\n```py\\nx = $not_math$\\n```")',
+    ctx,
+  );
+  assert.match(html, /Cost is \$100\./);
+  assert.match(html, /<katex data-display="false">E = mc\^2<\/katex>/);
+  assert.match(html, /<katex data-display="false">a\+b<\/katex>/);
+  assert.match(html, /<katex data-display="true">\\sum_\{i=1\}\^n i<\/katex>/);
+  assert.match(html, /<pre><code>x = \$not_math\$<\/code><\/pre>/);
+  assert.equal(katexCalls.length, 3);
+});

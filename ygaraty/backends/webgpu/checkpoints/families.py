@@ -1388,7 +1388,17 @@ def check_loop_splits(splits, loop):
     return [f"boundary {c} splits the loop core {start}-{end - 1}: it must stay on one worker" for c in splits if start < c < end]
 
 
+class Qwen4(Family):
+    """Keep the new architecture separate from the Qwen3.5 DeltaNet path."""
+
+    def check(self, config, header):
+        return [finding("error", "Qwen4 uses native WebGPU contributors: "
+                        "run 'ygaraty launch qwen4-35B-A3B'. Browser launch "
+                        "bundles are not supported for this family yet.")]
+
+
 FAMILIES = {
+    "qwen4": Qwen4("qwen4", None),
     "qwen35": Qwen35("qwen35", "qwen35_gpu.mjs"),
     "dense": Dense("dense", "dense_gpu.mjs"),
     "kolibri1": Kolibri("kolibri1", "kolibri_gpu.mjs"),
@@ -1402,6 +1412,11 @@ def detect(config, header=None):
     """The family that runs this checkpoint (by its config, and its GGUF architecture when given)."""
     arch = header.architecture() if header is not None else None
     text = config.get("text_config", config)
+    if arch == "qwen4exp" or any(
+        str(document.get("model_type", "")).startswith("qwen4")
+        for document in (config, text)
+    ):
+        return FAMILIES["qwen4"]
     if arch == "inkling2_loop" or config.get("model_type") == "inkling2_loop":
         return FAMILIES["inkling2"]
     if (
@@ -1438,6 +1453,11 @@ def load_model(gguf, config_path, *, tensor_only=False):
     `validate_webgpu()`)."""
     config = json.loads(Path(config_path).read_text())
     name = detect(config).name
+    if name == "qwen4":
+        raise ValueError(
+            "Qwen4 uses native WebGPU contributors ('ygaraty launch qwen4-35B-A3B'), "
+            "not the browser launch bundle loader."
+        )
     if name == "inkling2":
         raise ValueError(
             "inkling2 stages are prepared from GGUF headers (preparation.prepare_inkling2_session); its loader and "
