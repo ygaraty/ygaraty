@@ -1,7 +1,9 @@
 // Auto-generated from gguf_iq_tables.mjs (bit-exact against libggml-base)
 #pragma once
+#ifdef __METAL_VERSION__
 #include <metal_stdlib>
 using namespace metal;
+#endif
 
 constant uint32_t IQ3_S_LUT[512] = {
   0x01010101u, 0x01010103u, 0x01010105u, 0x0101010bu, 0x0101010fu, 0x01010301u, 0x01010303u, 0x01010305u,

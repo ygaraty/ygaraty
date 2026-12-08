@@ -23,6 +23,8 @@ interface Config {
   metalMoeShaderDir?: string | null;
   metalStageLibrary?: string | null;
   metalStageShaderDir?: string | null;
+  vulkanStageLibrary?: string | null;
+  vulkanStageSpvDir?: string | null;
   gpuBudgetMiB?: number | null;
   nativeLibrary: string;
   cpuExpertLibrary?: string;
@@ -86,19 +88,22 @@ let verifyHeadStart = 0;
 try {
   const useMetalStage = Deno.build.os === "darwin" &&
     Boolean(config.metalStageLibrary && config.metalStageShaderDir);
+  const useVulkanStage = Deno.build.os === "linux" &&
+    Boolean(config.vulkanStageLibrary && config.vulkanStageSpvDir);
+  const useNativeStage = useMetalStage || useVulkanStage;
   const joined = await (await request(
     "/qwen4/join",
     new TextEncoder().encode(JSON.stringify({
       identity: config.identity,
       executor: "c-wgpu",
       slot: config.slot,
-      decodeBatch: useMetalStage ? 1 : 4,
-      prefixFork: !useMetalStage,
+      decodeBatch: useNativeStage ? 1 : 4,
+      prefixFork: !useNativeStage,
       activationBatch: true,
-      activationBatchMax: useMetalStage ? 8 : 32,
+      activationBatchMax: useNativeStage ? 8 : 32,
       mtpVerify: true,
       mtpHead: Boolean(config.mtpManifest || dflashDir),
-      prefillBatch: useMetalStage
+      prefillBatch: useNativeStage
         ? 8
         : (config.slot === 0 && config.cpuExpertLibrary && Deno.build.os === "linux" ? 32 : 1),
     })),
@@ -109,23 +114,24 @@ try {
     joined.identity !== config.identity ||
     !Number.isInteger(joined.first) || !Number.isInteger(joined.last)
   ) throw Error("Invalid assignment");
-  if (useMetalStage) {
+  if (useNativeStage) {
     metalStage = new Qwen4MetalStage(
-      config.metalStageLibrary!,
-      config.metalStageShaderDir!,
+      useVulkanStage ? config.vulkanStageLibrary! : config.metalStageLibrary!,
+      useVulkanStage ? config.vulkanStageSpvDir! : config.metalStageShaderDir!,
       config.manifest,
       joined.first,
       joined.last,
       joined.context,
-      config.mtpManifest,
-      dflashDir,
+      useVulkanStage ? null : config.mtpManifest,
+      useVulkanStage ? null : dflashDir,
+      useVulkanStage ? "vulkan" : "metal",
     );
     await (await request("/qwen4/ready", new Uint8Array())).arrayBuffer();
     console.log(
       JSON.stringify({
         ready: true,
-        executor: "metal-native",
-        routedExperts: "metal-resident",
+        executor: useVulkanStage ? "vulkan-native" : "metal-native",
+        routedExperts: useVulkanStage ? "vulkan-resident" : "metal-resident",
         mtpHead: metalStage.hasMtp || metalStage.hasDflash,
         drafter: metalStage.hasDflash ? "metal-dflash2" : (metalStage.hasMtp ? "metal-mtp" : "none"),
         slot: config.slot,

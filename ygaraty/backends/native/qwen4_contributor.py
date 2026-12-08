@@ -141,6 +141,14 @@ def main(argv=None):
         metal_stage_env = os.getenv("YGARATY_QWEN4_METAL_STAGE")
         metal_stage_lib = Path(metal_stage_env).resolve() if metal_stage_env else None
         metal_shader_dir = Path(__file__).resolve().parent
+        vulkan_stage_env = os.getenv("YGARATY_QWEN4_VULKAN_STAGE")
+        vulkan_stage_lib = Path(vulkan_stage_env).resolve() if vulkan_stage_env else None
+        vulkan_spv_env = os.getenv("YGARATY_QWEN4_VULKAN_SPV_DIR")
+        vulkan_spv_dir = (
+            Path(vulkan_spv_env).resolve()
+            if vulkan_spv_env
+            else (vulkan_stage_lib.parent / "spv" if vulkan_stage_lib else None)
+        )
         gpu_budget_mib = int(os.getenv("YGARATY_GPU_BUDGET_MIB", "0") or "0")
         config = root / "contributor.json"
         config.write_text(
@@ -157,6 +165,8 @@ def main(argv=None):
                     metalMoeShaderDir=str(metal_shader_dir) if metal_moe_lib else None,
                     metalStageLibrary=str(metal_stage_lib) if metal_stage_lib else None,
                     metalStageShaderDir=str(metal_shader_dir) if metal_stage_lib else None,
+                    vulkanStageLibrary=str(vulkan_stage_lib) if vulkan_stage_lib else None,
+                    vulkanStageSpvDir=str(vulkan_spv_dir) if vulkan_stage_lib else None,
                     gpuBudgetMiB=gpu_budget_mib if gpu_budget_mib > 0 else None,
                     cpuExpertLayerBatch=args.cpu_expert_layer_batch,
                     cpuExpertThreads=args.cpu_expert_threads or 4,
@@ -185,6 +195,8 @@ def main(argv=None):
             libraries.append(metal_moe_lib)
         if metal_stage_lib:
             libraries.append(metal_stage_lib)
+        if vulkan_stage_lib:
+            libraries.append(vulkan_stage_lib)
         command = [
             deno,
             "run",

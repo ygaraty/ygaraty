@@ -64,6 +64,38 @@ const SYMBOLS = {
   },
 };
 
+const VULKAN_SYMBOLS = {
+  qwen4_vulkan_stage_create: {
+    parameters: ["buffer", "buffer", "u32", "u32", "u32", "u32"] as const,
+    result: "pointer" as const,
+  },
+  qwen4_vulkan_stage_forward: {
+    parameters: [
+      "pointer",
+      "buffer",
+      "buffer",
+      "u32",
+      "buffer",
+      "buffer",
+      "buffer",
+      "i32",
+    ] as const,
+    result: "i32" as const,
+  },
+  qwen4_vulkan_stage_commit_verify: {
+    parameters: ["pointer", "u32"] as const,
+    result: "i32" as const,
+  },
+  qwen4_vulkan_stage_reset: {
+    parameters: ["pointer"] as const,
+    result: "void" as const,
+  },
+  qwen4_vulkan_stage_destroy: {
+    parameters: ["pointer"] as const,
+    result: "void" as const,
+  },
+};
+
 function cstr(s: string): Uint8Array<ArrayBuffer> {
   const b = new TextEncoder().encode(s);
   const out = new Uint8Array(b.length + 1);
@@ -72,7 +104,9 @@ function cstr(s: string): Uint8Array<ArrayBuffer> {
 }
 
 export class Qwen4MetalStage {
-  private lib: Deno.DynamicLibrary<typeof SYMBOLS>;
+  private lib: Deno.DynamicLibrary<typeof SYMBOLS> | null = null;
+  private vkLib: Deno.DynamicLibrary<typeof VULKAN_SYMBOLS> | null = null;
+  readonly backend: "metal" | "vulkan";
   private handle: Deno.PointerValue;
   private files: Deno.FsFile[] = [];
   readonly manifest: any;
@@ -102,7 +136,9 @@ export class Qwen4MetalStage {
     context: number,
     mtpManifestPath?: string | null,
     dflashDir?: string | null,
+    backend: "metal" | "vulkan" = "metal",
   ) {
+    this.backend = backend;
     this.manifest = JSON.parse(Deno.readTextFileSync(manifestPath));
     this.manifest.config.context = context;
     this.first = first;
@@ -140,36 +176,51 @@ export class Qwen4MetalStage {
       this.ple = null;
     }
 
-    this.lib = Deno.dlopen(libPath, SYMBOLS);
-    this.handle = this.lib.symbols.qwen4_metal_stage_create(
-      cstr(shaderDir),
-      cstr(manifestPath),
-      first,
-      last,
-      context,
-      8,
-    );
-    if (!this.handle) throw Error("qwen4_metal_stage_create failed");
-
-    if (dflashDir && last === this.totalLayers) {
-      const rc = this.lib.symbols.qwen4_metal_dflash_load(
-        this.handle,
-        cstr(dflashDir),
+    if (backend === "vulkan") {
+      this.vkLib = Deno.dlopen(libPath, VULKAN_SYMBOLS);
+      this.handle = this.vkLib.symbols.qwen4_vulkan_stage_create(
+        cstr(shaderDir),
+        cstr(manifestPath),
+        first,
+        last,
+        context,
+        8,
       );
-      if (rc !== 0) throw Error(`qwen4_metal_dflash_load failed (${rc})`);
-      this.hasDflash = true;
+      if (!this.handle) throw Error("qwen4_vulkan_stage_create failed");
       this.hasMtp = false;
-    } else if (mtpManifestPath && last === this.totalLayers) {
-      const rc = this.lib.symbols.qwen4_metal_mtp_load(
-        this.handle,
-        cstr(mtpManifestPath),
-      );
-      if (rc !== 0) throw Error(`qwen4_metal_mtp_load failed (${rc})`);
-      this.hasMtp = true;
       this.hasDflash = false;
     } else {
-      this.hasMtp = false;
-      this.hasDflash = false;
+      this.lib = Deno.dlopen(libPath, SYMBOLS);
+      this.handle = this.lib.symbols.qwen4_metal_stage_create(
+        cstr(shaderDir),
+        cstr(manifestPath),
+        first,
+        last,
+        context,
+        8,
+      );
+      if (!this.handle) throw Error("qwen4_metal_stage_create failed");
+
+      if (dflashDir && last === this.totalLayers) {
+        const rc = this.lib.symbols.qwen4_metal_dflash_load(
+          this.handle,
+          cstr(dflashDir),
+        );
+        if (rc !== 0) throw Error(`qwen4_metal_dflash_load failed (${rc})`);
+        this.hasDflash = true;
+        this.hasMtp = false;
+      } else if (mtpManifestPath && last === this.totalLayers) {
+        const rc = this.lib.symbols.qwen4_metal_mtp_load(
+          this.handle,
+          cstr(mtpManifestPath),
+        );
+        if (rc !== 0) throw Error(`qwen4_metal_mtp_load failed (${rc})`);
+        this.hasMtp = true;
+        this.hasDflash = false;
+      } else {
+        this.hasMtp = false;
+        this.hasDflash = false;
+      }
     }
   }
 
@@ -190,17 +241,28 @@ export class Qwen4MetalStage {
     wantHidden: boolean,
     captureSnaps: boolean,
   ) {
-    const rc = this.lib.symbols.qwen4_metal_stage_forward(
-      this.handle,
-      this.tokIn,
-      pleBuf,
-      count,
-      hidInBuf,
-      wantTokens ? this.tokOut : null,
-      wantHidden ? this.hidOut : null,
-      captureSnaps ? 1 : 0,
-    );
-    if (rc !== 0) throw Error(`qwen4_metal_stage_forward failed (${rc})`);
+    const rc = this.vkLib
+      ? this.vkLib.symbols.qwen4_vulkan_stage_forward(
+        this.handle,
+        this.tokIn,
+        pleBuf,
+        count,
+        hidInBuf,
+        wantTokens ? this.tokOut : null,
+        wantHidden ? this.hidOut : null,
+        captureSnaps ? 1 : 0,
+      )
+      : this.lib!.symbols.qwen4_metal_stage_forward(
+        this.handle,
+        this.tokIn,
+        pleBuf,
+        count,
+        hidInBuf,
+        wantTokens ? this.tokOut : null,
+        wantHidden ? this.hidOut : null,
+        captureSnaps ? 1 : 0,
+      );
+    if (rc !== 0) throw Error(`qwen4_${this.backend}_stage_forward failed (${rc})`);
     this.position += count;
     if (captureSnaps) this.lastVerifyCount = count;
   }
@@ -289,13 +351,15 @@ export class Qwen4MetalStage {
   }
 
   commitVerify(accepted: number): void {
-    const rc = this.lib.symbols.qwen4_metal_stage_commit_verify(this.handle, accepted);
-    if (rc !== 0) throw Error(`qwen4_metal_stage_commit_verify failed (${rc})`);
+    const rc = this.vkLib
+      ? this.vkLib.symbols.qwen4_vulkan_stage_commit_verify(this.handle, accepted)
+      : this.lib!.symbols.qwen4_metal_stage_commit_verify(this.handle, accepted);
+    if (rc !== 0) throw Error(`qwen4_${this.backend}_stage_commit_verify failed (${rc})`);
     this.position -= (this.lastVerifyCount - accepted);
   }
 
   mtpStep(token: number, hSlot: number, select: boolean): number {
-    const rc = this.lib.symbols.qwen4_metal_mtp_step(
+    const rc = this.lib!.symbols.qwen4_metal_mtp_step(
       this.handle,
       token,
       null,
@@ -311,12 +375,12 @@ export class Qwen4MetalStage {
 
   dflashCommitContext(count: number, pos0: number): void {
     if (!this.hasDflash) return;
-    const rc = this.lib.symbols.qwen4_metal_dflash_commit_context(this.handle, count, pos0);
+    const rc = this.lib!.symbols.qwen4_metal_dflash_commit_context(this.handle, count, pos0);
     if (rc !== 0) throw Error(`qwen4_metal_dflash_commit_context failed (${rc})`);
   }
 
   dflashDraft(verifiedToken: number, pos: number, K: number): Uint32Array {
-    const rc = this.lib.symbols.qwen4_metal_dflash_draft(
+    const rc = this.lib!.symbols.qwen4_metal_dflash_draft(
       this.handle,
       verifiedToken,
       pos,
@@ -328,7 +392,8 @@ export class Qwen4MetalStage {
   }
 
   reset(): void {
-    this.lib.symbols.qwen4_metal_stage_reset(this.handle);
+    if (this.vkLib) this.vkLib.symbols.qwen4_vulkan_stage_reset(this.handle);
+    else this.lib!.symbols.qwen4_metal_stage_reset(this.handle);
     this.ple?.reset();
     this.position = 0;
     this.mtpPosition = 0;
@@ -336,10 +401,12 @@ export class Qwen4MetalStage {
 
   close(): void {
     if (this.handle) {
-      this.lib.symbols.qwen4_metal_stage_destroy(this.handle);
+      if (this.vkLib) this.vkLib.symbols.qwen4_vulkan_stage_destroy(this.handle);
+      else this.lib!.symbols.qwen4_metal_stage_destroy(this.handle);
       this.handle = null;
     }
-    this.lib.close();
+    this.vkLib?.close();
+    this.lib?.close();
     for (const f of this.files) f.close();
     this.files = [];
   }

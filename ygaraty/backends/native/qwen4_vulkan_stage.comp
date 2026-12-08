@@ -1,0 +1,1141 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8Ptr { uint8_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8Ptr { int8_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Ptr { uint16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Ptr { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Ptr { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F32V4Ptr { vec4 v[]; };
+
+float load_half(uint64_t addr) {
+    U8Ptr p = U8Ptr(addr);
+    uint bits = uint(p.v[0]) | (uint(p.v[1]) << 8);
+    return unpackHalf2x16(bits).x;
+}
+uint rd_u16(uint64_t addr) {
+    U8Ptr p = U8Ptr(addr);
+    return uint(p.v[0]) | (uint(p.v[1]) << 8);
+}
+uint rd_u32(uint64_t addr) {
+    U8Ptr p = U8Ptr(addr);
+    return uint(p.v[0]) | (uint(p.v[1]) << 8) | (uint(p.v[2]) << 16) | (uint(p.v[3]) << 24);
+}
+float bf16_f32(uint16_t h) { return uintBitsToFloat(uint(h) << 16); }
+float sigf(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+const int IQ4_NL_LUT[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+);
+
+// LUT offsets (in uint32 elements) inside the 24 KiB IQ LUT buffer:
+// IQ3_S: 0 (512), IQ3_XXS: 512 (256), IQ2_S: 768 (1024), IQ2_XS: 1792 (512), IQ2_XXS: 2304 (256), IQ1_M: 2560 (2048)
+const uint LUT_OFF_IQ3_S   = 0u;
+const uint LUT_OFF_IQ3_XXS = 512u;
+const uint LUT_OFF_IQ2_S   = 768u;
+const uint LUT_OFF_IQ2_XS  = 2816u;
+const uint LUT_OFF_IQ2_XXS = 3840u;
+const uint LUT_OFF_IQ1_M   = 4352u;
+
+const uint8_t KSIGNS_IQ[128] = uint8_t[128](
+    uint8_t(0), uint8_t(129), uint8_t(130), uint8_t(3), uint8_t(132), uint8_t(5), uint8_t(6), uint8_t(135),
+    uint8_t(136), uint8_t(9), uint8_t(10), uint8_t(139), uint8_t(12), uint8_t(141), uint8_t(142), uint8_t(15),
+    uint8_t(144), uint8_t(17), uint8_t(18), uint8_t(147), uint8_t(20), uint8_t(149), uint8_t(150), uint8_t(23),
+    uint8_t(24), uint8_t(153), uint8_t(154), uint8_t(27), uint8_t(156), uint8_t(29), uint8_t(30), uint8_t(159),
+    uint8_t(160), uint8_t(33), uint8_t(34), uint8_t(163), uint8_t(36), uint8_t(165), uint8_t(166), uint8_t(39),
+    uint8_t(40), uint8_t(169), uint8_t(170), uint8_t(43), uint8_t(172), uint8_t(45), uint8_t(46), uint8_t(175),
+    uint8_t(48), uint8_t(177), uint8_t(178), uint8_t(51), uint8_t(180), uint8_t(53), uint8_t(54), uint8_t(183),
+    uint8_t(184), uint8_t(57), uint8_t(58), uint8_t(187), uint8_t(60), uint8_t(189), uint8_t(190), uint8_t(63),
+    uint8_t(192), uint8_t(65), uint8_t(66), uint8_t(195), uint8_t(68), uint8_t(197), uint8_t(198), uint8_t(71),
+    uint8_t(72), uint8_t(201), uint8_t(202), uint8_t(75), uint8_t(204), uint8_t(77), uint8_t(78), uint8_t(207),
+    uint8_t(80), uint8_t(209), uint8_t(210), uint8_t(83), uint8_t(212), uint8_t(85), uint8_t(86), uint8_t(215),
+    uint8_t(216), uint8_t(89), uint8_t(90), uint8_t(219), uint8_t(92), uint8_t(221), uint8_t(222), uint8_t(95),
+    uint8_t(96), uint8_t(225), uint8_t(226), uint8_t(99), uint8_t(228), uint8_t(101), uint8_t(102), uint8_t(231),
+    uint8_t(232), uint8_t(105), uint8_t(106), uint8_t(235), uint8_t(108), uint8_t(237), uint8_t(238), uint8_t(111),
+    uint8_t(240), uint8_t(113), uint8_t(114), uint8_t(243), uint8_t(116), uint8_t(245), uint8_t(246), uint8_t(119),
+    uint8_t(120), uint8_t(249), uint8_t(250), uint8_t(123), uint8_t(252), uint8_t(125), uint8_t(126), uint8_t(255)
+);
+
+float dot_u4_signed(uint gword, uint signs, uint shift, uint64_t xAddr) {
+    vec4 xv = F32V4Ptr(xAddr).v[0];
+    uint sm = signs >> shift;
+    vec4 wv = vec4(
+        float(gword & 255u) * (((sm & 1u) != 0u) ? -1.0 : 1.0),
+        float((gword >> 8u) & 255u) * (((sm & 2u) != 0u) ? -1.0 : 1.0),
+        float((gword >> 16u) & 255u) * (((sm & 4u) != 0u) ? -1.0 : 1.0),
+        float((gword >> 24u) & 255u) * (((sm & 8u) != 0u) ? -1.0 : 1.0)
+    );
+    return dot(wv, xv);
+}
+
+float dot_sub_Q4_K(uint64_t b, uint sub, uint64_t xAddr) {
+    U8Ptr bp = U8Ptr(b);
+    F32Ptr xp = F32Ptr(xAddr);
+    float d = load_half(b);
+    float dm = load_half(b + 2);
+    uint s_i, m_i;
+    if (sub < 4u) {
+        s_i = uint(bp.v[4u + sub]) & 63u;
+        m_i = uint(bp.v[8u + sub]) & 63u;
+    } else {
+        uint k = sub - 4u;
+        s_i = (uint(bp.v[12u + k]) & 15u) | ((uint(bp.v[4u + k]) >> 6u) << 4u);
+        m_i = (uint(bp.v[12u + k]) >> 4u) | ((uint(bp.v[8u + k]) >> 6u) << 4u);
+    }
+    float ds = d * float(s_i);
+    float dmin = dm * float(m_i);
+    uint qOff = 16u + (sub >> 1u) * 32u;
+    uint sh = (sub & 1u) * 4u;
+    float s = 0.0, xsum = 0.0;
+    for (uint i = 0u; i < 32u; i++) {
+        float xv = xp.v[i];
+        s += float((uint(bp.v[qOff + i]) >> sh) & 15u) * xv;
+        xsum += xv;
+    }
+    return ds * s - dmin * xsum;
+}
+
+float dot_sub_IQ3_S(uint64_t b, uint sub, uint64_t xAddr, uint64_t lutAddr) {
+    U8Ptr bp = U8Ptr(b);
+    U32Ptr lut = U32Ptr(lutAddr);
+    float d = load_half(b);
+    uint scByte = uint(bp.v[106u + (sub >> 1u)]);
+    float dl = d * float(1u + 2u * (((sub & 1u) != 0u) ? (scByte >> 4u) : (scByte & 15u)));
+    uint qh = uint(bp.v[66u + sub]);
+    float acc = 0.0;
+    for (uint l = 0u; l < 4u; l++) {
+        uint idx0 = uint(bp.v[2u + sub * 8u + l * 2u]) | (((qh >> (l * 2u)) & 1u) << 8u);
+        uint idx1 = uint(bp.v[2u + sub * 8u + l * 2u + 1u]) | (((qh >> (l * 2u + 1u)) & 1u) << 8u);
+        uint signs = uint(bp.v[74u + sub * 4u + l]);
+        acc += dot_u4_signed(lut.v[LUT_OFF_IQ3_S + idx0], signs, 0u, xAddr + uint64_t(l * 32u));
+        acc += dot_u4_signed(lut.v[LUT_OFF_IQ3_S + idx1], signs, 4u, xAddr + uint64_t(l * 32u + 16u));
+    }
+    return dl * acc;
+}
+
+float dot_sub_IQ3_XXS(uint64_t b, uint sub, uint64_t xAddr, uint64_t lutAddr) {
+    U8Ptr bp = U8Ptr(b);
+    U32Ptr lut = U32Ptr(lutAddr);
+    float d = load_half(b);
+    uint aux = rd_u32(b + 66u + sub * 4u);
+    float dl = d * (0.5 + float(aux >> 28u)) * 0.5;
+    float acc = 0.0;
+    for (uint l = 0u; l < 4u; l++) {
+        uint idx0 = uint(bp.v[2u + sub * 8u + l * 2u]);
+        uint idx1 = uint(bp.v[2u + sub * 8u + l * 2u + 1u]);
+        uint signs = uint(KSIGNS_IQ[(aux >> (7u * l)) & 127u]);
+        acc += dot_u4_signed(lut.v[LUT_OFF_IQ3_XXS + idx0], signs, 0u, xAddr + uint64_t(l * 32u));
+        acc += dot_u4_signed(lut.v[LUT_OFF_IQ3_XXS + idx1], signs, 4u, xAddr + uint64_t(l * 32u + 16u));
+    }
+    return dl * acc;
+}
+
+float dot_sub_IQ2_S_exact(uint64_t b, uint sub, uint64_t xAddr, uint64_t lutAddr) {
+    U8Ptr bp = U8Ptr(b);
+    U32Ptr lut = U32Ptr(lutAddr);
+    F32Ptr xp = F32Ptr(xAddr);
+    float d = load_half(b);
+    uint sc = uint(bp.v[74u + sub]);
+    float dl0 = d * (0.5 + float(sc & 15u)) * 0.25;
+    float dl1 = d * (0.5 + float(sc >> 4u)) * 0.25;
+    uint qh = uint(bp.v[66u + sub]);
+    uint qOff = 2u + sub * 4u;
+    uint sOff = 34u + sub * 4u;
+    float a0 = 0.0, a1 = 0.0;
+    for (uint l = 0u; l < 4u; l++) {
+        uint idx = uint(bp.v[qOff + l]) | (((qh >> (l * 2u)) & 3u) << 8u);
+        uint lo = lut.v[LUT_OFF_IQ2_S + idx * 2u];
+        uint hi = lut.v[LUT_OFF_IQ2_S + idx * 2u + 1u];
+        uint s = uint(bp.v[sOff + l]);
+        float s0 = dot_u4_signed(lo, s, 0u, xAddr + uint64_t(l * 32u))
+                 + dot_u4_signed(hi, s, 4u, xAddr + uint64_t(l * 32u + 16u));
+        if (l < 2u) a0 += s0; else a1 += s0;
+    }
+    return dl0 * a0 + dl1 * a1;
+}
+
+float dot_sub_IQ2_XS(uint64_t b, uint sub, uint64_t xAddr, uint64_t lutAddr) {
+    U8Ptr bp = U8Ptr(b);
+    U32Ptr lut = U32Ptr(lutAddr);
+    float d = load_half(b);
+    uint sc = uint(bp.v[66u + sub]);
+    float dl0 = d * (0.5 + float(sc & 15u)) * 0.25;
+    float dl1 = d * (0.5 + float(sc >> 4u)) * 0.25;
+    float a0 = 0.0, a1 = 0.0;
+    for (uint l = 0u; l < 4u; l++) {
+        uint qs = rd_u16(b + 2u + (sub * 4u + l) * 2u);
+        uint idx = qs & 511u;
+        uint s = uint(KSIGNS_IQ[qs >> 9u]);
+        uint lo = lut.v[LUT_OFF_IQ2_XS + idx * 2u];
+        uint hi = lut.v[LUT_OFF_IQ2_XS + idx * 2u + 1u];
+        float s0 = dot_u4_signed(lo, s, 0u, xAddr + uint64_t(l * 32u))
+                 + dot_u4_signed(hi, s, 4u, xAddr + uint64_t(l * 32u + 16u));
+        if (l < 2u) a0 += s0; else a1 += s0;
+    }
+    return dl0 * a0 + dl1 * a1;
+}
+
+float dot_sub_IQ2_XXS(uint64_t b, uint sub, uint64_t xAddr, uint64_t lutAddr) {
+    U8Ptr bp = U8Ptr(b);
+    U32Ptr lut = U32Ptr(lutAddr);
+    float d = load_half(b);
+    uint aux = rd_u32(b + 2u + sub * 8u + 4u);
+    float dl = d * (0.5 + float(aux >> 28u)) * 0.25;
+    float acc = 0.0;
+    for (uint l = 0u; l < 4u; l++) {
+        uint idx = uint(bp.v[2u + sub * 8u + l]);
+        uint s = uint(KSIGNS_IQ[(aux >> (7u * l)) & 127u]);
+        uint lo = lut.v[LUT_OFF_IQ2_XXS + idx * 2u];
+        uint hi = lut.v[LUT_OFF_IQ2_XXS + idx * 2u + 1u];
+        acc += dot_u4_signed(lo, s, 0u, xAddr + uint64_t(l * 32u))
+             + dot_u4_signed(hi, s, 4u, xAddr + uint64_t(l * 32u + 16u));
+    }
+    return dl * acc;
+}
+
+float dot_sub_IQ1_M(uint64_t b, uint sub, uint64_t xAddr, uint64_t lutAddr) {
+    U8Ptr bp = U8Ptr(b);
+    U32Ptr lut = U32Ptr(lutAddr);
+    F32Ptr xp = F32Ptr(xAddr);
+    uint sc0 = rd_u16(b + 48u), sc1 = rd_u16(b + 50u), sc2 = rd_u16(b + 52u), sc3 = rd_u16(b + 54u);
+    uint dbits = ((sc0 >> 12u) & 15u) | (((sc1 >> 12u) & 15u) << 4u) | (((sc2 >> 12u) & 15u) << 8u) | (((sc3 >> 12u) & 15u) << 12u);
+    float d = unpackHalf2x16(dbits).x;
+    uint scw = rd_u16(b + 48u + (sub >> 1u) * 2u);
+    uint sc6 = ((sub & 1u) != 0u) ? ((scw >> 6u) & 63u) : (scw & 63u);
+    float dl0 = d * float(2u * (sc6 & 7u) + 1u);
+    float dl1 = d * float(2u * ((sc6 >> 3u) & 7u) + 1u);
+    uint qh = uint(bp.v[32u + sub * 2u]) | (uint(bp.v[33u + sub * 2u]) << 8u);
+    float a0 = 0.0, a1 = 0.0;
+    for (uint l = 0u; l < 4u; l++) {
+        uint idx = uint(bp.v[sub * 4u + l]) | (((qh >> (l * 4u)) & 7u) << 8u);
+        float delta = (((qh >> (l * 4u + 3u)) & 1u) != 0u) ? -0.125 : 0.125;
+        uint lo = lut.v[LUT_OFF_IQ1_M + idx * 2u];
+        uint hi = lut.v[LUT_OFF_IQ1_M + idx * 2u + 1u];
+        float s0 = 0.0;
+        for (uint i = 0u; i < 4u; i++) {
+            float w0 = float(int(bitfieldExtract(int(lo), int(i * 8u), 8))) + delta;
+            float w1 = float(int(bitfieldExtract(int(hi), int(i * 8u), 8))) + delta;
+            s0 += w0 * xp.v[l * 8u + i] + w1 * xp.v[l * 8u + 4u + i];
+        }
+        if (l < 2u) a0 += s0; else a1 += s0;
+    }
+    return dl0 * a0 + dl1 * a1;
+}
+
+float dot_sub_IQ1_S(uint64_t b, uint sub, uint64_t xAddr, uint64_t lutAddr) {
+    U8Ptr bp = U8Ptr(b);
+    U32Ptr lut = U32Ptr(lutAddr);
+    F32Ptr xp = F32Ptr(xAddr);
+    float d = load_half(b);
+    uint qh = rd_u16(b + 34u + sub * 2u);
+    float dl = d * float(2u * ((qh >> 12u) & 7u) + 1u);
+    float delta = (((qh >> 15u) & 1u) != 0u) ? -0.125 : 0.125;
+    float acc = 0.0;
+    for (uint l = 0u; l < 4u; l++) {
+        uint idx = uint(bp.v[2u + sub * 4u + l]) | (((qh >> (l * 3u)) & 7u) << 8u);
+        uint lo = lut.v[LUT_OFF_IQ1_M + idx * 2u];
+        uint hi = lut.v[LUT_OFF_IQ1_M + idx * 2u + 1u];
+        for (uint i = 0u; i < 4u; i++) {
+            float w0 = float(int(bitfieldExtract(int(lo), int(i * 8u), 8))) + delta;
+            float w1 = float(int(bitfieldExtract(int(hi), int(i * 8u), 8))) + delta;
+            acc += w0 * xp.v[l * 8u + i] + w1 * xp.v[l * 8u + 4u + i];
+        }
+    }
+    return dl * acc;
+}
+
+// ---- DENSE GEMV KERNELS ----
+#if defined(SHADER_gemv_IQ4_XS) || defined(SHADER_gemv_Q4_K) || defined(SHADER_gemv_Q5_K) || \
+    defined(SHADER_gemv_Q6_K) || defined(SHADER_gemv_Q8_0) || defined(SHADER_gemv_Q4_0) || \
+    defined(SHADER_gemv_BF16) || defined(SHADER_gemv_F32) || defined(SHADER_gemv_IQ4_XS_2) || \
+    defined(SHADER_gemv_Q5_K_2) || defined(SHADER_gemv_IQ4_XS_4) || defined(SHADER_gemv_Q5_K_4)
+layout(local_size_x = 32, local_size_y = 4) in;
+layout(push_constant) uniform PC {
+    uint64_t W, x, y;
+    uint rows, cols, rowBytes, tokens, rowOffset, yStride;
+} pc;
+#define Y_OUT(t, r) F32Ptr(pc.y).v[uint(t) * (pc.yStride != 0u ? pc.yStride : pc.rows) + (r)]
+#endif
+
+#ifdef SHADER_gemv_IQ4_XS
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    if (row >= pc.rows) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    uint64_t wr = pc.W + uint64_t(row + pc.rowOffset) * uint64_t(pc.rowBytes);
+    uint64_t xt = pc.x + uint64_t(t) * uint64_t(pc.cols) * 4UL;
+    uint nSub = pc.cols >> 5u;
+    float acc = 0.0;
+    for (uint it = lane; it < nSub; it += 32u) {
+        uint sb = it >> 3u, sub = it & 7u;
+        uint64_t b = wr + uint64_t(sb) * 136UL;
+        U8Ptr bp = U8Ptr(b);
+        float d = load_half(b);
+        uint hi = uint(bp.v[2]) | (uint(bp.v[3]) << 8u);
+        uint sc = ((uint(bp.v[4u + (sub >> 1u)]) >> ((sub & 1u) * 4u)) & 15u) | (((hi >> (sub * 2u)) & 3u) << 4u);
+        float scale = d * (float(sc) - 32.0);
+        uint qBase = 8u + sub * 16u;
+        F32V4Ptr xs = F32V4Ptr(xt + uint64_t(it * 32u) * 4UL);
+        float sAcc = 0.0;
+        for (uint i = 0u; i < 4u; i++) {
+            uint q0 = uint(bp.v[qBase + i*4u]), q1 = uint(bp.v[qBase + i*4u + 1u]), q2 = uint(bp.v[qBase + i*4u + 2u]), q3 = uint(bp.v[qBase + i*4u + 3u]);
+            vec4 lo = vec4(IQ4_NL_LUT[q0 & 15u], IQ4_NL_LUT[q1 & 15u], IQ4_NL_LUT[q2 & 15u], IQ4_NL_LUT[q3 & 15u]);
+            vec4 h4 = vec4(IQ4_NL_LUT[q0 >> 4u], IQ4_NL_LUT[q1 >> 4u], IQ4_NL_LUT[q2 >> 4u], IQ4_NL_LUT[q3 >> 4u]);
+            sAcc += dot(lo, xs.v[i]) + dot(h4, xs.v[4u + i]);
+        }
+        acc += scale * sAcc;
+    }
+    float sum = subgroupAdd(acc);
+    if (lane == 0u) Y_OUT(t, row) = sum;
+}
+#endif
+
+#ifdef SHADER_gemv_IQ4_XS_2
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    if (row >= pc.rows) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint64_t wr = pc.W + uint64_t(row + pc.rowOffset) * uint64_t(pc.rowBytes);
+    uint64_t x0 = pc.x, x1 = pc.x + uint64_t(pc.cols) * 4UL;
+    uint nSub = pc.cols >> 5u;
+    float acc0 = 0.0, acc1 = 0.0;
+    for (uint it = lane; it < nSub; it += 32u) {
+        uint sb = it >> 3u, sub = it & 7u;
+        uint64_t b = wr + uint64_t(sb) * 136UL;
+        U8Ptr bp = U8Ptr(b);
+        float d = load_half(b);
+        uint hi = uint(bp.v[2]) | (uint(bp.v[3]) << 8u);
+        uint sc = ((uint(bp.v[4u + (sub >> 1u)]) >> ((sub & 1u) * 4u)) & 15u) | (((hi >> (sub * 2u)) & 3u) << 4u);
+        float scale = d * (float(sc) - 32.0);
+        uint qBase = 8u + sub * 16u;
+        F32V4Ptr xs0 = F32V4Ptr(x0 + uint64_t(it * 32u) * 4UL);
+        F32V4Ptr xs1 = F32V4Ptr(x1 + uint64_t(it * 32u) * 4UL);
+        float s0 = 0.0, s1 = 0.0;
+        for (uint i = 0u; i < 4u; i++) {
+            uint q0 = uint(bp.v[qBase + i*4u]), q1 = uint(bp.v[qBase + i*4u + 1u]), q2 = uint(bp.v[qBase + i*4u + 2u]), q3 = uint(bp.v[qBase + i*4u + 3u]);
+            vec4 lo = vec4(IQ4_NL_LUT[q0 & 15u], IQ4_NL_LUT[q1 & 15u], IQ4_NL_LUT[q2 & 15u], IQ4_NL_LUT[q3 & 15u]);
+            vec4 h4 = vec4(IQ4_NL_LUT[q0 >> 4u], IQ4_NL_LUT[q1 >> 4u], IQ4_NL_LUT[q2 >> 4u], IQ4_NL_LUT[q3 >> 4u]);
+            s0 += dot(lo, xs0.v[i]) + dot(h4, xs0.v[4u + i]);
+            s1 += dot(lo, xs1.v[i]) + dot(h4, xs1.v[4u + i]);
+        }
+        acc0 += scale * s0; acc1 += scale * s1;
+    }
+    float sum0 = subgroupAdd(acc0), sum1 = subgroupAdd(acc1);
+    if (lane == 0u) { Y_OUT(0u, row) = sum0; Y_OUT(1u, row) = sum1; }
+}
+#endif
+
+#ifdef SHADER_gemv_IQ4_XS_4
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    if (row >= pc.rows) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint t0 = gl_WorkGroupID.y * 4u;
+    uint t1 = min(t0 + 1u, pc.tokens - 1u), t2 = min(t0 + 2u, pc.tokens - 1u), t3 = min(t0 + 3u, pc.tokens - 1u);
+    uint64_t wr = pc.W + uint64_t(row + pc.rowOffset) * uint64_t(pc.rowBytes);
+    uint64_t x0 = pc.x + uint64_t(t0)*uint64_t(pc.cols)*4UL, x1 = pc.x + uint64_t(t1)*uint64_t(pc.cols)*4UL;
+    uint64_t x2 = pc.x + uint64_t(t2)*uint64_t(pc.cols)*4UL, x3 = pc.x + uint64_t(t3)*uint64_t(pc.cols)*4UL;
+    uint nSub = pc.cols >> 5u;
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    for (uint it = lane; it < nSub; it += 32u) {
+        uint sb = it >> 3u, sub = it & 7u;
+        uint64_t b = wr + uint64_t(sb) * 136UL;
+        U8Ptr bp = U8Ptr(b);
+        float d = load_half(b);
+        uint hi = uint(bp.v[2]) | (uint(bp.v[3]) << 8u);
+        uint sc = ((uint(bp.v[4u + (sub >> 1u)]) >> ((sub & 1u) * 4u)) & 15u) | (((hi >> (sub * 2u)) & 3u) << 4u);
+        float scale = d * (float(sc) - 32.0);
+        uint qBase = 8u + sub * 16u;
+        uint64_t o = uint64_t(it * 32u) * 4UL;
+        F32V4Ptr xs0 = F32V4Ptr(x0+o), xs1 = F32V4Ptr(x1+o), xs2 = F32V4Ptr(x2+o), xs3 = F32V4Ptr(x3+o);
+        float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        for (uint i = 0u; i < 4u; i++) {
+            uint q0 = uint(bp.v[qBase + i*4u]), q1 = uint(bp.v[qBase + i*4u + 1u]), q2 = uint(bp.v[qBase + i*4u + 2u]), q3 = uint(bp.v[qBase + i*4u + 3u]);
+            vec4 lo = vec4(IQ4_NL_LUT[q0 & 15u], IQ4_NL_LUT[q1 & 15u], IQ4_NL_LUT[q2 & 15u], IQ4_NL_LUT[q3 & 15u]);
+            vec4 h4 = vec4(IQ4_NL_LUT[q0 >> 4u], IQ4_NL_LUT[q1 >> 4u], IQ4_NL_LUT[q2 >> 4u], IQ4_NL_LUT[q3 >> 4u]);
+            s0 += dot(lo, xs0.v[i]) + dot(h4, xs0.v[4u + i]);
+            s1 += dot(lo, xs1.v[i]) + dot(h4, xs1.v[4u + i]);
+            s2 += dot(lo, xs2.v[i]) + dot(h4, xs2.v[4u + i]);
+            s3 += dot(lo, xs3.v[i]) + dot(h4, xs3.v[4u + i]);
+        }
+        acc0 += scale * s0; acc1 += scale * s1; acc2 += scale * s2; acc3 += scale * s3;
+    }
+    float sum0 = subgroupAdd(acc0), sum1 = subgroupAdd(acc1), sum2 = subgroupAdd(acc2), sum3 = subgroupAdd(acc3);
+    if (lane == 0u) {
+        Y_OUT(t0, row) = sum0;
+        if (t0 + 1u < pc.tokens) Y_OUT(t0 + 1u, row) = sum1;
+        if (t0 + 2u < pc.tokens) Y_OUT(t0 + 2u, row) = sum2;
+        if (t0 + 3u < pc.tokens) Y_OUT(t0 + 3u, row) = sum3;
+    }
+}
+#endif
+
+#ifdef SHADER_gemv_Q4_K
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    if (row >= pc.rows) return;
+    uint lane = gl_LocalInvocationID.x, t = gl_WorkGroupID.y;
+    uint64_t wr = pc.W + uint64_t(row + pc.rowOffset) * uint64_t(pc.rowBytes);
+    uint64_t xt = pc.x + uint64_t(t) * uint64_t(pc.cols) * 4UL;
+    uint nSub = pc.cols >> 5u;
+    float acc = 0.0;
+    for (uint it = lane; it < nSub; it += 32u) {
+        acc += dot_sub_Q4_K(wr + uint64_t(it >> 3u) * 144UL, it & 7u, xt + uint64_t(it * 32u) * 4UL);
+    }
+    float sum = subgroupAdd(acc);
+    if (lane == 0u) Y_OUT(t, row) = sum;
+}
+#endif
+
+#ifdef SHADER_gemv_Q5_K
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    if (row >= pc.rows) return;
+    uint lane = gl_LocalInvocationID.x, t = gl_WorkGroupID.y;
+    uint64_t wr = pc.W + uint64_t(row + pc.rowOffset) * uint64_t(pc.rowBytes);
+    uint64_t xt = pc.x + uint64_t(t) * uint64_t(pc.cols) * 4UL;
+    uint nSub = pc.cols >> 5u;
+    float acc = 0.0;
+    for (uint it = lane; it < nSub; it += 32u) {
+        uint sb = it >> 3u, sub = it & 7u;
+        uint64_t b = wr + uint64_t(sb) * 176UL;
+        U8Ptr bp = U8Ptr(b);
+        float d = load_half(b), dm = load_half(b + 2);
+        uint s_i, m_i;
+        if (sub < 4u) { s_i = uint(bp.v[4u + sub]) & 63u; m_i = uint(bp.v[8u + sub]) & 63u; }
+        else { uint k = sub - 4u; s_i = (uint(bp.v[12u + k]) & 15u) | ((uint(bp.v[4u + k]) >> 6u) << 4u); m_i = (uint(bp.v[12u + k]) >> 4u) | ((uint(bp.v[8u + k]) >> 6u) << 4u); }
+        float ds = d * float(s_i), dmin = dm * float(m_i);
+        uint qOff = 48u + (sub >> 1u) * 32u, sh = (sub & 1u) * 4u;
+        F32V4Ptr xs = F32V4Ptr(xt + uint64_t(it * 32u) * 4UL);
+        float sAcc = 0.0, xsum = 0.0;
+        for (uint i = 0u; i < 8u; i++) {
+            uint k = i * 4u;
+            vec4 qv = vec4(
+                float(((uint(bp.v[qOff+k]) >> sh) & 15u) | (((uint(bp.v[16u+k]) >> sub) & 1u) << 4u)),
+                float(((uint(bp.v[qOff+k+1u]) >> sh) & 15u) | (((uint(bp.v[16u+k+1u]) >> sub) & 1u) << 4u)),
+                float(((uint(bp.v[qOff+k+2u]) >> sh) & 15u) | (((uint(bp.v[16u+k+2u]) >> sub) & 1u) << 4u)),
+                float(((uint(bp.v[qOff+k+3u]) >> sh) & 15u) | (((uint(bp.v[16u+k+3u]) >> sub) & 1u) << 4u))
+            );
+            vec4 xv = xs.v[i];
+            sAcc += dot(qv, xv);
+            xsum += xv.x + xv.y + xv.z + xv.w;
+        }
+        acc += ds * sAcc - dmin * xsum;
+    }
+    float sum = subgroupAdd(acc);
+    if (lane == 0u) Y_OUT(t, row) = sum;
+}
+#endif
+
+#ifdef SHADER_gemv_Q5_K_2
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    if (row >= pc.rows) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint64_t wr = pc.W + uint64_t(row + pc.rowOffset) * uint64_t(pc.rowBytes);
+    uint64_t x0 = pc.x, x1 = pc.x + uint64_t(pc.cols) * 4UL;
+    uint nSub = pc.cols >> 5u;
+    float acc0 = 0.0, acc1 = 0.0;
+    for (uint it = lane; it < nSub; it += 32u) {
+        uint sb = it >> 3u, sub = it & 7u;
+        uint64_t b = wr + uint64_t(sb) * 176UL;
+        U8Ptr bp = U8Ptr(b);
+        float d = load_half(b), dm = load_half(b + 2);
+        uint s_i, m_i;
+        if (sub < 4u) { s_i = uint(bp.v[4u + sub]) & 63u; m_i = uint(bp.v[8u + sub]) & 63u; }
+        else { uint k = sub - 4u; s_i = (uint(bp.v[12u + k]) & 15u) | ((uint(bp.v[4u + k]) >> 6u) << 4u); m_i = (uint(bp.v[12u + k]) >> 4u) | ((uint(bp.v[8u + k]) >> 6u) << 4u); }
+        float ds = d * float(s_i), dmin = dm * float(m_i);
+        uint qOff = 48u + (sub >> 1u) * 32u, sh = (sub & 1u) * 4u;
+        F32V4Ptr xs0 = F32V4Ptr(x0 + uint64_t(it * 32u) * 4UL);
+        F32V4Ptr xs1 = F32V4Ptr(x1 + uint64_t(it * 32u) * 4UL);
+        float s0 = 0.0, xm0 = 0.0, s1 = 0.0, xm1 = 0.0;
+        for (uint i = 0u; i < 8u; i++) {
+            uint k = i * 4u;
+            vec4 qv = vec4(
+                float(((uint(bp.v[qOff+k]) >> sh) & 15u) | (((uint(bp.v[16u+k]) >> sub) & 1u) << 4u)),
+                float(((uint(bp.v[qOff+k+1u]) >> sh) & 15u) | (((uint(bp.v[16u+k+1u]) >> sub) & 1u) << 4u)),
+                float(((uint(bp.v[qOff+k+2u]) >> sh) & 15u) | (((uint(bp.v[16u+k+2u]) >> sub) & 1u) << 4u)),
+                float(((uint(bp.v[qOff+k+3u]) >> sh) & 15u) | (((uint(bp.v[16u+k+3u]) >> sub) & 1u) << 4u))
+            );
+            vec4 v0 = xs0.v[i]; s0 += dot(qv, v0); xm0 += v0.x + v0.y + v0.z + v0.w;
+            vec4 v1 = xs1.v[i]; s1 += dot(qv, v1); xm1 += v1.x + v1.y + v1.z + v1.w;
+        }
+        acc0 += ds * s0 - dmin * xm0; acc1 += ds * s1 - dmin * xm1;
+    }
+    float sum0 = subgroupAdd(acc0), sum1 = subgroupAdd(acc1);
+    if (lane == 0u) { Y_OUT(0u, row) = sum0; Y_OUT(1u, row) = sum1; }
+}
+#endif
+
+#ifdef SHADER_gemv_Q5_K_4
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    if (row >= pc.rows) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint t0 = gl_WorkGroupID.y * 4u;
+    uint t1 = min(t0 + 1u, pc.tokens - 1u), t2 = min(t0 + 2u, pc.tokens - 1u), t3 = min(t0 + 3u, pc.tokens - 1u);
+    uint64_t wr = pc.W + uint64_t(row + pc.rowOffset) * uint64_t(pc.rowBytes);
+    uint64_t x0 = pc.x + uint64_t(t0)*uint64_t(pc.cols)*4UL, x1 = pc.x + uint64_t(t1)*uint64_t(pc.cols)*4UL;
+    uint64_t x2 = pc.x + uint64_t(t2)*uint64_t(pc.cols)*4UL, x3 = pc.x + uint64_t(t3)*uint64_t(pc.cols)*4UL;
+    uint nSub = pc.cols >> 5u;
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    for (uint it = lane; it < nSub; it += 32u) {
+        uint sb = it >> 3u, sub = it & 7u;
+        uint64_t b = wr + uint64_t(sb) * 176UL;
+        U8Ptr bp = U8Ptr(b);
+        float d = load_half(b), dm = load_half(b + 2);
+        uint s_i, m_i;
+        if (sub < 4u) { s_i = uint(bp.v[4u + sub]) & 63u; m_i = uint(bp.v[8u + sub]) & 63u; }
+        else { uint k = sub - 4u; s_i = (uint(bp.v[12u + k]) & 15u) | ((uint(bp.v[4u + k]) >> 6u) << 4u); m_i = (uint(bp.v[12u + k]) >> 4u) | ((uint(bp.v[8u + k]) >> 6u) << 4u); }
+        float ds = d * float(s_i), dmin = dm * float(m_i);
+        uint qOff = 48u + (sub >> 1u) * 32u, sh = (sub & 1u) * 4u;
+        uint64_t o = uint64_t(it * 32u) * 4UL;
+        F32V4Ptr xs0 = F32V4Ptr(x0+o), xs1 = F32V4Ptr(x1+o), xs2 = F32V4Ptr(x2+o), xs3 = F32V4Ptr(x3+o);
+        float s0=0,xm0=0,s1=0,xm1=0,s2=0,xm2=0,s3=0,xm3=0;
+        for (uint i = 0u; i < 8u; i++) {
+            uint k = i * 4u;
+            vec4 qv = vec4(
+                float(((uint(bp.v[qOff+k]) >> sh) & 15u) | (((uint(bp.v[16u+k]) >> sub) & 1u) << 4u)),
+                float(((uint(bp.v[qOff+k+1u]) >> sh) & 15u) | (((uint(bp.v[16u+k+1u]) >> sub) & 1u) << 4u)),
+                float(((uint(bp.v[qOff+k+2u]) >> sh) & 15u) | (((uint(bp.v[16u+k+2u]) >> sub) & 1u) << 4u)),
+                float(((uint(bp.v[qOff+k+3u]) >> sh) & 15u) | (((uint(bp.v[16u+k+3u]) >> sub) & 1u) << 4u))
+            );
+            vec4 v0 = xs0.v[i]; s0 += dot(qv, v0); xm0 += v0.x+v0.y+v0.z+v0.w;
+            vec4 v1 = xs1.v[i]; s1 += dot(qv, v1); xm1 += v1.x+v1.y+v1.z+v1.w;
+            vec4 v2 = xs2.v[i]; s2 += dot(qv, v2); xm2 += v2.x+v2.y+v2.z+v2.w;
+            vec4 v3 = xs3.v[i]; s3 += dot(qv, v3); xm3 += v3.x+v3.y+v3.z+v3.w;
+        }
+        acc0 += ds*s0 - dmin*xm0; acc1 += ds*s1 - dmin*xm1; acc2 += ds*s2 - dmin*xm2; acc3 += ds*s3 - dmin*xm3;
+    }
+    float sum0 = subgroupAdd(acc0), sum1 = subgroupAdd(acc1), sum2 = subgroupAdd(acc2), sum3 = subgroupAdd(acc3);
+    if (lane == 0u) {
+        Y_OUT(t0, row) = sum0;
+        if (t0 + 1u < pc.tokens) Y_OUT(t0 + 1u, row) = sum1;
+        if (t0 + 2u < pc.tokens) Y_OUT(t0 + 2u, row) = sum2;
+        if (t0 + 3u < pc.tokens) Y_OUT(t0 + 3u, row) = sum3;
+    }
+}
+#endif
+
+#ifdef SHADER_gemv_Q6_K
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    if (row >= pc.rows) return;
+    uint lane = gl_LocalInvocationID.x, t = gl_WorkGroupID.y;
+    uint64_t wr = pc.W + uint64_t(row + pc.rowOffset) * uint64_t(pc.rowBytes);
+    uint64_t xt = pc.x + uint64_t(t) * uint64_t(pc.cols) * 4UL;
+    uint nSub = pc.cols >> 5u;
+    float acc = 0.0;
+    for (uint it = lane; it < nSub; it += 32u) {
+        uint sb = it >> 3u, sub = it & 7u;
+        uint64_t b = wr + uint64_t(sb) * 210UL;
+        U8Ptr bp = U8Ptr(b); I8Ptr ip = I8Ptr(b);
+        float d = load_half(b + 208);
+        uint n = sub >> 2u, r = sub & 3u;
+        uint qlOff = n * 64u + (r & 1u) * 32u, qhOff = 128u + n * 32u, scOff = 192u + n * 8u + r * 2u;
+        uint qlSh = (r >> 1u) * 4u, qhSh = r * 2u;
+        F32V4Ptr xs = F32V4Ptr(xt + uint64_t(it * 32u) * 4UL);
+        float s0 = 0.0, s1 = 0.0;
+        for (uint l = 0u; l < 4u; l++) {
+            uint k = l * 4u;
+            vec4 qv0 = vec4(
+                float(int(((uint(bp.v[qlOff+k])>>qlSh)&15u) | (((uint(bp.v[qhOff+k])>>qhSh)&3u)<<4u)) - 32),
+                float(int(((uint(bp.v[qlOff+k+1u])>>qlSh)&15u) | (((uint(bp.v[qhOff+k+1u])>>qhSh)&3u)<<4u)) - 32),
+                float(int(((uint(bp.v[qlOff+k+2u])>>qlSh)&15u) | (((uint(bp.v[qhOff+k+2u])>>qhSh)&3u)<<4u)) - 32),
+                float(int(((uint(bp.v[qlOff+k+3u])>>qlSh)&15u) | (((uint(bp.v[qhOff+k+3u])>>qhSh)&3u)<<4u)) - 32)
+            );
+            vec4 qv1 = vec4(
+                float(int(((uint(bp.v[qlOff+16u+k])>>qlSh)&15u) | (((uint(bp.v[qhOff+16u+k])>>qhSh)&3u)<<4u)) - 32),
+                float(int(((uint(bp.v[qlOff+16u+k+1u])>>qlSh)&15u) | (((uint(bp.v[qhOff+16u+k+1u])>>qhSh)&3u)<<4u)) - 32),
+                float(int(((uint(bp.v[qlOff+16u+k+2u])>>qlSh)&15u) | (((uint(bp.v[qhOff+16u+k+2u])>>qhSh)&3u)<<4u)) - 32),
+                float(int(((uint(bp.v[qlOff+16u+k+3u])>>qlSh)&15u) | (((uint(bp.v[qhOff+16u+k+3u])>>qhSh)&3u)<<4u)) - 32)
+            );
+            s0 += dot(qv0, xs.v[l]);
+            s1 += dot(qv1, xs.v[4u + l]);
+        }
+        acc += d * (float(ip.v[scOff]) * s0 + float(ip.v[scOff + 1u]) * s1);
+    }
+    float sum = subgroupAdd(acc);
+    if (lane == 0u) Y_OUT(t, row) = sum;
+}
+#endif
+
+#ifdef SHADER_gemv_Q8_0
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    if (row >= pc.rows) return;
+    uint lane = gl_LocalInvocationID.x, t = gl_WorkGroupID.y;
+    uint64_t wr = pc.W + uint64_t(row + pc.rowOffset) * uint64_t(pc.rowBytes);
+    uint64_t xt = pc.x + uint64_t(t) * uint64_t(pc.cols) * 4UL;
+    uint nBlk = pc.cols >> 5u;
+    float acc = 0.0;
+    for (uint b = lane; b < nBlk; b += 32u) {
+        uint64_t bp = wr + uint64_t(b) * 34UL;
+        float d = load_half(bp);
+        I8Ptr qs = I8Ptr(bp + 2);
+        F32V4Ptr xs = F32V4Ptr(xt + uint64_t(b * 32u) * 4UL);
+        float sAcc = 0.0;
+        for (uint i = 0u; i < 8u; i++) {
+            uint k = i * 4u;
+            sAcc += dot(vec4(qs.v[k], qs.v[k+1u], qs.v[k+2u], qs.v[k+3u]), xs.v[i]);
+        }
+        acc += d * sAcc;
+    }
+    float sum = subgroupAdd(acc);
+    if (lane == 0u) Y_OUT(t, row) = sum;
+}
+#endif
+
+#ifdef SHADER_gemv_Q4_0
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    if (row >= pc.rows) return;
+    uint lane = gl_LocalInvocationID.x, t = gl_WorkGroupID.y;
+    uint64_t wr = pc.W + uint64_t(row + pc.rowOffset) * uint64_t(pc.rowBytes);
+    uint64_t xt = pc.x + uint64_t(t) * uint64_t(pc.cols) * 4UL;
+    uint nBlk = pc.cols >> 5u;
+    float acc = 0.0;
+    for (uint b = lane; b < nBlk; b += 32u) {
+        uint64_t bp = wr + uint64_t(b) * 18UL;
+        float d = load_half(bp);
+        U8Ptr qs = U8Ptr(bp + 2);
+        F32V4Ptr xs = F32V4Ptr(xt + uint64_t(b * 32u) * 4UL);
+        float sAcc = 0.0;
+        for (uint i = 0u; i < 4u; i++) {
+            uint k = i * 4u;
+            uint q0 = uint(qs.v[k]), q1 = uint(qs.v[k+1u]), q2 = uint(qs.v[k+2u]), q3 = uint(qs.v[k+3u]);
+            vec4 lo = vec4(int(q0&15u)-8, int(q1&15u)-8, int(q2&15u)-8, int(q3&15u)-8);
+            vec4 hi = vec4(int(q0>>4u)-8, int(q1>>4u)-8, int(q2>>4u)-8, int(q3>>4u)-8);
+            sAcc += dot(lo, xs.v[i]) + dot(hi, xs.v[4u + i]);
+        }
+        acc += d * sAcc;
+    }
+    float sum = subgroupAdd(acc);
+    if (lane == 0u) Y_OUT(t, row) = sum;
+}
+#endif
+
+#ifdef SHADER_gemv_BF16
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    if (row >= pc.rows) return;
+    uint lane = gl_LocalInvocationID.x, t = gl_WorkGroupID.y;
+    U16Ptr wr = U16Ptr(pc.W + uint64_t(row + pc.rowOffset) * uint64_t(pc.cols) * 2UL);
+    F32V4Ptr xt = F32V4Ptr(pc.x + uint64_t(t) * uint64_t(pc.cols) * 4UL);
+    float acc = 0.0;
+    for (uint c = lane; c < (pc.cols >> 2u); c += 32u) {
+        uint k = c * 4u;
+        vec4 wv = vec4(bf16_f32(wr.v[k]), bf16_f32(wr.v[k+1u]), bf16_f32(wr.v[k+2u]), bf16_f32(wr.v[k+3u]));
+        acc += dot(wv, xt.v[c]);
+    }
+    float sum = subgroupAdd(acc);
+    if (lane == 0u) Y_OUT(t, row) = sum;
+}
+#endif
+
+#ifdef SHADER_gemv_F32
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    if (row >= pc.rows) return;
+    uint lane = gl_LocalInvocationID.x, t = gl_WorkGroupID.y;
+    F32V4Ptr wr = F32V4Ptr(pc.W + uint64_t(row + pc.rowOffset) * uint64_t(pc.cols) * 4UL);
+    F32V4Ptr xt = F32V4Ptr(pc.x + uint64_t(t) * uint64_t(pc.cols) * 4UL);
+    float acc = 0.0;
+    for (uint c = lane; c < (pc.cols >> 2u); c += 32u) {
+        acc += dot(wr.v[c], xt.v[c]);
+    }
+    float sum = subgroupAdd(acc);
+    if (lane == 0u) Y_OUT(t, row) = sum;
+}
+#endif
+
+// ---- ROUTED MoE KERNELS (compile-time specialized via Vulkan specialization constants!) ----
+#if defined(SHADER_moe_fgu) || defined(SHADER_moe_gate) || defined(SHADER_moe_up) || defined(SHADER_moe_down)
+layout(local_size_x = 32, local_size_y = 4) in;
+layout(constant_id = 0) const uint SPEC_KIND_G = 1u;
+layout(constant_id = 1) const uint SPEC_KIND_U = 1u;
+layout(constant_id = 2) const uint SPEC_KIND_D = 1u;
+layout(push_constant) uniform PC {
+    uint64_t Wg, Wu, x, topIds, topWeights, outBuf, lut;
+    uint gateRowBytes, gateExpBytes, upRowBytes, upExpBytes, downRowBytes, downExpBytes;
+    uint kindG, kindU, kindD;
+} pc;
+
+float dot_moe_kind(uint kind, uint64_t rowAddr, uint sb, uint sub, uint64_t xAddr, uint64_t lut) {
+    if (kind == 0u) return dot_sub_IQ3_S(rowAddr + uint64_t(sb)*110UL, sub, xAddr, lut);
+    if (kind == 1u) return dot_sub_IQ2_S_exact(rowAddr + uint64_t(sb)*82UL, sub, xAddr, lut);
+    if (kind == 2u) return dot_sub_IQ2_XS(rowAddr + uint64_t(sb)*74UL, sub, xAddr, lut);
+    if (kind == 3u) return dot_sub_IQ2_XXS(rowAddr + uint64_t(sb)*66UL, sub, xAddr, lut);
+    if (kind == 4u) return dot_sub_IQ1_M(rowAddr + uint64_t(sb)*56UL, sub, xAddr, lut);
+    if (kind == 5u) return dot_sub_IQ1_S(rowAddr + uint64_t(sb)*50UL, sub, xAddr, lut);
+    if (kind == 6u) return dot_sub_Q4_K(rowAddr + uint64_t(sb)*144UL, sub, xAddr);
+    return dot_sub_IQ3_XXS(rowAddr + uint64_t(sb)*98UL, sub, xAddr, lut);
+}
+#endif
+
+#ifdef SHADER_moe_fgu
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint slot = gl_WorkGroupID.y, t = gl_WorkGroupID.z, lane = gl_LocalInvocationID.x;
+    uint e = U32Ptr(pc.topIds).v[t * 8u + slot];
+    uint64_t rg = pc.Wg + uint64_t(e) * uint64_t(pc.gateExpBytes) + uint64_t(row) * uint64_t(pc.gateRowBytes);
+    uint64_t ru = pc.Wu + uint64_t(e) * uint64_t(pc.upExpBytes) + uint64_t(row) * uint64_t(pc.upRowBytes);
+    uint64_t xt = pc.x + uint64_t(t) * 2048UL * 4UL;
+    float accG = 0.0, accU = 0.0;
+    for (uint it = lane; it < 64u; it += 32u) {
+        uint sb = it >> 3u, sub = it & 7u;
+        uint64_t xs = xt + uint64_t(it * 32u) * 4UL;
+        accG += dot_moe_kind(SPEC_KIND_G, rg, sb, sub, xs, pc.lut);
+        accU += dot_moe_kind(SPEC_KIND_U, ru, sb, sub, xs, pc.lut);
+    }
+    float vg = subgroupAdd(accG), vu = subgroupAdd(accU);
+    if (lane == 0u) F32Ptr(pc.outBuf).v[(t * 8u + slot) * 512u + row] = (vg / (1.0 + exp(-vg))) * vu;
+}
+#endif
+
+#ifdef SHADER_moe_down
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint t = gl_WorkGroupID.z, lane = gl_LocalInvocationID.x;
+    float total = 0.0;
+    if (lane < 16u) {
+        uint sb = lane >> 3u, sub = lane & 7u;
+        for (uint slot = 0u; slot < 8u; slot++) {
+            uint e = U32Ptr(pc.topIds).v[t * 8u + slot];
+            float wScale = F32Ptr(pc.topWeights).v[t * 8u + slot];
+            uint64_t rd = pc.Wg + uint64_t(e) * uint64_t(pc.downExpBytes) + uint64_t(row) * uint64_t(pc.downRowBytes);
+            uint64_t xm = pc.x + uint64_t((t * 8u + slot) * 512u + lane * 32u) * 4UL;
+            total += wScale * dot_moe_kind(SPEC_KIND_D, rd, sb, sub, xm, pc.lut);
+        }
+    }
+    float sum = subgroupAdd(total);
+    if (lane == 0u) F32Ptr(pc.outBuf).v[t * 2048u + row] = sum;
+}
+#endif
+
+// ---- CORE QWEN4 OPS ----
+#ifdef SHADER_rms_norm
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint64_t x, w, y;
+    uint size, groups, inStride, inGroup, outStride, outGroup, wGroupStride;
+    float eps;
+} pc;
+shared float sgSum[8];
+void main() {
+    uint tg = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    uint t = tg / pc.groups, g = tg % pc.groups;
+    F32Ptr xr = F32Ptr(pc.x + uint64_t(t * pc.inStride + g * pc.inGroup) * 4UL);
+    F32Ptr yr = F32Ptr(pc.y + uint64_t(t * pc.outStride + g * pc.outGroup) * 4UL);
+    F32Ptr wr = F32Ptr(pc.w + uint64_t(g * pc.wGroupStride) * 4UL);
+    float s = 0.0;
+    for (uint i = tid; i < pc.size; i += 256u) { float v = xr.v[i]; s += v * v; }
+    s = subgroupAdd(s);
+    if (gl_SubgroupInvocationID == 0u) sgSum[gl_SubgroupID] = s;
+    barrier();
+    float tot = 0.0;
+    for (uint k = 0u; k < gl_NumSubgroups; k++) tot += sgSum[k];
+    float inv = inversesqrt(tot / float(pc.size) + pc.eps);
+    for (uint i = tid; i < pc.size; i += 256u) yr.v[i] = xr.v[i] * inv * wr.v[i];
+}
+#endif
+
+#ifdef SHADER_silu_mul
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t a, b; uint n; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < pc.n) { float v = F32Ptr(pc.a).v[i]; F32Ptr(pc.b).v[i] = (v / (1.0 + exp(-v))) * F32Ptr(pc.b).v[i]; }
+}
+#endif
+
+#ifdef SHADER_qwen4_element
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t a, b, y; uint n, width, streams, mode; float scale; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    F32Ptr ap = F32Ptr(pc.a), bp = F32Ptr(pc.b), yp = F32Ptr(pc.y);
+    if (pc.mode == 0u) { float x = ap.v[i] * pc.scale; yp.v[i] = x * sigf(x); }
+    else if (pc.mode == 1u) {
+        uint t = i / pc.width, col = i % pc.width;
+        float sum = 0.0;
+        for (uint h = 0u; h < pc.streams; h++) { uint j = (t * pc.streams + h) * pc.width + col; sum += ap.v[j] * sigf(bp.v[j]); }
+        yp.v[i] = sum / float(pc.streams);
+    } else if (pc.mode == 2u) {
+        uint stream = i / pc.width, t = stream / pc.streams, s = stream % pc.streams;
+        yp.v[i] += ap.v[t * pc.width + (i % pc.width)] * (2.0 * sigf(bp.v[t * pc.streams + s] * pc.scale));
+    } else if (pc.mode == 3u) { yp.v[i] = ap.v[i] * sigf(bp.v[i]); }
+    else if (pc.mode == 7u) { yp.v[i] += ap.v[i] * sigf(bp.v[i / pc.width]); }
+}
+#endif
+
+#ifdef SHADER_moe_topk
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t scores, topIds, topWeights; } pc;
+shared float sv[256], pArr[256], chosenW[8], sum8;
+shared uint si[256], chosen[8];
+void main() {
+    uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    float x = F32Ptr(pc.scores).v[t * 256u + tid];
+    sv[tid] = x; barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) { if (tid < s) sv[tid] = max(sv[tid], sv[tid + s]); barrier(); }
+    float ex = exp(x - sv[0]);
+    sv[tid] = ex; barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) { if (tid < s) sv[tid] += sv[tid + s]; barrier(); }
+    pArr[tid] = ex / sv[0];
+    if (tid == 0u) sum8 = 0.0;
+    barrier();
+    for (uint k = 0u; k < 8u; k++) {
+        sv[tid] = pArr[tid]; si[tid] = tid; barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                if (sv[tid+s] > sv[tid] || (sv[tid+s] == sv[tid] && si[tid+s] < si[tid])) { sv[tid] = sv[tid+s]; si[tid] = si[tid+s]; }
+            }
+            barrier();
+        }
+        if (tid == 0u) { uint best = si[0]; chosen[k] = best; chosenW[k] = sv[0]; sum8 += sv[0]; pArr[best] = -1.0; }
+        barrier();
+    }
+    if (tid < 8u) {
+        U32Ptr(pc.topIds).v[t * 8u + tid] = chosen[tid];
+        F32Ptr(pc.topWeights).v[t * 8u + tid] = chosenW[tid] / (sum8 > 0.0 ? sum8 : 1.0);
+    }
+}
+#endif
+
+#ifdef SHADER_embed_bf16_broadcast
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t embTable, tokens, residual; } pc;
+void main() {
+    uint c = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    if (c >= 2048u) return;
+    uint tok = U32Ptr(pc.tokens).v[t];
+    float v = bf16_f32(U16Ptr(pc.embTable + uint64_t(tok) * 2048UL * 2UL).v[c]);
+    F32Ptr res = F32Ptr(pc.residual);
+    for (uint h = 0u; h < 4u; h++) res.v[(t * 4u + h) * 2048u + c] = v;
+}
+#endif
+
+#ifdef SHADER_argmax_vocab
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t logits, outTok; uint vocab; } pc;
+shared float sv[256]; shared uint si[256];
+void main() {
+    uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    F32Ptr row = F32Ptr(pc.logits + uint64_t(t) * uint64_t(pc.vocab) * 4UL);
+    float bestV = -1e30; uint bestI = 0u;
+    for (uint i = tid; i < pc.vocab; i += 256u) { float v = row.v[i]; if (v > bestV) { bestV = v; bestI = i; } }
+    sv[tid] = bestV; si[tid] = bestI; barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            if (sv[tid+s] > sv[tid] || (sv[tid+s] == sv[tid] && si[tid+s] < si[tid])) { sv[tid] = sv[tid+s]; si[tid] = si[tid+s]; }
+        }
+        barrier();
+    }
+    if (tid == 0u) U32Ptr(pc.outTok).v[t] = si[0];
+}
+#endif
+
+#ifdef SHADER_ple_gate
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t k, q, v, y; } pc;
+shared float sgSum[8];
+void main() {
+    uint h = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    F32Ptr kp = F32Ptr(pc.k), qp = F32Ptr(pc.q), vp = F32Ptr(pc.v), yp = F32Ptr(pc.y);
+    float s = 0.0;
+    for (uint i = tid; i < 2048u; i += 256u) s += kp.v[h * 2048u + i] * qp.v[h * 2048u + i];
+    s = subgroupAdd(s);
+    if (gl_SubgroupInvocationID == 0u) sgSum[gl_SubgroupID] = s;
+    barrier();
+    float tot = 0.0;
+    for (uint k = 0u; k < gl_NumSubgroups; k++) tot += sgSum[k];
+    float score = tot * 0.02209708691207961;
+    float sgn = score > 0.0 ? 1.0 : (score < 0.0 ? -1.0 : 0.0);
+    float g = sigf(sgn * sqrt(max(abs(score), 1e-6)));
+    for (uint i = tid; i < 2048u; i += 256u) yp.v[h * 2048u + i] = vp.v[i] * g;
+}
+#endif
+
+#ifdef SHADER_ple_conv
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t x, w, history, residual, gated; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    const uint n = 8192u;
+    if (i >= n) return;
+    F32Ptr xp = F32Ptr(pc.x), wp = F32Ptr(pc.w), hp = F32Ptr(pc.history), rp = F32Ptr(pc.residual), gp = F32Ptr(pc.gated);
+    float sum = xp.v[i] * wp.v[i * 4u + 3u];
+    for (uint j = 0u; j < 3u; j++) sum += hp.v[j * 3u * n + i] * wp.v[i * 4u + j];
+    rp.v[i] += gp.v[i] + sum / (1.0 + exp(-sum));
+    for (uint j = 0u; j < 8u; j++) hp.v[j * n + i] = hp.v[(j + 1u) * n + i];
+    hp.v[8u * n + i] = xp.v[i];
+}
+#endif
+
+#ifdef SHADER_delta_conv
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t x, wt, state, y, snapState; uint tokens, channels, saveSnaps; } pc;
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.channels) return;
+    F32Ptr xp = F32Ptr(pc.x), wp = F32Ptr(pc.wt), sp = F32Ptr(pc.state), yp = F32Ptr(pc.y), snp = F32Ptr(pc.snapState);
+    float st0 = sp.v[0u * pc.channels + c], st1 = sp.v[1u * pc.channels + c], st2 = sp.v[2u * pc.channels + c];
+    float w0 = wp.v[c*4u], w1 = wp.v[c*4u+1u], w2 = wp.v[c*4u+2u], w3 = wp.v[c*4u+3u];
+    for (uint t = 0u; t < pc.tokens; t++) {
+        float xt = xp.v[t * pc.channels + c];
+        float s = w0 * st0 + w1 * st1 + w2 * st2 + w3 * xt;
+        yp.v[t * pc.channels + c] = s / (1.0 + exp(-s));
+        st0 = st1; st1 = st2; st2 = xt;
+        if (pc.saveSnaps != 0u && t + 1u < pc.tokens) {
+            uint base = t * 3u * pc.channels;
+            snp.v[base + c] = st0; snp.v[base + pc.channels + c] = st1; snp.v[base + 2u * pc.channels + c] = st2;
+        }
+    }
+    sp.v[c] = st0; sp.v[pc.channels + c] = st1; sp.v[2u * pc.channels + c] = st2;
+}
+#endif
+
+#ifdef SHADER_delta_recurrence
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC { uint64_t qkv, ab, head, S, outBuf, snapS; uint tokens, saveSnaps; } pc;
+shared float qs[128], ks[128], sgQ[8], sgK[8];
+float softplusf(float x) { return x > 20.0 ? x : log(1.0 + exp(x)); }
+void main() {
+    uint h = gl_WorkGroupID.x, j = gl_LocalInvocationID.x, kh = h & 15u;
+    F32Ptr qp = F32Ptr(pc.qkv), abp = F32Ptr(pc.ab), hp = F32Ptr(pc.head), sp = F32Ptr(pc.S), op = F32Ptr(pc.outBuf), snp = F32Ptr(pc.snapS);
+    float s[128];
+    for (uint k = 0u; k < 128u; k++) s[k] = sp.v[(h * 128u + k) * 128u + j];
+    for (uint t = 0u; t < pc.tokens; t++) {
+        uint row = t * 8192u;
+        float q = qp.v[row + kh * 128u + j], kk = qp.v[row + 2048u + kh * 128u + j], v = qp.v[row + 4096u + h * 128u + j];
+        float qq = subgroupAdd(q * q), k2 = subgroupAdd(kk * kk);
+        if (gl_SubgroupInvocationID == 0u) { sgQ[gl_SubgroupID] = qq; sgK[gl_SubgroupID] = k2; }
+        barrier();
+        float totQ = 0.0, totK = 0.0;
+        for (uint m = 0u; m < gl_NumSubgroups; m++) { totQ += sgQ[m]; totK += sgK[m]; }
+        qs[j] = q * inversesqrt(totQ + 1e-6) * 0.08838834764831845;
+        ks[j] = kk * inversesqrt(totK + 1e-6);
+        barrier();
+        float b = abp.v[t * 64u + h], a = abp.v[t * 64u + 32u + h];
+        float beta = 1.0 / (1.0 + exp(-b));
+        float decay = exp(hp.v[h] * softplusf(a + hp.v[32u + h]));
+        float kv = 0.0;
+        for (uint k = 0u; k < 128u; k++) { s[k] *= decay; kv += s[k] * ks[k]; }
+        float delta = (v - kv) * beta;
+        float o = 0.0;
+        for (uint k = 0u; k < 128u; k++) { s[k] += ks[k] * delta; o += s[k] * qs[k]; }
+        op.v[t * 4096u + h * 128u + j] = o;
+        if (pc.saveSnaps != 0u && t + 1u < pc.tokens) {
+            uint base = t * 32u * 128u * 128u;
+            for (uint k = 0u; k < 128u; k++) snp.v[base + (h * 128u + k) * 128u + j] = s[k];
+        }
+        barrier();
+    }
+    for (uint k = 0u; k < 128u; k++) sp.v[(h * 128u + k) * 128u + j] = s[k];
+}
+#endif
+
+#ifdef SHADER_partial_rope
+layout(local_size_x = 32) in;
+layout(push_constant) uniform PC { uint64_t x, freqs; uint tokens, heads, stride, headStride, pos; } pc;
+void main() {
+    uint pair = gl_LocalInvocationID.x, idx = gl_WorkGroupID.x;
+    uint t = idx / pc.heads, h = idx % pc.heads;
+    float ang = float(pc.pos + t) * F32Ptr(pc.freqs).v[pair];
+    float cs = cos(ang), sn = sin(ang);
+    uint base = t * pc.stride + h * pc.headStride;
+    F32Ptr xp = F32Ptr(pc.x);
+    float a = xp.v[base + pair], b = xp.v[base + pair + 32u];
+    xp.v[base + pair] = a * cs - b * sn;
+    xp.v[base + pair + 32u] = a * sn + b * cs;
+}
+#endif
+
+#ifdef SHADER_kv_store_q8
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t src, dst; uint tokens, pos, capacity, kvHeads; } pc;
+shared uint q8[256];
+shared uint16_t scales[8];
+void main() {
+    uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, d = gl_LocalInvocationID.x;
+    float v = F32Ptr(pc.src).v[(t * pc.kvHeads + h) * 256u + d];
+    float amax = subgroupMax(abs(v));
+    float sc = amax / 127.0;
+    uint16_t sc16 = uint16_t(packHalf2x16(vec2(sc, 0.0)) & 0xffffu);
+    float scF = unpackHalf2x16(uint(sc16)).x;
+    float inv = scF > 0.0 ? (1.0 / scF) : 0.0;
+    int qi = clamp(int(round(v * inv)), -127, 127);
+    q8[d] = uint(qi) & 255u;
+    if ((d & 31u) == 0u) scales[d >> 5u] = sc16;
+    barrier();
+    U32Ptr dp = U32Ptr(pc.dst + (uint64_t(h) * uint64_t(pc.capacity) + uint64_t(pc.pos + t)) * 68UL * 4UL);
+    if (d < 4u) dp.v[d] = uint(scales[d * 2u]) | (uint(scales[d * 2u + 1u]) << 16u);
+    if (d < 64u) { uint o = d * 4u; dp.v[4u + d] = q8[o] | (q8[o+1u]<<8u) | (q8[o+2u]<<16u) | (q8[o+3u]<<24u); }
+}
+#endif
+
+#if defined(SHADER_dense_attn_q8) || defined(SHADER_qsa_sparse_attn_q8)
+float read_q8_kv(uint64_t bufAddr, uint64_t row, uint d) {
+    U32Ptr buf = U32Ptr(bufAddr + row * 68UL * 4UL);
+    uint g = d >> 5u;
+    uint sp = buf.v[g >> 1u];
+    float sc = unpackHalf2x16(((g & 1u) != 0u) ? (sp >> 16u) : (sp & 0xffffu)).x;
+    uint w = buf.v[4u + (d >> 2u)];
+    int q = bitfieldExtract(int(w), int((d & 3u) * 8u), 8);
+    return float(q) * sc;
+}
+#endif
+
+#ifdef SHADER_dense_attn_q8
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t Q, K, V, QG, outBuf; uint tokens, pos, capacity, kvHeads; } pc;
+shared float sgDot[8];
+void main() {
+    uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, d = gl_LocalInvocationID.x;
+    uint kv = h >> 3u, qPos = pc.pos + t, qOff = (t * 16u + h) * 256u + d;
+    float qVal = F32Ptr(pc.Q).v[qOff];
+    uint64_t kvBase = uint64_t(kv) * uint64_t(pc.capacity);
+    float m = -1e30, l = 0.0, acc = 0.0;
+    for (uint kPos = 0u; kPos <= qPos; kPos++) {
+        uint64_t row = kvBase + uint64_t(kPos);
+        float pd = subgroupAdd(qVal * read_q8_kv(pc.K, row, d));
+        if (gl_SubgroupInvocationID == 0u) sgDot[gl_SubgroupID] = pd;
+        barrier();
+        float tot = 0.0;
+        for (uint k = 0u; k < gl_NumSubgroups; k++) tot += sgDot[k];
+        barrier();
+        float score = tot * 0.0625;
+        float mNew = max(m, score);
+        float alpha = exp(m - mNew), beta = exp(score - mNew);
+        acc = acc * alpha + beta * read_q8_kv(pc.V, row, d);
+        l = l * alpha + beta; m = mNew;
+    }
+    float gate = F32Ptr(pc.QG).v[(t * 16u + h) * 512u + 256u + d];
+    F32Ptr(pc.outBuf).v[qOff] = (acc / l) / (1.0 + exp(-gate));
+}
+#endif
+
+#ifdef SHADER_qsa_pool_update
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC { uint64_t kRaw, kNorm, freqs, ring, pool; uint tokens, pos; float eps; } pc;
+shared float buf[128], sgS[8];
+void main() {
+    uint d = gl_LocalInvocationID.x;
+    F32Ptr kr = F32Ptr(pc.kRaw), kn = F32Ptr(pc.kNorm), fr = F32Ptr(pc.freqs), rg = F32Ptr(pc.ring), pl = F32Ptr(pc.pool);
+    for (uint t = 0u; t < pc.tokens; t++) {
+        uint pos = pc.pos + t, slot = pos & 3u;
+        rg.v[slot * 128u + d] = kr.v[t * 128u + d];
+        barrier();
+        if (slot == 3u) {
+            float mean = 0.25 * (rg.v[d] + rg.v[128u+d] + rg.v[256u+d] + rg.v[384u+d]);
+            float s = subgroupAdd(mean * mean);
+            if (gl_SubgroupInvocationID == 0u) sgS[gl_SubgroupID] = s;
+            barrier();
+            float tot = 0.0; for (uint k = 0u; k < gl_NumSubgroups; k++) tot += sgS[k];
+            buf[d] = mean * inversesqrt(tot / 128.0 + pc.eps) * kn.v[d];
+            barrier();
+            float outVal = buf[d];
+            if (d < 64u) {
+                uint pair = d & 31u;
+                float ang = float(pos) * fr.v[pair];
+                float cs = cos(ang), sn = sin(ang), a = buf[pair], b = buf[pair + 32u];
+                outVal = (d < 32u) ? (a * cs - b * sn) : (a * sn + b * cs);
+            }
+            F32Ptr(pc.pool + uint64_t(pos >> 2u) * 128UL * 4UL).v[d] = outVal;
+            barrier();
+        }
+    }
+}
+#endif
+
+#ifdef SHADER_qsa_score
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PC { uint64_t q, pool, scores; uint nPools; } pc;
+void main() {
+    uint b = gl_GlobalInvocationID.x;
+    if (b >= pc.nPools) return;
+    F32V4Ptr qp = F32V4Ptr(pc.q), pp = F32V4Ptr(pc.pool + uint64_t(b) * 32UL * 16UL);
+    float s0=0,s1=0,s2=0,s3=0;
+    for (uint i = 0u; i < 32u; i++) {
+        vec4 kv = pp.v[i];
+        s0 += dot(qp.v[i], kv); s1 += dot(qp.v[32u+i], kv); s2 += dot(qp.v[64u+i], kv); s3 += dot(qp.v[96u+i], kv);
+    }
+    F32Ptr(pc.scores).v[b] = (max(s0,0.0)+max(s1,0.0)+max(s2,0.0)+max(s3,0.0)) * 0.08838834764831845;
+}
+#endif
+
+#ifdef SHADER_qsa_topk_512
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t scores, sel; uint nPools; } pc;
+shared float sgMin[8], sgMax[8]; shared uint sgCnt[8], outCount;
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    F32Ptr sc = F32Ptr(pc.scores); U32Ptr sl = U32Ptr(pc.sel);
+    float lo = 1e30, hi = -1e30;
+    for (uint i = tid; i < pc.nPools; i += 256u) { float v = sc.v[i]; lo = min(lo, v); hi = max(hi, v); }
+    float mn = subgroupMin(lo), mx = subgroupMax(hi);
+    if (gl_SubgroupInvocationID == 0u) { sgMin[gl_SubgroupID] = mn; sgMax[gl_SubgroupID] = mx; }
+    barrier();
+    lo = sgMin[0]; hi = sgMax[0];
+    for (uint k = 1u; k < gl_NumSubgroups; k++) { lo = min(lo, sgMin[k]); hi = max(hi, sgMax[k]); }
+    for (uint step = 0u; step < 20u; step++) {
+        float mid = 0.5 * (lo + hi);
+        uint c = 0u;
+        for (uint i = tid; i < pc.nPools; i += 256u) { if (sc.v[i] >= mid) c++; }
+        uint s = subgroupAdd(c);
+        if (gl_SubgroupInvocationID == 0u) sgCnt[gl_SubgroupID] = s;
+        barrier();
+        uint tot = 0u; for (uint k = 0u; k < gl_NumSubgroups; k++) tot += sgCnt[k];
+        barrier();
+        if (tot >= 512u) lo = mid; else hi = mid;
+    }
+    float thresh = lo;
+    if (tid == 0u) outCount = 0u;
+    barrier();
+    for (uint i = tid; i < pc.nPools; i += 256u) {
+        if (sc.v[i] > thresh) { uint idx = atomicAdd(outCount, 1u); if (idx < 512u) sl.v[idx] = i; }
+    }
+    barrier();
+    for (uint i = tid; i < pc.nPools; i += 256u) {
+        if (sc.v[i] == thresh) { uint idx = atomicAdd(outCount, 1u); if (idx < 512u) sl.v[idx] = i; }
+    }
+}
+#endif
+
+#ifdef SHADER_qsa_sparse_attn_q8
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t Q, K, V, QG, sel, outBuf; uint pos, capacity; } pc;
+shared float sgDot[8];
+void main() {
+    uint h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, kv = h >> 3u;
+    float qVal = F32Ptr(pc.Q).v[h * 256u + d];
+    uint tailStart = pc.pos & (~3u), totalKeys = 2048u + (pc.pos - tailStart) + 1u;
+    uint64_t kvBase = uint64_t(kv) * uint64_t(pc.capacity);
+    U32Ptr sl = U32Ptr(pc.sel);
+    float m = -1e30, l = 0.0, acc = 0.0;
+    for (uint ki = 0u; ki < totalKeys; ki++) {
+        uint kPos = (ki < 2048u) ? (sl.v[ki >> 2u] * 4u + (ki & 3u)) : (tailStart + (ki - 2048u));
+        uint64_t row = kvBase + uint64_t(kPos);
+        float pd = subgroupAdd(qVal * read_q8_kv(pc.K, row, d));
+        if (gl_SubgroupInvocationID == 0u) sgDot[gl_SubgroupID] = pd;
+        barrier();
+        float tot = 0.0; for (uint k = 0u; k < gl_NumSubgroups; k++) tot += sgDot[k];
+        barrier();
+        float score = tot * 0.0625;
+        float mNew = max(m, score);
+        float alpha = exp(m - mNew), beta = exp(score - mNew);
+        acc = acc * alpha + beta * read_q8_kv(pc.V, row, d);
+        l = l * alpha + beta; m = mNew;
+    }
+    float gate = F32Ptr(pc.QG).v[h * 512u + 256u + d];
+    F32Ptr(pc.outBuf).v[h * 256u + d] = (acc / l) / (1.0 + exp(-gate));
+}
+#endif
