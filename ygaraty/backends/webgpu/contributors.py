@@ -17,9 +17,12 @@ ROOT = Path(__file__).resolve().parent
 
 def add_parser(commands):
     parser = commands.add_parser(
-        "contribute", help="Join a session as a GPU contributor",
+        "contribute",
+        aliases=("join",),
+        help="Join a session as a GPU contributor",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=("Examples:\n"
+                "  ygaraty join https://host:8765/qwen4#... --model ./my-hf-folder/\n"
                 "  ygaraty contribute --runtime native          # paste a session link\n"
                 "  ygaraty contribute --runtime native --check  # probe the GPU before joining"),
     )
@@ -27,53 +30,61 @@ def add_parser(commands):
     parser.add_argument(
         "--runtime",
         choices=("headless", "deno", "wgpu", "native", "deno-native", "c", "kyse", "node", "bun"),
-        default="headless",
-        help="Use native for a browser-free bundle contributor",
+        default=None,
+        help="Worker runtime (default: native for Qwen4 invitations, headless otherwise)",
     )
     parser.add_argument(
-        "--backend", choices=("auto", "specialized", "wgpu", "c-wgpu"),
-        help="Native execution: auto selects by assignment; specialized uses the dense 0.8B helper; wgpu uses Deno WebGPU; c-wgpu uses the local native WebGPU C library",
+        "--backend", choices=("auto", "metal", "vulkan", "webgpu", "specialized", "wgpu", "c-wgpu"),
+        help="Compute backend: auto selects Native Metal (macOS) or Native Vulkan (Linux), falling back to WebGPU",
     )
-    parser.add_argument("--webrtc-package", type=Path, help="Native Qwen: installed node-datachannel package directory for peer links")
-    parser.add_argument("--native-checkpoint", type=Path, help="Beta: local Kyse model.bin/tokenizer.bin directory")
-    parser.add_argument("--native-worker", type=Path, help="Beta: path to the Kyse Metal stage executable")
-    parser.add_argument("--num-workers", type=int, default=1)
-    parser.add_argument("--moe-batch-size", type=int, choices=(1, 2, 4, 8), default=1, help="Qwen4 preview: experts per GPU submission")
-    parser.add_argument("--tensor-io", choices=("auto", "async", "sync"), default="auto", help="Qwen4 preview: local tensor reads")
-    parser.add_argument("--profile-host", action="store_true", help="Qwen4 preview: print host timing counters")
-    parser.add_argument("--qwen4-gguf", type=Path, help="Qwen4 preview: first local GGUF shard")
-    parser.add_argument("--dflash", type=Path, help="Qwen4 DFlash2 drafter directory (config.json + model.safetensors)")
-    parser.add_argument("--cpu-expert-layer-batch", action="store_true", help="Qwen4 preview: batch GPU operations between CPU expert handoffs")
-    parser.add_argument("--cpu-expert-threads", type=int, choices=range(1, 65), metavar="N", help="Qwen4 preview: packed CPU expert threads (default 4)")
-    parser.add_argument("--cpu-expert-library", type=Path, help="Qwen4 preview: compute routed experts with a local CPU_REPACK library")
-    parser.add_argument("--native-library", type=Path, help="Qwen4 preview: local C/wgpu library")
-    parser.add_argument("--slot", type=int, default=0, help="Qwen4 preview: assigned worker slot (0 or 1)")
-    parser.add_argument("--expert-cache-mib", type=int, default=1024, help="Qwen4 preview: GPU expert cache MiB")
+    parser.add_argument("--model", "--qwen4-gguf", dest="model", help="Local .gguf, local HF folder, or HF repo (org/repo[:QUANT])")
+    parser.add_argument("--quant", help="Quantization selector for HF repos or multi-quant folders (e.g. IQ2_S)")
+    parser.add_argument("--drafter", "--dflash", dest="dflash", type=Path, help="Optional speculative drafter directory (DFlash2 config.json + model.safetensors)")
+    parser.add_argument("--slot", type=int, default=0, help="Assigned worker slot (0 or 1)")
+    parser.add_argument("--native-library", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--webrtc-package", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--native-checkpoint", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--native-worker", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--num-workers", type=int, default=1, help="Number of local worker processes")
+    parser.add_argument("--moe-batch-size", type=int, choices=(1, 2, 4, 8), default=1, help=argparse.SUPPRESS)
+    parser.add_argument("--tensor-io", choices=("auto", "async", "sync"), default="auto", help=argparse.SUPPRESS)
+    parser.add_argument("--profile-host", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--cpu-expert-layer-batch", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--cpu-expert-threads", type=int, choices=range(1, 65), metavar="N", help=argparse.SUPPRESS)
+    parser.add_argument("--cpu-expert-library", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--expert-cache-mib", type=int, default=1024, help=argparse.SUPPRESS)
     parser.add_argument(
         "--check",
         action="store_true",
         help="Run a native GPU compute probe without joining or downloading",
     )
-    parser.add_argument("--webgpu-module", type=Path)
-    parser.add_argument("--dawn-option", action="append", default=[])
+    parser.add_argument("--webgpu-module", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--dawn-option", action="append", default=[], help=argparse.SUPPRESS)
     return parser
 
 
 def command(args):
     fragment = parse_qs(urlsplit(args.url or "").fragment)
     qwen4 = fragment.get("family") == ["qwen4"]
+    runtime_val = args.runtime if args.runtime is not None else ("native" if qwen4 else "headless")
+    args.runtime = runtime_val
     if qwen4:
         from ..native.qwen4_contributor import invitation
 
         invitation(args.url)
-        if (args.runtime != "native" or args.check or args.num_workers != 1
-                or args.backend or args.webrtc_package or args.native_worker
+        backend = getattr(args, "backend", None) or "auto"
+        if (runtime_val != "native" or args.check or args.num_workers != 1
+                or backend not in ("auto", "metal", "vulkan", "webgpu", "c-wgpu")
+                or args.webrtc_package or args.native_worker
                 or args.native_checkpoint or args.webgpu_module or args.dawn_option):
-            raise ValueError("Qwen4 requires --runtime native, one process, and no other backend options")
-        gguf = getattr(args, "qwen4_gguf", None)
+            raise ValueError("Qwen4 requires --runtime native, one process, and --backend auto|metal|vulkan|webgpu")
+        model_arg = getattr(args, "model", None) or getattr(args, "qwen4_gguf", None)
+        if not model_arg:
+            raise ValueError("Qwen4 requires --model (local .gguf, local HF folder, or org/repo[:QUANT])")
+        model_str = str(model_arg)
         library = getattr(args, "native_library", None)
-        if not gguf or not gguf.is_file() or not library or not library.is_file():
-            raise ValueError("Qwen4 requires --qwen4-gguf and --native-library local files")
+        if library is not None and not library.is_file():
+            raise ValueError("--native-library must name an existing local file")
         cpu = getattr(args, "cpu_expert_library", None)
         layer_batch = getattr(args, "cpu_expert_layer_batch", False)
         threads = getattr(args, "cpu_expert_threads", None)
@@ -85,9 +96,13 @@ def command(args):
             raise ValueError("CPU expert library must be a local file")
         dflash = getattr(args, "dflash", None)
         if dflash and not (dflash.is_dir() and (dflash / "config.json").is_file() and (dflash / "model.safetensors").is_file()):
-            raise ValueError("--dflash must be a directory containing config.json and model.safetensors")
+            raise ValueError("--drafter/--dflash must be a directory containing config.json and model.safetensors")
+        quant = getattr(args, "quant", None)
         return [sys.executable, "-m", "ygaraty.backends.native.qwen4_contributor", args.url,
-                "--gguf", str(gguf.resolve()), "--native-library", str(library.resolve()),
+                "--gguf", model_str,
+                "--backend", backend,
+                *(["--quant", quant] if quant else []),
+                *(["--native-library", str(library.resolve())] if library else []),
                 *(["--dflash", str(dflash.resolve())] if dflash else []),
                 *(["--cpu-expert-library", str(cpu.resolve())] if cpu else []),
                 *(["--cpu-expert-layer-batch"] if layer_batch else []),
@@ -96,7 +111,7 @@ def command(args):
                 *(["--profile-host"] if getattr(args, "profile_host", False) else []),
                 "--tensor-io", getattr(args, "tensor_io", "auto"),
                 "--moe-batch-size", str(getattr(args, "moe_batch_size", 1))]
-    if (getattr(args, "cpu_expert_threads", None) is not None or getattr(args, "cpu_expert_layer_batch", False) or getattr(args, "cpu_expert_library", None) or getattr(args, "qwen4_gguf", None) or getattr(args, "native_library", None)
+    if (getattr(args, "cpu_expert_threads", None) is not None or getattr(args, "cpu_expert_layer_batch", False) or getattr(args, "cpu_expert_library", None) or getattr(args, "model", None) or getattr(args, "qwen4_gguf", None) or getattr(args, "native_library", None)
             or getattr(args, "profile_host", False) or getattr(args, "tensor_io", "auto") != "auto"
             or getattr(args, "moe_batch_size", 1) != 1):
         raise ValueError("These options require a Qwen4 session invitation")

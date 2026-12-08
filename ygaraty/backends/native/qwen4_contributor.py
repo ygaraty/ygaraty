@@ -33,12 +33,19 @@ def invitation(value):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("url")
-    p.add_argument("--gguf", type=Path, required=True)
+    p.add_argument("--gguf", "--model", dest="gguf", required=True, help="Local .gguf, local HF folder, or HF repo (org/repo[:QUANT])")
+    p.add_argument("--quant", help="Quantization selector for HF repos or multi-quant folders")
+    p.add_argument(
+        "--backend",
+        choices=("auto", "metal", "vulkan", "webgpu", "c-wgpu"),
+        default="auto",
+        help="Compute backend (default: auto selects Native Metal or Native Vulkan)",
+    )
     p.add_argument("--cpu-expert-layer-batch", action="store_true")
     p.add_argument("--cpu-expert-library", type=Path)
     p.add_argument("--cpu-expert-threads", type=int, choices=range(1, 65), metavar="N")
-    p.add_argument("--native-library", type=Path, required=True)
-    p.add_argument("--dflash", type=Path, help="DFlash2 drafter directory")
+    p.add_argument("--native-library", type=Path, default=None)
+    p.add_argument("--dflash", "--drafter", dest="dflash", type=Path, help="DFlash2 drafter directory")
     p.add_argument(
         "--profile-host",
         action="store_true",
@@ -69,7 +76,7 @@ def main(argv=None):
         p.error("--cpu-expert-threads requires --cpu-expert-library")
     url, key = invitation(args.url)
     if (
-        not args.native_library.is_file()
+        (args.native_library and not args.native_library.is_file())
         or (args.cpu_expert_library and not args.cpu_expert_library.is_file())
         or not 0 <= args.expert_cache_mib <= 65536
         or args.slot not in (0, 1)
@@ -80,8 +87,28 @@ def main(argv=None):
         p.error("Deno 2 is required for Qwen4 host scheduling")
     from ..webgpu.checkpoints import gguf_remote
     from ..webgpu.checkpoints.qwen4_gguf import Model
+    from ..webgpu.checkpoints.source import resolve_model_source
+    from .native_build import ensure_native_stage, find_c_webgpu_library
 
-    with Model(args.gguf) as model:
+    layout = resolve_model_source(str(args.gguf), quant=args.quant)
+    gguf_path = layout.gguf if layout is not None else Path(args.gguf).expanduser().resolve()
+    if layout and layout.ngram_gguf and not os.environ.get("YGARATY_QWEN4_NGRAM_GGUF"):
+        os.environ["YGARATY_QWEN4_NGRAM_GGUF"] = str(layout.ngram_gguf)
+
+    artifact = ensure_native_stage(args.backend)
+    native_lib = args.native_library
+    if native_lib is None:
+        if artifact is not None:
+            native_lib = artifact.library
+        else:
+            native_lib = find_c_webgpu_library()
+    if native_lib is None or not native_lib.is_file():
+        p.error(
+            "No native stage library found. Install clang (macOS) or glslc+gcc+libvulkan (Linux), "
+            "or pass --native-library /path/to/libygaraty.{dylib,so}"
+        )
+
+    with Model(gguf_path) as model:
         manifest = model.manifest()
     print("Verifying local Qwen4 shards…", flush=True)
     identity = model_identity(manifest)
@@ -89,7 +116,11 @@ def main(argv=None):
     mtp_gguf = (
         Path(mtp_env).expanduser()
         if mtp_env
-        else args.gguf.parent / "mtp-Qwen4-35B-A3B-Q4_0.gguf"
+        else (
+            layout.mtp_gguf
+            if (layout and layout.mtp_gguf)
+            else gguf_path.parent / "mtp-Qwen4-35B-A3B-Q4_0.gguf"
+        )
     )
     mtp_manifest = None
     if mtp_gguf.is_file():
@@ -135,19 +166,43 @@ def main(argv=None):
             mtp_manifest_file.write_text(json.dumps(mtp_manifest))
         dflash_arg = getattr(args, "dflash", None)
         dflash_env = os.getenv("YGARATY_QWEN4_DFLASH_DIR")
-        dflash_dir = dflash_arg.resolve() if dflash_arg else (Path(dflash_env).resolve() if dflash_env else None)
+        dflash_dir = (
+            dflash_arg.resolve()
+            if dflash_arg
+            else (
+                Path(dflash_env).resolve()
+                if dflash_env
+                else (layout.dflash_dir if layout else None)
+            )
+        )
         metal_moe_env = os.getenv("YGARATY_QWEN4_METAL_MOE")
         metal_moe_lib = Path(metal_moe_env).resolve() if metal_moe_env else None
         metal_stage_env = os.getenv("YGARATY_QWEN4_METAL_STAGE")
-        metal_stage_lib = Path(metal_stage_env).resolve() if metal_stage_env else None
-        metal_shader_dir = Path(__file__).resolve().parent
+        metal_stage_lib = (
+            Path(metal_stage_env).resolve()
+            if metal_stage_env
+            else (artifact.library if (artifact and artifact.backend == "metal") else None)
+        )
+        metal_shader_dir = (
+            artifact.shader_dir
+            if (artifact and artifact.backend == "metal")
+            else Path(__file__).resolve().parent
+        )
         vulkan_stage_env = os.getenv("YGARATY_QWEN4_VULKAN_STAGE")
-        vulkan_stage_lib = Path(vulkan_stage_env).resolve() if vulkan_stage_env else None
+        vulkan_stage_lib = (
+            Path(vulkan_stage_env).resolve()
+            if vulkan_stage_env
+            else (artifact.library if (artifact and artifact.backend == "vulkan") else None)
+        )
         vulkan_spv_env = os.getenv("YGARATY_QWEN4_VULKAN_SPV_DIR")
         vulkan_spv_dir = (
             Path(vulkan_spv_env).resolve()
             if vulkan_spv_env
-            else (vulkan_stage_lib.parent / "spv" if vulkan_stage_lib else None)
+            else (
+                artifact.shader_dir
+                if (artifact and artifact.backend == "vulkan")
+                else (vulkan_stage_lib.parent / "spv" if vulkan_stage_lib else None)
+            )
         )
         gpu_budget_mib = int(os.getenv("YGARATY_GPU_BUDGET_MIB", "0") or "0")
         config = root / "contributor.json"
@@ -171,7 +226,7 @@ def main(argv=None):
                     cpuExpertLayerBatch=args.cpu_expert_layer_batch,
                     cpuExpertThreads=args.cpu_expert_threads or 4,
                     cpuExpertLibrary=str(args.cpu_expert_library.resolve()) if args.cpu_expert_library else None,
-                    nativeLibrary=str(args.native_library.resolve()),
+                    nativeLibrary=str(native_lib.resolve()),
                     expertCacheBytes=args.expert_cache_mib * 2**20,
                     kernels=args.kernels,
                     profileHost=args.profile_host,
@@ -188,7 +243,7 @@ def main(argv=None):
         hostname = (
             f"[{host.hostname}]" if ":" in host.hostname else host.hostname
         )
-        libraries = [args.native_library.resolve()]
+        libraries = [native_lib.resolve()]
         if args.cpu_expert_library:
             libraries.append(args.cpu_expert_library.resolve())
         if metal_moe_lib:

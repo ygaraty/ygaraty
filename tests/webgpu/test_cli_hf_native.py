@@ -1,0 +1,225 @@
+"""Unit tests for Phase 1 (CLI + native auto-build) and Phase 2 (HF/local source)."""
+
+import argparse
+import io
+import json
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from ygaraty.backends.native import native_build
+from ygaraty.backends.webgpu import contributors, launch, model_registry
+from ygaraty.backends.webgpu.checkpoints import source
+
+
+class _FakeResponse:
+    def __init__(self, body: bytes, status: int = 200):
+        self._buf = io.BytesIO(body)
+        self.status = status
+        self.headers = {"Content-Length": str(len(body))}
+
+    def read(self, n: int = -1) -> bytes:
+        return self._buf.read(n)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class NativeBuildTests(unittest.TestCase):
+    def test_source_digest_is_deterministic_and_sensitive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.c").write_text("int main(){return 0;}")
+            d1 = native_build.source_digest(("a.c",), root=root)
+            d2 = native_build.source_digest(("a.c",), root=root)
+            self.assertEqual(d1, d2)
+            self.assertEqual(len(d1), 12)
+            (root / "a.c").write_text("int main(){return 1;}")
+            d3 = native_build.source_digest(("a.c",), root=root)
+            self.assertNotEqual(d1, d3)
+
+    def test_detect_backend_explicit_and_env(self):
+        self.assertEqual(native_build.detect_backend("webgpu"), "webgpu")
+        self.assertEqual(native_build.detect_backend("c-wgpu"), "webgpu")
+        self.assertEqual(native_build.detect_backend("metal"), "metal")
+        self.assertEqual(native_build.detect_backend("vulkan"), "vulkan")
+        with self.assertRaises(ValueError):
+            native_build.detect_backend("cuda")
+
+    def test_ensure_native_stage_uses_cached_library_without_rebuilding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            digest = native_build.source_digest(native_build.METAL_SOURCES)
+            cached_dir = cache / f"metal-{digest}"
+            cached_dir.mkdir(parents=True)
+            cached_lib = cached_dir / "libqwen4_metal_stage.dylib"
+            cached_lib.write_bytes(b"mach-o")
+            with (
+                patch.dict(os.environ, {}, clear=False),
+                patch.object(native_build, "_has_metal_toolchain", return_value=True),
+                patch("subprocess.run") as run_mock,
+            ):
+                os.environ.pop("YGARATY_QWEN4_METAL_STAGE", None)
+                art = native_build.ensure_native_stage("metal", cache_root=cache, quiet=True)
+                self.assertIsNotNone(art)
+                self.assertEqual(art.backend, "metal")
+                self.assertEqual(art.library, cached_lib)
+                run_mock.assert_not_called()
+
+
+class ModelSourceTests(unittest.TestCase):
+    def test_parse_model_ref_variants(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f = root / "model.gguf"
+            f.write_bytes(b"GGUF")
+            self.assertEqual(source.parse_model_ref(str(f)).kind, "local_file")
+            self.assertEqual(source.parse_model_ref(str(root)).kind, "local_dir")
+            r_dir_q = source.parse_model_ref(f"{root}:IQ2_S")
+            self.assertEqual(r_dir_q.kind, "local_dir")
+            self.assertEqual(r_dir_q.quant, "IQ2_S")
+
+        r1 = source.parse_model_ref("unsloth/Qwen4-35B-A3B-GGUF:IQ2_S")
+        self.assertEqual((r1.kind, r1.target, r1.quant), ("hf_repo", "unsloth/Qwen4-35B-A3B-GGUF", "IQ2_S"))
+
+        r2 = source.parse_model_ref("hf://unsloth/Qwen4-35B-A3B-GGUF/IQ2_S/shard-00001-of-00002.gguf")
+        self.assertEqual(r2.kind, "hf_repo")
+        self.assertEqual(r2.target, "unsloth/Qwen4-35B-A3B-GGUF")
+        self.assertEqual(r2.filename, "IQ2_S/shard-00001-of-00002.gguf")
+
+        r3 = source.parse_model_ref("qwen4-35b-a3b")
+        self.assertEqual(r3.kind, "registry")
+
+    def test_discover_local_gguf_splits_quants_and_sidecars(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s1 = root / "Qwen4-35B-A3B-IQ2_S-00001-of-00002.gguf"
+            s2 = root / "Qwen4-35B-A3B-IQ2_S-00002-of-00002.gguf"
+            q4 = root / "Qwen4-35B-A3B-Q4_K_M.gguf"
+            mtp = root / "mtp-Qwen4-35B-A3B-Q4_0.gguf"
+            dflash = root / "dflash"
+            dflash.mkdir()
+            (dflash / "config.json").write_text("{}")
+            (dflash / "model.safetensors").write_bytes(b"sf")
+            for p in (s1, s2, q4, mtp):
+                p.write_bytes(b"stub")
+
+            # Ambiguous without --quant
+            with self.assertRaisesRegex(ValueError, "Multiple GGUF quantizations"):
+                source.discover_local_gguf(root)
+
+            layout = source.discover_local_gguf(root, quant="IQ2_S")
+            self.assertEqual(layout.gguf, s1.resolve())
+            self.assertEqual(layout.shards, (s1.resolve(), s2.resolve()))
+            self.assertEqual(layout.quant, "IQ2_S")
+            self.assertEqual(layout.mtp_gguf, mtp.resolve())
+            self.assertEqual(layout.dflash_dir, dflash.resolve())
+
+    def test_resolve_hf_repo_reuses_hf_home_and_downloads_splits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Reuse existing HF_HOME snapshot without network
+            hf_home = root / "hf_home"
+            snap = hf_home / "hub" / "models--org--demo" / "snapshots" / "abc123"
+            snap.mkdir(parents=True)
+            (snap / "demo-IQ2_S.gguf").write_bytes(b"cached")
+            with patch.dict(os.environ, {"HF_HOME": str(hf_home)}):
+                layout = source.resolve_hf_repo("org/demo", quant="IQ2_S", opener=lambda *a, **k: self.fail("should not hit network"))
+                self.assertEqual(layout.gguf, (snap / "demo-IQ2_S.gguf").resolve())
+
+            # 2. Download split shards via mocked HF API
+            tree_payload = json.dumps([
+                {"type": "file", "path": "IQ2_S/demo-IQ2_S-00001-of-00002.gguf"},
+                {"type": "file", "path": "IQ2_S/demo-IQ2_S-00002-of-00002.gguf"},
+                {"type": "file", "path": "Q4_K_M/demo-Q4_K_M.gguf"},
+            ]).encode()
+
+            def fake_open(req, timeout=30):
+                if "/api/models/" in req.full_url:
+                    return _FakeResponse(tree_payload)
+                return _FakeResponse(b"shard-bytes")
+
+            cache = root / "yg_hf"
+            with patch.dict(os.environ, {"HF_HOME": str(root / "empty_hf")}):
+                layout = source.resolve_hf_repo("org/split-demo", quant="IQ2_S", cache_root=cache, opener=fake_open, quiet=True)
+                self.assertEqual(len(layout.shards), 2)
+                self.assertEqual(layout.gguf.name, "demo-IQ2_S-00001-of-00002.gguf")
+                self.assertEqual(layout.gguf.read_bytes(), b"shard-bytes")
+
+    def test_registry_includes_qwen4_hf_source(self):
+        reg = model_registry.load()
+        self.assertIn("qwen4-35b-a3b", reg.models)
+        q4 = reg.models["qwen4-35b-a3b"]
+        self.assertEqual(q4.family, "qwen4")
+        self.assertIsNotNone(q4.hf)
+        self.assertEqual(q4.hf.quant, "IQ2_S")
+
+
+class GeneralCliTests(unittest.TestCase):
+    def test_run_subcommand_sets_single_worker_local_defaults(self):
+        top = argparse.ArgumentParser()
+        subs = top.add_subparsers(dest="command")
+        launch.add_parser(subs)
+        launch.add_run_parser(subs)
+        args = top.parse_args([
+            "run",
+            "unsloth/Qwen4-35B-A3B-GGUF:IQ2_S",
+            "--max-tokens",
+            "4096",
+            "--backend",
+            "metal",
+            "--speculative",
+            "off",
+        ])
+        self.assertEqual(args.model_pos, "unsloth/Qwen4-35B-A3B-GGUF:IQ2_S")
+        self.assertEqual(args.contributors, 1)
+        self.assertTrue(args.local_worker)
+        self.assertTrue(args.warmup)
+        self.assertEqual(args.generate, 4096)
+        self.assertEqual(args.backend, "metal")
+        self.assertEqual(args.speculative, "off")
+
+    def test_join_qwen4_works_without_runtime_or_native_library(self):
+        top = argparse.ArgumentParser()
+        subs = top.add_subparsers(dest="command")
+        contributors.add_parser(subs)
+        url = "https://192.0.2.20:18888/qwen4#family=qwen4&key=" + "a" * 40
+        args = top.parse_args([
+            "join",
+            url,
+            "--model",
+            "unsloth/Qwen4-35B-A3B-GGUF:IQ2_S",
+            "--backend",
+            "vulkan",
+            "--slot",
+            "0",
+        ])
+        cmd = contributors.command(args)
+        self.assertIn("ygaraty.backends.native.qwen4_contributor", cmd)
+        self.assertIn("--backend", cmd)
+        self.assertIn("vulkan", cmd)
+        self.assertNotIn("--native-library", cmd)
+
+    def test_contribute_help_hides_low_level_tuning_flags(self):
+        top = argparse.ArgumentParser()
+        subs = top.add_subparsers(dest="command")
+        p = contributors.add_parser(subs)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            p.print_help()
+        text = buf.getvalue()
+        self.assertIn("--model", text)
+        self.assertIn("--backend", text)
+        self.assertNotIn("--moe-batch-size", text)
+        self.assertNotIn("--tensor-io", text)
+        self.assertNotIn("--dawn-option", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

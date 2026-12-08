@@ -10,8 +10,17 @@ from functools import cache
 from importlib.resources import files
 
 SCHEMA = 1
-_MODEL_KEYS = {"family", "layers", "splits", "memory_gb", "evidence", "validation", "public"}
+_MODEL_KEYS = {"family", "layers", "splits", "memory_gb", "evidence", "validation", "public", "hf"}
 _PUBLIC_KEYS = {"version", "workers", "context", "output"}
+_HF_KEYS = {"repo", "quant", "revision", "drafter"}
+
+
+@dataclass(frozen=True, slots=True)
+class HfSource:
+    repo: str
+    quant: str | None = None
+    revision: str = "main"
+    drafter: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +41,7 @@ class ModelRecord:
     evidence: str
     validation: str
     public: PublicBundles | None
+    hf: HfSource | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +89,17 @@ def _public(name, raw):
     )
 
 
+def _hf(name, raw):
+    if not isinstance(raw, dict) or not set(raw) <= _HF_KEYS or "repo" not in raw:
+        raise ValueError(f"models.toml: {name}.hf needs repo (+ optional quant, revision, drafter)")
+    return HfSource(
+        _text(raw["repo"], f"{name}.hf.repo"),
+        _text(raw["quant"], f"{name}.hf.quant") if "quant" in raw else None,
+        _text(raw["revision"], f"{name}.hf.revision") if "revision" in raw else "main",
+        _text(raw["drafter"], f"{name}.hf.drafter") if "drafter" in raw else None,
+    )
+
+
 def parse(data):
     """Validate a parsed models.toml; unknown or missing keys are errors."""
     if data.get("schema") != SCHEMA or set(data) != {"schema", "bundle_base", "models"}:
@@ -87,9 +108,10 @@ def parse(data):
     if not base.startswith("https://"):
         raise ValueError("models.toml: bundle_base must be an HTTPS URL")
     models = {}
+    required = _MODEL_KEYS - {"public", "hf"}
     for name, raw in data["models"].items():
-        if not isinstance(raw, dict) or not set(raw) <= _MODEL_KEYS or not (_MODEL_KEYS - {"public"}) <= set(raw):
-            raise ValueError(f"models.toml: {name} needs exactly {sorted(_MODEL_KEYS - {'public'})} (+ optional public)")
+        if not isinstance(raw, dict) or not set(raw) <= _MODEL_KEYS or not required <= set(raw):
+            raise ValueError(f"models.toml: {name} needs exactly {sorted(required)} (+ optional public, hf)")
         layers = _int(raw["layers"], f"{name}.layers")
         splits = raw["splits"]
         if (
@@ -109,6 +131,7 @@ def parse(data):
             _text(raw["evidence"], f"{name}.evidence"),
             _text(raw["validation"], f"{name}.validation"),
             _public(name, raw["public"]) if "public" in raw else None,
+            _hf(name, raw["hf"]) if "hf" in raw else None,
         )
     return Registry(base, models)
 

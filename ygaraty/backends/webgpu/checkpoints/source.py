@@ -1,0 +1,546 @@
+"""Direct local-folder and Hugging Face GGUF model source resolution.
+
+Lets users run models straight from a local `.gguf` file, a local Hugging Face
+download directory, or a Hugging Face repo spec (`org/repo[:QUANT]` or
+`hf://org/repo[:QUANT]`) without preparing or repacking bundles.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+
+from .gguf_remote import read_header
+
+SPLIT_RE = re.compile(r"^(?P<stem>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.I)
+HF_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+QUANT_TOKEN_RE = re.compile(
+    r"(?:^|[-_./])((?:I?Q[1-8]_[A-Z0-9_]+)|(?:BF16|F16|F32))(?:[-_.]|\.gguf$|$)",
+    re.I,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ModelRef:
+    kind: str  # "local_file" | "local_dir" | "hf_repo" | "registry"
+    target: str
+    quant: str | None = None
+    filename: str | None = None
+    revision: str = "main"
+
+
+@dataclass(frozen=True, slots=True)
+class LocalModelLayout:
+    gguf: Path
+    shards: tuple[Path, ...]
+    root: Path
+    family: str | None = None
+    quant: str | None = None
+    mtp_gguf: Path | None = None
+    ngram_gguf: Path | None = None
+    dflash_dir: Path | None = None
+    config_json: Path | None = None
+    tokenizer_json: Path | None = None
+
+
+def hf_cache_root() -> Path:
+    env = os.environ.get("YGARATY_HF_CACHE_DIR")
+    if env:
+        return Path(env).expanduser().resolve()
+    return (Path.home() / ".cache" / "ygaraty" / "hf").resolve()
+
+
+def standard_hf_hub_dirs(repo: str) -> list[Path]:
+    """Return existing snapshot directories in HF_HOME / ~/.cache/huggingface."""
+    hub_env = os.environ.get("HF_HUB_CACHE")
+    if hub_env:
+        hub = Path(hub_env).expanduser()
+    else:
+        hf_home = Path(
+            os.environ.get("HF_HOME") or (Path.home() / ".cache" / "huggingface")
+        ).expanduser()
+        hub = hf_home / "hub"
+    snaps = hub / f"models--{repo.replace('/', '--')}" / "snapshots"
+    if not snaps.is_dir():
+        return []
+    return sorted(
+        (p for p in snaps.iterdir() if p.is_dir()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+
+
+def parse_model_ref(ref: str, quant: str | None = None) -> ModelRef:
+    """Classify a user-supplied model argument into file, dir, HF repo, or alias."""
+    raw = ref.strip()
+    if not raw:
+        raise ValueError("Model reference cannot be empty")
+
+    # 1. Explicit hf:// scheme
+    if raw.startswith("hf://"):
+        body = raw[5:].strip("/")
+        rev = "main"
+        q = quant
+        if "@" in body.split("/")[1] if "/" in body else False:
+            parts = body.split("/")
+            parts[1], rev = parts[1].split("@", 1)
+            body = "/".join(parts)
+        if ":" in body:
+            body, tag = body.rsplit(":", 1)
+            q = q or tag
+        parts = body.split("/")
+        if len(parts) < 2:
+            raise ValueError(f"Invalid hf:// reference: {ref!r}")
+        repo = f"{parts[0]}/{parts[1]}"
+        filename = "/".join(parts[2:]) if len(parts) > 2 else None
+        return ModelRef("hf_repo", repo, quant=q, filename=filename, revision=rev)
+
+    # 2. Existing local path (check before splitting ':' so Windows/local paths stay safe)
+    path = Path(raw).expanduser()
+    if path.is_file():
+        return ModelRef("local_file", str(path.resolve()), quant=quant)
+    if path.is_dir():
+        return ModelRef("local_dir", str(path.resolve()), quant=quant)
+
+    # 3. Local path with :QUANT suffix (e.g. ./my-folder:IQ2_S)
+    if ":" in raw and not raw.startswith(("http://", "https://")):
+        base, tag = raw.rsplit(":", 1)
+        p_base = Path(base).expanduser()
+        if p_base.is_dir():
+            return ModelRef("local_dir", str(p_base.resolve()), quant=quant or tag)
+        if HF_REPO_RE.match(base):
+            return ModelRef("hf_repo", base, quant=quant or tag)
+
+    # 4. Bare org/repo (Hugging Face)
+    if HF_REPO_RE.match(raw):
+        return ModelRef("hf_repo", raw, quant=quant)
+
+    # 5. Registry alias (e.g. qwen4-35b-a3b, qwen3.5-9b, s5-nano)
+    return ModelRef("registry", raw, quant=quant)
+
+
+def _extract_quant(name: str) -> str | None:
+    m = QUANT_TOKEN_RE.search(name)
+    return m.group(1).upper() if m else None
+
+
+def _is_sidecar_gguf(name: str) -> bool:
+    low = name.lower()
+    return (
+        low.startswith("mtp-")
+        or low.startswith("mtp_")
+        or "mmproj" in low
+        or "draft" in low
+        or "ngram" in low
+    )
+
+
+def _group_gguf_paths(paths: list[Path]) -> list[tuple[str, Path, tuple[Path, ...]]]:
+    """Group GGUF files into logical model candidates: (label, first_shard, shards)."""
+    groups: dict[str, list[tuple[int, Path]]] = {}
+    singles: list[tuple[str, Path, tuple[Path, ...]]] = []
+    for p in sorted(paths):
+        if _is_sidecar_gguf(p.name):
+            continue
+        m = SPLIT_RE.match(p.name)
+        if m:
+            key = str(p.parent / m.group("stem"))
+            groups.setdefault(key, []).append((int(m.group("idx")), p))
+        else:
+            label = p.stem if p.parent == paths[0].parent else f"{p.parent.name}/{p.stem}"
+            singles.append((label, p, (p,)))
+    out = list(singles)
+    for key, items in sorted(groups.items()):
+        items.sort(key=lambda pair: pair[0])
+        shards = tuple(p for _, p in items)
+        first = shards[0]
+        label = SPLIT_RE.match(first.name).group("stem")  # type: ignore[union-attr]
+        out.append((label, first, shards))
+    return out
+
+
+def _match_quant(candidates: list[tuple[str, Path, tuple[Path, ...]]], quant: str) -> tuple[str, Path, tuple[Path, ...]] | None:
+    q = quant.strip().upper()
+    # Exact quant token match first
+    exact = []
+    partial = []
+    for cand in candidates:
+        label, first, _ = cand
+        hay = f"{first.parent.name}/{label}".upper()
+        extracted = _extract_quant(hay)
+        if extracted == q or first.parent.name.upper() == q:
+            exact.append(cand)
+        elif q in hay:
+            partial.append(cand)
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        return exact[0]
+    if len(partial) == 1:
+        return partial[0]
+    if len(partial) > 1:
+        return partial[0]
+    return None
+
+
+def detect_gguf_family(gguf_path: Path) -> str | None:
+    """Detect Ygaraty model family from a GGUF header (fast metadata-only read)."""
+    try:
+        header = read_header(gguf_path)
+    except Exception:
+        return None
+    arch = (header.architecture() or "").lower()
+    tensor_names = set(header.tensors.keys())
+    if (
+        arch in ("qwen4", "qwen3_next", "qwen35moe")
+        or any("hc_attn_norm" in k for k in tensor_names)
+        or any("ple_key" in k for k in tensor_names)
+    ):
+        return "qwen4"
+    if arch in ("qwen35", "qwen3_5"):
+        return "qwen35"
+    if arch in ("qwen3moe", "qwen3_moe"):
+        return "qwen3moe"
+    return arch or None
+
+
+def _find_sidecars(root: Path, primary_shards: tuple[Path, ...]) -> tuple[Path | None, Path | None, Path | None]:
+    """Auto-discover sibling MTP GGUF, n-gram GGUF, and DFlash2 directory."""
+    primary_set = {p.resolve() for p in primary_shards}
+    mtp = None
+    ngram = None
+    dflash = None
+    search_dirs = [root]
+    if primary_shards and primary_shards[0].parent != root:
+        search_dirs.insert(0, primary_shards[0].parent)
+
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("*.gguf")):
+            if p.resolve() in primary_set:
+                continue
+            low = p.name.lower()
+            if mtp is None and (low.startswith("mtp-") or low.startswith("mtp_")):
+                mtp = p.resolve()
+            elif ngram is None and "ngram" in low:
+                ngram = p.resolve()
+        if dflash is None:
+            for cand in (d / "dflash", d / "dflash2", d):
+                if (
+                    cand.is_dir()
+                    and (cand / "config.json").is_file()
+                    and (cand / "model.safetensors").is_file()
+                ):
+                    dflash = cand.resolve()
+                    break
+    return mtp, ngram, dflash
+
+
+def discover_local_gguf(path: Path, quant: str | None = None) -> LocalModelLayout:
+    """Inspect a local .gguf file or local HF download folder."""
+    path = path.expanduser().resolve()
+    if path.is_file():
+        m = SPLIT_RE.match(path.name)
+        if m:
+            stem = m.group("stem")
+            total = int(m.group("total"))
+            siblings = sorted(path.parent.glob(f"{stem}-*-of-{total:05d}.gguf"))
+            shards = tuple(siblings) if siblings else (path,)
+            first = shards[0]
+        else:
+            first, shards = path, (path,)
+        root = first.parent
+        mtp, ngram, dflash = _find_sidecars(root, shards)
+        return LocalModelLayout(
+            gguf=first,
+            shards=shards,
+            root=root,
+            family=detect_gguf_family(first),
+            quant=_extract_quant(first.name),
+            mtp_gguf=mtp,
+            ngram_gguf=ngram,
+            dflash_dir=dflash,
+            config_json=root / "config.json" if (root / "config.json").is_file() else None,
+            tokenizer_json=root / "tokenizer.json" if (root / "tokenizer.json").is_file() else None,
+        )
+
+    if not path.is_dir():
+        raise ValueError(f"Model path does not exist: {path}")
+
+    ggufs = list(path.glob("*.gguf")) + list(path.glob("*/*.gguf"))
+    candidates = _group_gguf_paths(ggufs)
+    if not candidates:
+        raise ValueError(
+            f"No .gguf model files found in {path}. "
+            "Pass a .gguf file, a folder containing .gguf shards, or a Hugging Face repo ID."
+        )
+    if quant:
+        chosen = _match_quant(candidates, quant)
+        if chosen is None:
+            avail = ", ".join(_extract_quant(c[0]) or c[0] for c in candidates)
+            raise ValueError(
+                f"Quant {quant!r} not found in {path}. Available: {avail}"
+            )
+    elif len(candidates) == 1:
+        chosen = candidates[0]
+    else:
+        avail = ", ".join(_extract_quant(c[0]) or c[0] for c in candidates)
+        raise ValueError(
+            f"Multiple GGUF quantizations found in {path}: {avail}. "
+            "Select one with --quant NAME (or PATH:QUANT)."
+        )
+
+    label, first, shards = chosen
+    mtp, ngram, dflash = _find_sidecars(path, shards)
+    return LocalModelLayout(
+        gguf=first,
+        shards=shards,
+        root=path,
+        family=detect_gguf_family(first),
+        quant=_extract_quant(f"{first.parent.name}/{label}"),
+        mtp_gguf=mtp,
+        ngram_gguf=ngram,
+        dflash_dir=dflash,
+        config_json=path / "config.json" if (path / "config.json").is_file() else None,
+        tokenizer_json=path / "tokenizer.json" if (path / "tokenizer.json").is_file() else None,
+    )
+
+
+def _hf_headers() -> dict[str, str]:
+    headers = {"User-Agent": "ygaraty/0.1"}
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token.strip()}"
+    return headers
+
+
+def _list_hf_ggufs(repo: str, revision: str = "main", opener=None) -> list[str]:
+    """Query Hugging Face tree API for all .gguf paths in a repo."""
+    url = (
+        f"https://huggingface.co/api/models/{repo}/tree/"
+        f"{urllib.parse.quote(revision, safe='')}?recursive=true"
+    )
+    req = urllib.request.Request(url, headers=_hf_headers())
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(req, timeout=30) as resp:
+            items = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        if err.code in (401, 403):
+            raise ValueError(
+                f"Hugging Face repo {repo!r} requires authentication (set HF_TOKEN)"
+            ) from err
+        if err.code == 404:
+            raise ValueError(
+                f"Hugging Face repo {repo!r} (revision {revision!r}) not found"
+            ) from err
+        raise ValueError(f"Hugging Face API error ({err.code}) for {repo!r}") from err
+    return [
+        item["path"]
+        for item in items
+        if item.get("type") == "file" and str(item.get("path", "")).lower().endswith(".gguf")
+    ]
+
+
+def _select_hf_shards(
+    repo: str, files: list[str], quant: str | None = None, filename: str | None = None
+) -> list[str]:
+    """Select all shard paths for one GGUF quantization from an HF file list."""
+    if filename:
+        matches = [f for f in files if f == filename or Path(f).name == filename]
+        if not matches:
+            raise ValueError(f"File {filename!r} not found in Hugging Face repo {repo!r}")
+        target = matches[0]
+        m = SPLIT_RE.match(Path(target).name)
+        if m:
+            stem = m.group("stem")
+            parent = str(Path(target).parent)
+            prefix = "" if parent == "." else parent + "/"
+            return sorted(
+                f for f in files
+                if f.startswith(prefix + stem + "-") and SPLIT_RE.match(Path(f).name)
+            )
+        return [target]
+
+    fake_root = Path("/_hf")
+    fake_paths = [fake_root / f for f in files]
+    candidates = _group_gguf_paths(fake_paths)
+    if not candidates:
+        raise ValueError(f"No .gguf files found in Hugging Face repo {repo!r}")
+
+    if quant:
+        chosen = _match_quant(candidates, quant)
+        if chosen is None:
+            avail = ", ".join(_extract_quant(c[0]) or c[0] for c in candidates)
+            raise ValueError(
+                f"Quant {quant!r} not found in {repo!r}. Available: {avail}"
+            )
+    elif len(candidates) == 1:
+        chosen = candidates[0]
+    else:
+        avail = ", ".join(_extract_quant(c[0]) or c[0] for c in candidates)
+        raise ValueError(
+            f"Multiple GGUF quantizations in {repo!r}: {avail}. "
+            "Specify one with org/repo:QUANT or --quant QUANT."
+        )
+    return [str(p.relative_to(fake_root)) for p in chosen[2]]
+
+
+def _download_hf_file(
+    repo: str,
+    relpath: str,
+    dest: Path,
+    revision: str = "main",
+    opener=None,
+    quiet: bool = False,
+) -> Path:
+    if dest.is_file() and dest.stat().st_size > 0:
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_suffix(dest.suffix + ".part")
+    existing = part.stat().st_size if part.is_file() else 0
+    url = (
+        f"https://huggingface.co/{repo}/resolve/"
+        f"{urllib.parse.quote(revision, safe='')}/{urllib.parse.quote(relpath)}"
+    )
+    headers = _hf_headers()
+    if existing > 0:
+        headers["Range"] = f"bytes={existing}-"
+    req = urllib.request.Request(url, headers=headers)
+    open_fn = opener or urllib.request.urlopen
+    t0 = time.monotonic()
+    with open_fn(req, timeout=60) as resp:
+        status = getattr(resp, "status", 200)
+        mode = "ab" if (existing > 0 and status == 206) else "wb"
+        if mode == "wb":
+            existing = 0
+        total_hdr = resp.headers.get("Content-Length")
+        total = (existing + int(total_hdr)) if total_hdr and total_hdr.isdigit() else 0
+        done = existing
+        last_print = 0.0
+        with open(part, mode) as out:
+            while True:
+                chunk = resp.read(1 << 20)
+                if not chunk:
+                    break
+                out.write(chunk)
+                done += len(chunk)
+                now = time.monotonic()
+                if not quiet and (now - last_print >= 1.0 or (total and done >= total)):
+                    rate = (done - existing) / max(now - t0, 1e-3) / 1e6
+                    if total:
+                        pct = 100.0 * done / total
+                        print(
+                            f"\r  Downloading {Path(relpath).name}: "
+                            f"{done / 1e9:.2f}/{total / 1e9:.2f} GB ({pct:.0f}%, {rate:.1f} MB/s)",
+                            end="",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"\r  Downloading {Path(relpath).name}: "
+                            f"{done / 1e9:.2f} GB ({rate:.1f} MB/s)",
+                            end="",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    last_print = now
+        if not quiet:
+            print("", file=sys.stderr, flush=True)
+    part.replace(dest)
+    return dest
+
+
+def resolve_hf_repo(
+    repo: str,
+    quant: str | None = None,
+    filename: str | None = None,
+    revision: str = "main",
+    cache_root: Path | None = None,
+    opener=None,
+    quiet: bool = False,
+) -> LocalModelLayout:
+    """Resolve a Hugging Face GGUF repo, reusing HF_HOME or downloading into cache."""
+    # 1. Reuse existing HF_HOME snapshot if it already contains the requested quant
+    for snap in standard_hf_hub_dirs(repo):
+        try:
+            return discover_local_gguf(snap, quant=quant)
+        except ValueError:
+            continue
+
+    # 2. Check Ygaraty's HF cache before hitting the network
+    dest_root = (cache_root or hf_cache_root()) / repo.replace("/", "--")
+    if dest_root.is_dir():
+        try:
+            return discover_local_gguf(dest_root, quant=quant)
+        except ValueError:
+            pass
+
+    # 3. Query HF API and download only the needed shard set
+    files = _list_hf_ggufs(repo, revision=revision, opener=opener)
+    selected = _select_hf_shards(repo, files, quant=quant, filename=filename)
+    if not quiet:
+        print(
+            f"Fetching {repo} ({len(selected)} shard"
+            + ("s" if len(selected) != 1 else "")
+            + f") -> {dest_root}",
+            file=sys.stderr,
+            flush=True,
+        )
+    for rel in selected:
+        _download_hf_file(
+            repo, rel, dest_root / rel, revision=revision, opener=opener, quiet=quiet
+        )
+    return discover_local_gguf(dest_root, quant=quant)
+
+
+def resolve_model_source(
+    ref: str,
+    quant: str | None = None,
+    cache_root: Path | None = None,
+    opener=None,
+    quiet: bool = False,
+) -> LocalModelLayout | None:
+    """Resolve a local file, local folder, HF repo, or HF-backed registry model.
+
+    Returns None when `ref` is a legacy prepared-bundle registry alias without
+    an HF source (so callers fall back to the prepared-bundle path).
+    """
+    parsed = parse_model_ref(ref, quant=quant)
+    if parsed.kind in ("local_file", "local_dir"):
+        return discover_local_gguf(Path(parsed.target), quant=parsed.quant)
+    if parsed.kind == "hf_repo":
+        return resolve_hf_repo(
+            parsed.target,
+            quant=parsed.quant,
+            filename=parsed.filename,
+            revision=parsed.revision,
+            cache_root=cache_root,
+            opener=opener,
+            quiet=quiet,
+        )
+    # Registry lookup for HF-backed models
+    from .. import model_registry
+
+    reg = model_registry.load()
+    rec = reg.models.get(parsed.target) or reg.models.get(parsed.target.lower())
+    if rec and rec.hf is not None:
+        return resolve_hf_repo(
+            rec.hf.repo,
+            quant=parsed.quant or rec.hf.quant,
+            revision=rec.hf.revision,
+            cache_root=cache_root,
+            opener=opener,
+            quiet=quiet,
+        )
+    return None

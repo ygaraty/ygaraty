@@ -386,6 +386,7 @@ def main(argv=None):
     catalog.add_parser(commands)
     bootstrap.add_parser(commands)
     launch_parser = launch.add_parser(commands)
+    run_parser = launch.add_run_parser(commands)
     contributors.add_parser(commands)
     init = commands.add_parser(
         "init", help="Create separate owner and contributor credentials"
@@ -458,21 +459,25 @@ def main(argv=None):
     launch.add_common_arguments(run)
     status_command.add_parser(commands)
     args = parser.parse_args(argv)
-    if args.command in {"launch", "serve"}:
+    if args.command in {"launch", "run", "serve"}:
         from .config import config_defaults, find_config
 
         try:
             path = find_config(args)
             if path is not None:
-                sub = launch_parser if args.command == "launch" else run
+                sub = (
+                    launch_parser
+                    if args.command == "launch"
+                    else (run_parser if args.command == "run" else run)
+                )
                 sub.set_defaults(**config_defaults(path, sub))
                 args = parser.parse_args(argv)
         except ValueError as error:
             fail(args, error)
     try:
-        if args.command == "contribute":
+        if args.command in {"contribute", "join"}:
             return contributors.run(args)
-        if args.command == "launch":
+        if args.command in {"launch", "run"}:
             return launch.run(args)
         if args.command == "models":
             return catalog.run(args)
