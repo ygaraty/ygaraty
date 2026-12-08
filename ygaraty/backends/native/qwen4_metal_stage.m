@@ -10,6 +10,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 enum {
@@ -59,6 +61,12 @@ typedef struct { uint32_t tokens, saveSnaps; } RecParams;
 typedef struct { uint32_t tokens, heads, stride, headStride, pos; } RopeParams;
 typedef struct { uint32_t tokens, pos, capacity, kvHeads; } KvParams;
 typedef struct { uint32_t tokens, pos; float eps; uint32_t pad; } PoolParams;
+typedef struct { uint32_t count, D, nt, tapIdx; } DfTapParams;
+typedef struct { uint32_t rows, D, gs, kpOff, baseOff, G, pad0, pad1; } DfConvParams;
+typedef struct { uint32_t rows, heads, hd, pos0; float theta; uint32_t p0, p1, p2; } DfRopeParams;
+typedef struct { uint32_t rows, kvHeads, hd, cap, pos0, p0, p1, p2; } DfKvParams;
+typedef struct { uint32_t rows, heads, kvHeads, hd, cap, pos0, causal; float scale; } DfAttnParams;
+typedef struct { uint32_t V, K, splits, pad; } DfTopkParams;
 
 @interface MetalMat : NSObject {
 @public
@@ -120,12 +128,60 @@ typedef struct { uint32_t tokens, pos; float eps; uint32_t pad; } PoolParams;
 @end
 @implementation MetalMtp @end
 
+@interface MetalDFlashLayer : NSObject {
+@public
+    id<MTLBuffer> ln1, ln2, qNorm, kNorm, attnConvBase, mlpConvBase;
+    MetalMat *attnConvProj, *mlpConvProj, *q, *k, *v, *o, *gate, *up, *down;
+    id<MTLBuffer> kCache, vCache;
+}
+@end
+@implementation MetalDFlashLayer @end
+
+@interface MetalDFlash : NSObject {
+@public
+    uint32_t hidden, vocab, numLayers, inter, heads, kvHeads, headDim;
+    uint32_t slidingWindow, blockSize, numTargets, maskTokenId;
+    uint32_t convGroupSize, convGroups, selectorRank, selectorTopK, causal;
+    float eps, ropeTheta;
+    int tapIndexForLayer[64];
+    uint32_t tappedCount, ctxLen;
+
+    MetalMat *fc, *hiddenProj;
+    id<MTLBuffer> hiddenNorm, norm;
+    NSMutableArray<MetalDFlashLayer *> *layers;
+
+    // mmap'd safetensors for zero-copy codebook access
+    void *stMap;
+    size_t stMapSize;
+    const uint16_t *predCodebook;
+    const uint16_t *succCodebook;
+
+    // Token embedding fd (when first > 0 and ctx->embTable == nil)
+    int embFd;
+    uint64_t embOffset, embRowBytes;
+    float maskEmb[2048];
+
+    // Scratch buffers
+    id<MTLBuffer> featBuf, cxBuf, cnBuf, ckBuf, ckNormBuf, cvBuf;
+    id<MTLBuffer> hBuf, nBuf, aBuf, tBuf, kpBuf;
+    id<MTLBuffer> qbBuf, qbNormBuf, kbBuf, kbNormBuf, vbBuf, attBuf, gBuf, uBuf;
+    id<MTLBuffer> finBuf, logitsBuf, topScBuf, topOutBuf, hgOutBuf;
+}
+@end
+@implementation MetalDFlash
+- (void)dealloc {
+    if (stMap && stMap != MAP_FAILED) munmap(stMap, stMapSize);
+    if (embFd >= 0) close(embFd);
+}
+@end
+
 @interface MetalStageCtx : NSObject {
 @public
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> gemvPipe[DENSE_KIND_COUNT];
-    id<MTLComputePipelineState> gemvIq4xs2Pipe, gemvQ5k2Pipe;
+    id<MTLComputePipelineState> gemvIq4xs2Pipe, gemvQ5k2Pipe, gemvQ802Pipe;
+    id<MTLComputePipelineState> gemvIq4xs4Pipe, gemvQ5k4Pipe, gemvQ804Pipe;
     id<MTLComputePipelineState> fguPipe[MOE_KIND_COUNT];
     id<MTLComputePipelineState> gatePipe[MOE_KIND_COUNT];
     id<MTLComputePipelineState> upPipe[MOE_KIND_COUNT];
@@ -135,16 +191,20 @@ typedef struct { uint32_t tokens, pos; float eps; uint32_t pad; } PoolParams;
     id<MTLComputePipelineState> pleGatePipe, pleConvPipe, deltaConvPipe, deltaRecPipe;
     id<MTLComputePipelineState> ropePipe, kvStorePipe, denseAttnPipe;
     id<MTLComputePipelineState> qsaPoolPipe, qsaScorePipe, qsaTopkPipe, qsaSparsePipe;
+    id<MTLComputePipelineState> dfTapPipe, dfConvPipe, dfRopePipe, dfKvPipe, dfAttnPipe, dfAddPipe, dfTopk1Pipe, dfTopk2Pipe;
 
     uint32_t first, last, totalLayers, context, vocab, maxTokens;
     uint32_t position, verifyStartPos, verifyCount;
     float eps;
+    NSString *embShardPath;
+    uint64_t embOffset, embRowBytes;
     id<MTLBuffer> invFreq;
     id<MTLBuffer> embTable; // BF16 [vocab, 2048]
     id<MTLBuffer> outHcNorm;
     MetalMat *outHcDown, *outHcUp, *lmHead;
     NSMutableArray<MetalLayer *> *layers;
     MetalMtp *mtp;
+    MetalDFlash *dflash;
 
     // PLE persistent history + verify snaps
     id<MTLBuffer> pleHistory;
@@ -238,8 +298,21 @@ static inline void enc_gemv(id<MTLComputeCommandEncoder> enc, MetalStageCtx *ctx
                             id<MTLBuffer> x, uint64_t xOff, id<MTLBuffer> y, uint64_t yOff,
                             uint32_t tokens, uint32_t rows, uint32_t rowOffset, uint32_t yStride) {
     GemvParams gp = { rows ? rows : m->rows, m->cols, m->rowBytes, tokens, rowOffset, yStride, 0, 0 };
-    if (tokens == 2 && (m->kind == DENSE_IQ4_XS || m->kind == DENSE_Q5_K)) {
-        [enc setComputePipelineState:(m->kind == DENSE_IQ4_XS ? ctx->gemvIq4xs2Pipe : ctx->gemvQ5k2Pipe)];
+    if (tokens >= 3 && (m->kind == DENSE_IQ4_XS || m->kind == DENSE_Q5_K || m->kind == DENSE_Q8_0)) {
+        id<MTLComputePipelineState> p4 = (m->kind == DENSE_IQ4_XS) ? ctx->gemvIq4xs4Pipe
+            : (m->kind == DENSE_Q5_K ? ctx->gemvQ5k4Pipe : ctx->gemvQ804Pipe);
+        [enc setComputePipelineState:p4];
+        [enc setBuffer:m->buf offset:0 atIndex:0];
+        [enc setBuffer:x offset:(NSUInteger)xOff atIndex:1];
+        [enc setBuffer:y offset:(NSUInteger)yOff atIndex:2];
+        [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((gp.rows + 3u) / 4u, (tokens + 3u) / 4u, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        return;
+    }
+    if (tokens == 2 && (m->kind == DENSE_IQ4_XS || m->kind == DENSE_Q5_K || m->kind == DENSE_Q8_0)) {
+        id<MTLComputePipelineState> p2 = (m->kind == DENSE_IQ4_XS) ? ctx->gemvIq4xs2Pipe
+            : (m->kind == DENSE_Q5_K ? ctx->gemvQ5k2Pipe : ctx->gemvQ802Pipe);
+        [enc setComputePipelineState:p2];
         [enc setBuffer:m->buf offset:0 atIndex:0];
         [enc setBuffer:x offset:(NSUInteger)xOff atIndex:1];
         [enc setBuffer:y offset:(NSUInteger)yOff atIndex:2];
@@ -366,6 +439,10 @@ void *qwen4_metal_stage_create(const char *shader_dir, const char *manifest_path
         }
         MK_PIPE(gemvIq4xs2Pipe, "gemv_IQ4_XS_2");
         MK_PIPE(gemvQ5k2Pipe, "gemv_Q5_K_2");
+        MK_PIPE(gemvQ802Pipe, "gemv_Q8_0_2");
+        MK_PIPE(gemvIq4xs4Pipe, "gemv_IQ4_XS_4");
+        MK_PIPE(gemvQ5k4Pipe, "gemv_Q5_K_4");
+        MK_PIPE(gemvQ804Pipe, "gemv_Q8_0_4");
         for (int k = 0; k < MOE_KIND_COUNT; k++) {
             char nm[64];
             snprintf(nm, sizeof(nm), "moe_fgu_%s", MOE_KIND_NAMES[k]); MK_PIPE(fguPipe[k], nm);
@@ -392,6 +469,14 @@ void *qwen4_metal_stage_create(const char *shader_dir, const char *manifest_path
         MK_PIPE(qsaScorePipe, "qsa_score");
         MK_PIPE(qsaTopkPipe, "qsa_topk_512");
         MK_PIPE(qsaSparsePipe, "qsa_sparse_attn_q8");
+        MK_PIPE(dfTapPipe, "df_tap_copy");
+        MK_PIPE(dfConvPipe, "df_conv");
+        MK_PIPE(dfRopePipe, "df_rope");
+        MK_PIPE(dfKvPipe, "df_kv_store");
+        MK_PIPE(dfAttnPipe, "df_causal_attn");
+        MK_PIPE(dfAddPipe, "df_add");
+        MK_PIPE(dfTopk1Pipe, "df_topk_pass1");
+        MK_PIPE(dfTopk2Pipe, "df_topk_pass2");
         #undef MK_PIPE
 
         // RoPE inv_freq
@@ -400,10 +485,17 @@ void *qwen4_metal_stage_create(const char *shader_dir, const char *manifest_path
         double theta = [cfg[@"rope_theta"] doubleValue];
         for (int j = 0; j < 32; j++) invP[j] = (float)pow(theta, -2.0 * j / 64.0);
 
-        if (first == 0) {
-            NSDictionary *te = tensors[@"token_embd.weight"];
-            ctx->embTable = load_raw_buf(dev, fds[[te[@"shard"] intValue]], [te[@"offset"] unsignedLongLongValue], [te[@"nbytes"] unsignedLongLongValue]);
-            if (!ctx->embTable) goto fail;
+        {
+            NSDictionary *teInfo = tensors[@"token_embd.weight"];
+            if (teInfo) {
+                ctx->embShardPath = paths[[teInfo[@"shard"] intValue]];
+                ctx->embOffset = [teInfo[@"offset"] unsignedLongLongValue];
+                ctx->embRowBytes = [teInfo[@"row_bytes"] unsignedLongLongValue];
+            }
+            if (first == 0) {
+                ctx->embTable = load_raw_buf(dev, fds[[teInfo[@"shard"] intValue]], ctx->embOffset, [teInfo[@"nbytes"] unsignedLongLongValue]);
+                if (!ctx->embTable) goto fail;
+            }
         }
         if (last == ctx->totalLayers) {
             ctx->outHcNorm = load_f32_vec(dev, fds, tensors, @"output_hc_norm.weight");
@@ -631,6 +723,14 @@ int qwen4_metal_stage_forward(
 
             // Attention HC mix
             enc_hc_mix(enc, ctx, L->hcAttnNorm, L->hcAttnDownInj, L->hcAttnUp, ctx->resBuf, ctx->hBuf, ctx->hcInjBuf, count, YES);
+            if (ctx->dflash && L->index < 64 && ctx->dflash->tapIndexForLayer[L->index] >= 0) {
+                DfTapParams tp = { count, 2048, ctx->dflash->numTargets, (uint32_t)ctx->dflash->tapIndexForLayer[L->index] };
+                [enc setComputePipelineState:ctx->dfTapPipe];
+                [enc setBuffer:ctx->hBuf offset:0 atIndex:0];
+                [enc setBuffer:ctx->dflash->featBuf offset:0 atIndex:1];
+                [enc setBytes:&tp length:sizeof(tp) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake((count * 2048u + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
 
             if (L->recurrent) {
                 enc_gemv(enc, ctx, L->qkvGate, ctx->hBuf, 0, ctx->qkvBuf, 0, count, 8192, 0, 8192);
@@ -862,6 +962,7 @@ int qwen4_metal_stage_forward(
         if (cb.status != MTLCommandBufferStatusCompleted) return -4;
 
         ctx->position += count;
+        if (ctx->dflash) ctx->dflash->tappedCount = count;
         if (capture_snaps) {
             ctx->verifyStartPos = startPos;
             ctx->verifyCount = count;
@@ -911,6 +1012,7 @@ void qwen4_metal_stage_reset(void *handle) {
         }
         if (ctx->pleHistory) memset(ctx->pleHistory.contents, 0, ctx->pleHistory.length);
         if (ctx->mtp) ctx->mtp->position = 0;
+        if (ctx->dflash) { ctx->dflash->tappedCount = 0; ctx->dflash->ctxLen = 0; }
     }
 }
 
@@ -1170,6 +1272,463 @@ void qwen4_metal_mtp_reset(void *handle) {
     if (!handle) return;
     MetalStageCtx *ctx = (__bridge MetalStageCtx *)handle;
     if (ctx->mtp) ctx->mtp->position = 0;
+}
+
+// ---- Native Metal DFlash2 Drafter ----
+
+static const uint16_t *df_st_ptr(const uint8_t *base, uint64_t dataStart, NSDictionary *hdr, NSString *name, uint64_t *outBytes) {
+    NSDictionary *e = hdr[name];
+    if (!e) { fprintf(stderr, "[metal_dflash] missing tensor %s\n", name.UTF8String); return NULL; }
+    NSArray *offs = e[@"data_offsets"];
+    uint64_t o0 = [offs[0] unsignedLongLongValue];
+    uint64_t o1 = [offs[1] unsignedLongLongValue];
+    if (outBytes) *outBytes = o1 - o0;
+    return (const uint16_t *)(base + dataStart + o0);
+}
+
+static id<MTLBuffer> df_load_f32(id<MTLDevice> dev, const uint8_t *base, uint64_t dataStart, NSDictionary *hdr, NSString *name) {
+    uint64_t nbytes = 0;
+    const uint16_t *src = df_st_ptr(base, dataStart, hdr, name, &nbytes);
+    if (!src) return nil;
+    uint64_t n = nbytes / 2;
+    id<MTLBuffer> b = [dev newBufferWithLength:(NSUInteger)(n * 4) options:MTLResourceStorageModeShared];
+    float *dst = (float *)b.contents;
+    for (uint64_t i = 0; i < n; i++) dst[i] = bf16_to_f32(src[i]);
+    return b;
+}
+
+static MetalMat *df_load_q8(id<MTLDevice> dev, const uint8_t *base, uint64_t dataStart, NSDictionary *hdr, NSString *name, uint32_t rows, uint32_t cols) {
+    uint64_t nbytes = 0;
+    const uint16_t *src = df_st_ptr(base, dataStart, hdr, name, &nbytes);
+    if (!src || nbytes != (uint64_t)rows * cols * 2ULL) {
+        fprintf(stderr, "[metal_dflash] shape mismatch for %s\n", name.UTF8String);
+        return nil;
+    }
+    uint32_t blocksPerRow = cols / 32u;
+    uint32_t rowBytes = blocksPerRow * 34u;
+    uint64_t total = ((uint64_t)rows * rowBytes + 15ULL) & ~15ULL;
+    id<MTLBuffer> buf = [dev newBufferWithLength:(NSUInteger)total options:MTLResourceStorageModeShared];
+    uint8_t *out = (uint8_t *)buf.contents;
+    float tmp[32];
+    for (uint32_t r = 0; r < rows; r++) {
+        const uint16_t *sRow = src + (uint64_t)r * cols;
+        uint8_t *dRow = out + (uint64_t)r * rowBytes;
+        for (uint32_t b = 0; b < blocksPerRow; b++) {
+            float amax = 0.0f;
+            const uint16_t *sb = sRow + b * 32u;
+            for (int i = 0; i < 32; i++) {
+                float v = bf16_to_f32(sb[i]);
+                tmp[i] = v;
+                float a = fabsf(v);
+                if (a > amax) amax = a;
+            }
+            __fp16 d16 = (__fp16)(amax / 127.0f);
+            float d32 = (float)d16;
+            float inv = d32 > 0.0f ? (1.0f / d32) : 0.0f;
+            uint8_t *db = dRow + b * 34u;
+            memcpy(db, &d16, 2);
+            int8_t *qs = (int8_t *)(db + 2);
+            for (int i = 0; i < 32; i++) {
+                int q = (int)lrintf(tmp[i] * inv);
+                if (q > 127) q = 127;
+                else if (q < -127) q = -127;
+                qs[i] = (int8_t)q;
+            }
+        }
+    }
+    MetalMat *m = [MetalMat new];
+    m->kind = DENSE_Q8_0;
+    m->rows = rows;
+    m->cols = cols;
+    m->rowBytes = rowBytes;
+    m->buf = buf;
+    return m;
+}
+
+static void df_read_emb_row(MetalStageCtx *ctx, MetalDFlash *D, uint32_t token, float *dst) {
+    if (ctx->embTable) {
+        const uint16_t *src = (const uint16_t *)ctx->embTable.contents + (uint64_t)token * 2048ULL;
+        for (int i = 0; i < 2048; i++) dst[i] = bf16_to_f32(src[i]);
+        return;
+    }
+    uint16_t raw[2048];
+    off_t off = (off_t)(D->embOffset + (uint64_t)token * D->embRowBytes);
+    ssize_t n = pread(D->embFd, raw, 2048 * sizeof(uint16_t), off);
+    if (n == (ssize_t)(2048 * sizeof(uint16_t))) {
+        for (int i = 0; i < 2048; i++) dst[i] = bf16_to_f32(raw[i]);
+    } else {
+        memset(dst, 0, 2048 * sizeof(float));
+    }
+}
+
+int qwen4_metal_dflash_load(void *handle, const char *dflash_dir) {
+    @autoreleasepool {
+        if (!handle || !dflash_dir) return -1;
+        MetalStageCtx *ctx = (__bridge MetalStageCtx *)handle;
+        id<MTLDevice> dev = ctx->device;
+        NSString *dir = @(dflash_dir);
+        NSError *err = nil;
+        NSData *cfgData = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"config.json"]];
+        NSDictionary *rawCfg = cfgData ? [NSJSONSerialization JSONObjectWithData:cfgData options:0 error:&err] : nil;
+        if (!rawCfg) { fprintf(stderr, "[metal_dflash] invalid config.json\n"); return -2; }
+        NSDictionary *dc = rawCfg[@"dflash_config"];
+        NSArray *tids = dc[@"target_layer_ids"];
+        if (!tids || tids.count == 0) return -3;
+
+        MetalDFlash *D = [MetalDFlash new];
+        D->stMap = NULL; D->stMapSize = 0; D->embFd = -1;
+        D->hidden = [rawCfg[@"hidden_size"] unsignedIntValue];
+        D->vocab = [rawCfg[@"vocab_size"] unsignedIntValue];
+        D->numLayers = [rawCfg[@"num_hidden_layers"] unsignedIntValue];
+        D->inter = [rawCfg[@"intermediate_size"] unsignedIntValue];
+        D->heads = [rawCfg[@"num_attention_heads"] unsignedIntValue];
+        D->kvHeads = [rawCfg[@"num_key_value_heads"] unsignedIntValue];
+        D->headDim = rawCfg[@"head_dim"] ? [rawCfg[@"head_dim"] unsignedIntValue] : (D->hidden / D->heads);
+        D->eps = rawCfg[@"rms_norm_eps"] ? [rawCfg[@"rms_norm_eps"] floatValue] : 1e-6f;
+        D->ropeTheta = rawCfg[@"rope_theta"] ? [rawCfg[@"rope_theta"] floatValue] : 10000000.0f;
+        D->causal = rawCfg[@"is_causal"] ? ([rawCfg[@"is_causal"] boolValue] ? 1u : 0u) : 1u;
+        D->slidingWindow = (rawCfg[@"sliding_window"] && rawCfg[@"sliding_window"] != [NSNull null]) ? [rawCfg[@"sliding_window"] unsignedIntValue] : 2048u;
+        D->blockSize = dc[@"block_size"] ? [dc[@"block_size"] unsignedIntValue] : 8u;
+        D->maskTokenId = [dc[@"mask_token_id"] unsignedIntValue];
+        D->convGroupSize = dc[@"conv_group_size"] ? [dc[@"conv_group_size"] unsignedIntValue] : 16u;
+        D->convGroups = D->hidden / D->convGroupSize;
+        D->selectorRank = dc[@"selector_rank"] ? [dc[@"selector_rank"] unsignedIntValue] : 256u;
+        D->selectorTopK = dc[@"selector_top_k"] ? [dc[@"selector_top_k"] unsignedIntValue] : 16u;
+        D->numTargets = (uint32_t)tids.count;
+        for (int i = 0; i < 64; i++) D->tapIndexForLayer[i] = -1;
+        for (uint32_t i = 0; i < D->numTargets; i++) {
+            int tapLayer = [tids[i] intValue] + 1;
+            if (tapLayer < (int)ctx->first || tapLayer >= (int)ctx->last || tapLayer >= 64) {
+                fprintf(stderr, "[metal_dflash] tap layer %d outside stage [%u, %u)\n", tapLayer, ctx->first, ctx->last);
+                return -4;
+            }
+            D->tapIndexForLayer[tapLayer] = (int)i;
+        }
+
+        // mmap model.safetensors
+        NSString *stPath = [dir stringByAppendingPathComponent:@"model.safetensors"];
+        int stFd = open(stPath.UTF8String, O_RDONLY);
+        if (stFd < 0) return -5;
+        struct stat stStat;
+        if (fstat(stFd, &stStat) != 0 || stStat.st_size < 16) { close(stFd); return -5; }
+        void *map = mmap(NULL, (size_t)stStat.st_size, PROT_READ, MAP_PRIVATE, stFd, 0);
+        close(stFd);
+        if (map == MAP_FAILED) return -6;
+        D->stMap = map;
+        D->stMapSize = (size_t)stStat.st_size;
+
+        uint64_t hLen = 0;
+        memcpy(&hLen, map, 8);
+        if (hLen == 0 || 8ULL + hLen > (uint64_t)stStat.st_size) return -7;
+        NSData *hData = [NSData dataWithBytesNoCopy:(uint8_t *)map + 8 length:(NSUInteger)hLen freeWhenDone:NO];
+        NSDictionary *hdr = [NSJSONSerialization JSONObjectWithData:hData options:0 error:&err];
+        if (!hdr) return -8;
+        uint64_t dataStart = 8ULL + hLen;
+        const uint8_t *base = (const uint8_t *)map;
+
+        D->fc = df_load_q8(dev, base, dataStart, hdr, @"fc.weight", D->hidden, D->numTargets * D->hidden);
+        D->hiddenNorm = df_load_f32(dev, base, dataStart, hdr, @"hidden_norm.weight");
+        D->norm = df_load_f32(dev, base, dataStart, hdr, @"norm.weight");
+        D->hiddenProj = df_load_q8(dev, base, dataStart, hdr, @"candidate_selector.hidden_projection.weight", D->selectorRank, D->hidden);
+        D->predCodebook = df_st_ptr(base, dataStart, hdr, @"candidate_selector.predecessor_codebook", NULL);
+        D->succCodebook = df_st_ptr(base, dataStart, hdr, @"candidate_selector.successor_codebook", NULL);
+        if (!D->fc || !D->hiddenNorm || !D->norm || !D->hiddenProj || !D->predCodebook || !D->succCodebook) return -9;
+
+        size_t kvBytes = (size_t)D->kvHeads * D->slidingWindow * D->headDim * 4;
+        D->layers = [NSMutableArray arrayWithCapacity:D->numLayers];
+        for (uint32_t l = 0; l < D->numLayers; l++) {
+            NSString *p = [NSString stringWithFormat:@"layers.%u.", l];
+            MetalDFlashLayer *L = [MetalDFlashLayer new];
+            L->ln1 = df_load_f32(dev, base, dataStart, hdr, [p stringByAppendingString:@"input_layernorm.weight"]);
+            L->ln2 = df_load_f32(dev, base, dataStart, hdr, [p stringByAppendingString:@"post_attention_layernorm.weight"]);
+            L->qNorm = df_load_f32(dev, base, dataStart, hdr, [p stringByAppendingString:@"self_attn.q_norm.weight"]);
+            L->kNorm = df_load_f32(dev, base, dataStart, hdr, [p stringByAppendingString:@"self_attn.k_norm.weight"]);
+            L->attnConvBase = df_load_f32(dev, base, dataStart, hdr, [p stringByAppendingString:@"attention_conv.base_kernel"]);
+            L->mlpConvBase = df_load_f32(dev, base, dataStart, hdr, [p stringByAppendingString:@"mlp_conv.base_kernel"]);
+            L->attnConvProj = df_load_q8(dev, base, dataStart, hdr, [p stringByAppendingString:@"attention_conv.kernel_projection.weight"], 4 * D->convGroups, D->hidden);
+            L->mlpConvProj = df_load_q8(dev, base, dataStart, hdr, [p stringByAppendingString:@"mlp_conv.kernel_projection.weight"], 4 * D->convGroups, D->hidden);
+            L->q = df_load_q8(dev, base, dataStart, hdr, [p stringByAppendingString:@"self_attn.q_proj.weight"], D->heads * D->headDim, D->hidden);
+            L->k = df_load_q8(dev, base, dataStart, hdr, [p stringByAppendingString:@"self_attn.k_proj.weight"], D->kvHeads * D->headDim, D->hidden);
+            L->v = df_load_q8(dev, base, dataStart, hdr, [p stringByAppendingString:@"self_attn.v_proj.weight"], D->kvHeads * D->headDim, D->hidden);
+            L->o = df_load_q8(dev, base, dataStart, hdr, [p stringByAppendingString:@"self_attn.o_proj.weight"], D->hidden, D->heads * D->headDim);
+            L->gate = df_load_q8(dev, base, dataStart, hdr, [p stringByAppendingString:@"mlp.gate_proj.weight"], D->inter, D->hidden);
+            L->up = df_load_q8(dev, base, dataStart, hdr, [p stringByAppendingString:@"mlp.up_proj.weight"], D->inter, D->hidden);
+            L->down = df_load_q8(dev, base, dataStart, hdr, [p stringByAppendingString:@"mlp.down_proj.weight"], D->hidden, D->inter);
+            L->kCache = [dev newBufferWithLength:kvBytes options:MTLResourceStorageModePrivate];
+            L->vCache = [dev newBufferWithLength:kvBytes options:MTLResourceStorageModePrivate];
+            if (!L->ln1 || !L->q || !L->down) return -10;
+            [D->layers addObject:L];
+        }
+
+        // Open embFd for on-demand 4 KiB row reads if first > 0
+        if (!ctx->embTable && ctx->embShardPath) {
+            D->embFd = open(ctx->embShardPath.UTF8String, O_RDONLY);
+            D->embOffset = ctx->embOffset;
+            D->embRowBytes = ctx->embRowBytes;
+            if (D->embFd < 0) return -11;
+        }
+        df_read_emb_row(ctx, D, D->maskTokenId, D->maskEmb);
+
+        // Scratch buffers
+        MTLResourceOptions sh = MTLResourceStorageModeShared;
+        MTLResourceOptions pr = MTLResourceStorageModePrivate;
+        uint32_t B = D->blockSize, R = B - 1;
+        uint32_t qo = D->heads * D->headDim, kvo = D->kvHeads * D->headDim;
+        uint32_t maxTap = ctx->maxTokens > 8 ? ctx->maxTokens : 8;
+        D->featBuf = [dev newBufferWithLength:(size_t)maxTap * D->numTargets * D->hidden * 4 options:pr];
+        D->cxBuf = [dev newBufferWithLength:(size_t)maxTap * D->hidden * 4 options:pr];
+        D->cnBuf = [dev newBufferWithLength:(size_t)maxTap * D->hidden * 4 options:pr];
+        D->ckBuf = [dev newBufferWithLength:(size_t)maxTap * kvo * 4 options:pr];
+        D->ckNormBuf = [dev newBufferWithLength:(size_t)maxTap * kvo * 4 options:pr];
+        D->cvBuf = [dev newBufferWithLength:(size_t)maxTap * kvo * 4 options:pr];
+        D->hBuf = [dev newBufferWithLength:(size_t)B * D->hidden * 4 options:sh];
+        D->nBuf = [dev newBufferWithLength:(size_t)B * D->hidden * 4 options:pr];
+        D->aBuf = [dev newBufferWithLength:(size_t)B * D->hidden * 4 options:pr];
+        D->tBuf = [dev newBufferWithLength:(size_t)B * D->hidden * 4 options:pr];
+        D->kpBuf = [dev newBufferWithLength:(size_t)B * 4 * D->convGroups * 4 options:pr];
+        D->qbBuf = [dev newBufferWithLength:(size_t)B * qo * 4 options:pr];
+        D->qbNormBuf = [dev newBufferWithLength:(size_t)B * qo * 4 options:pr];
+        D->kbBuf = [dev newBufferWithLength:(size_t)B * kvo * 4 options:pr];
+        D->kbNormBuf = [dev newBufferWithLength:(size_t)B * kvo * 4 options:pr];
+        D->vbBuf = [dev newBufferWithLength:(size_t)B * kvo * 4 options:pr];
+        D->attBuf = [dev newBufferWithLength:(size_t)B * qo * 4 options:pr];
+        D->gBuf = [dev newBufferWithLength:(size_t)B * D->inter * 4 options:pr];
+        D->uBuf = [dev newBufferWithLength:(size_t)B * D->inter * 4 options:pr];
+        D->finBuf = [dev newBufferWithLength:(size_t)R * D->hidden * 4 options:pr];
+        D->logitsBuf = [dev newBufferWithLength:(size_t)R * D->vocab * 4 options:pr];
+        D->topScBuf = [dev newBufferWithLength:(size_t)R * 64 * 2 * D->selectorTopK * 4 options:pr];
+        D->topOutBuf = [dev newBufferWithLength:(size_t)R * 2 * D->selectorTopK * 4 options:sh];
+        D->hgOutBuf = [dev newBufferWithLength:(size_t)R * D->selectorRank * 4 options:sh];
+        D->tappedCount = 0;
+        D->ctxLen = 0;
+        ctx->dflash = D;
+        return 0;
+    }
+}
+
+int qwen4_metal_dflash_commit_context(void *handle, uint32_t count, uint32_t pos0) {
+    @autoreleasepool {
+        if (!handle) return -1;
+        MetalStageCtx *ctx = (__bridge MetalStageCtx *)handle;
+        MetalDFlash *D = ctx->dflash;
+        if (!D || count < 1 || count > D->tappedCount) return 0;
+
+        id<MTLCommandBuffer> cb = [ctx->queue commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+        enc_gemv(enc, ctx, D->fc, D->featBuf, 0, D->cxBuf, 0, count, D->hidden, 0, D->hidden);
+        enc_norm(enc, ctx, D->cxBuf, 0, D->hiddenNorm, D->cnBuf, 0, count, D->hidden, 1, D->hidden, D->hidden, 0);
+
+        uint32_t kvo = D->kvHeads * D->headDim;
+        DfRopeParams rp = { count, D->kvHeads, D->headDim, pos0, D->ropeTheta, 0, 0, 0 };
+        DfKvParams kp = { count, D->kvHeads, D->headDim, D->slidingWindow, pos0, 0, 0, 0 };
+        for (MetalDFlashLayer *L in D->layers) {
+            enc_gemv(enc, ctx, L->k, D->cnBuf, 0, D->ckBuf, 0, count, kvo, 0, kvo);
+            enc_gemv(enc, ctx, L->v, D->cnBuf, 0, D->cvBuf, 0, count, kvo, 0, kvo);
+            enc_norm(enc, ctx, D->ckBuf, 0, L->kNorm, D->ckNormBuf, 0, count, D->headDim, D->kvHeads, kvo, D->headDim, 0);
+            [enc setComputePipelineState:ctx->dfRopePipe];
+            [enc setBuffer:D->ckNormBuf offset:0 atIndex:0];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake((count * D->kvHeads * (D->headDim / 2) + 127) / 128, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc setComputePipelineState:ctx->dfKvPipe];
+            [enc setBuffer:D->ckNormBuf offset:0 atIndex:0];
+            [enc setBuffer:D->cvBuf offset:0 atIndex:1];
+            [enc setBuffer:L->kCache offset:0 atIndex:2];
+            [enc setBuffer:L->vCache offset:0 atIndex:3];
+            [enc setBytes:&kp length:sizeof(kp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((count * kvo + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        [enc endEncoding];
+        [cb commit];
+        // Async on FIFO command queue: next draft or forward waits automatically!
+        D->ctxLen = pos0 + count;
+        D->tappedCount = 0;
+        return 0;
+    }
+}
+
+int qwen4_metal_dflash_draft(void *handle, uint32_t verified_token, uint32_t pos, uint32_t K, uint32_t *out_drafts) {
+    @autoreleasepool {
+        if (!handle || !out_drafts) return -1;
+        MetalStageCtx *ctx = (__bridge MetalStageCtx *)handle;
+        MetalDFlash *D = ctx->dflash;
+        if (!D || !ctx->lmHead) return -2;
+
+        uint32_t R = K < 1 ? 1 : (K >= D->blockSize ? D->blockSize - 1 : K);
+        uint32_t Bf = D->causal ? (R + 1) : D->blockSize;
+
+        // Row 0 = verifiedToken embedding, Rows 1..Bf-1 = maskToken embedding
+        float *hPtr = (float *)D->hBuf.contents;
+        df_read_emb_row(ctx, D, verified_token, hPtr);
+        for (uint32_t r = 1; r < Bf; r++) {
+            memcpy(hPtr + (size_t)r * D->hidden, D->maskEmb, D->hidden * sizeof(float));
+        }
+
+        uint32_t qo = D->heads * D->headDim;
+        uint32_t kvo = D->kvHeads * D->headDim;
+        uint32_t convN = Bf * D->hidden;
+        uint32_t convWg = (convN + 255u) / 256u;
+
+        DfConvParams preConv = { Bf, D->hidden, D->convGroupSize, 0, 0, D->convGroups, 0, 0 };
+        DfConvParams postConv = { Bf, D->hidden, D->convGroupSize, 2 * D->convGroups, 2 * D->hidden, D->convGroups, 0, 0 };
+        DfRopeParams ropeQ = { Bf, D->heads, D->headDim, pos, D->ropeTheta, 0, 0, 0 };
+        DfRopeParams ropeK = { Bf, D->kvHeads, D->headDim, pos, D->ropeTheta, 0, 0, 0 };
+        DfKvParams storeP = { Bf, D->kvHeads, D->headDim, D->slidingWindow, pos, 0, 0, 0 };
+        DfAttnParams attnP = { Bf, D->heads, D->kvHeads, D->headDim, D->slidingWindow, pos, D->causal, 1.0f / sqrtf((float)D->headDim) };
+
+        id<MTLCommandBuffer> cb = [ctx->queue commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+        for (MetalDFlashLayer *L in D->layers) {
+            // Attention sublayer
+            enc_norm(enc, ctx, D->hBuf, 0, L->ln1, D->nBuf, 0, Bf, D->hidden, 1, D->hidden, D->hidden, 0);
+            enc_gemv(enc, ctx, L->attnConvProj, D->nBuf, 0, D->kpBuf, 0, Bf, 4 * D->convGroups, 0, 4 * D->convGroups);
+            [enc setComputePipelineState:ctx->dfConvPipe];
+            [enc setBuffer:D->nBuf offset:0 atIndex:0];
+            [enc setBuffer:D->kpBuf offset:0 atIndex:1];
+            [enc setBuffer:L->attnConvBase offset:0 atIndex:2];
+            [enc setBuffer:D->aBuf offset:0 atIndex:3];
+            [enc setBytes:&preConv length:sizeof(preConv) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(convWg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            enc_gemv(enc, ctx, L->q, D->aBuf, 0, D->qbBuf, 0, Bf, qo, 0, qo);
+            enc_gemv(enc, ctx, L->k, D->aBuf, 0, D->kbBuf, 0, Bf, kvo, 0, kvo);
+            enc_gemv(enc, ctx, L->v, D->aBuf, 0, D->vbBuf, 0, Bf, kvo, 0, kvo);
+            enc_norm(enc, ctx, D->qbBuf, 0, L->qNorm, D->qbNormBuf, 0, Bf, D->headDim, D->heads, qo, D->headDim, 0);
+            enc_norm(enc, ctx, D->kbBuf, 0, L->kNorm, D->kbNormBuf, 0, Bf, D->headDim, D->kvHeads, kvo, D->headDim, 0);
+
+            [enc setComputePipelineState:ctx->dfRopePipe];
+            [enc setBuffer:D->qbNormBuf offset:0 atIndex:0];
+            [enc setBytes:&ropeQ length:sizeof(ropeQ) atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake((Bf * D->heads * (D->headDim / 2) + 127) / 128, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc setBuffer:D->kbNormBuf offset:0 atIndex:0];
+            [enc setBytes:&ropeK length:sizeof(ropeK) atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake((Bf * D->kvHeads * (D->headDim / 2) + 127) / 128, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:ctx->dfKvPipe];
+            [enc setBuffer:D->kbNormBuf offset:0 atIndex:0];
+            [enc setBuffer:D->vbBuf offset:0 atIndex:1];
+            [enc setBuffer:L->kCache offset:0 atIndex:2];
+            [enc setBuffer:L->vCache offset:0 atIndex:3];
+            [enc setBytes:&storeP length:sizeof(storeP) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((Bf * kvo + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [enc setComputePipelineState:ctx->dfAttnPipe];
+            [enc setBuffer:D->qbNormBuf offset:0 atIndex:0];
+            [enc setBuffer:L->kCache offset:0 atIndex:1];
+            [enc setBuffer:L->vCache offset:0 atIndex:2];
+            [enc setBuffer:D->attBuf offset:0 atIndex:3];
+            [enc setBytes:&attnP length:sizeof(attnP) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(D->heads, Bf, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            enc_gemv(enc, ctx, L->o, D->attBuf, 0, D->tBuf, 0, Bf, D->hidden, 0, D->hidden);
+            [enc setComputePipelineState:ctx->dfConvPipe];
+            [enc setBuffer:D->tBuf offset:0 atIndex:0];
+            [enc setBuffer:D->kpBuf offset:0 atIndex:1];
+            [enc setBuffer:L->attnConvBase offset:0 atIndex:2];
+            [enc setBuffer:D->aBuf offset:0 atIndex:3];
+            [enc setBytes:&postConv length:sizeof(postConv) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(convWg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [enc setComputePipelineState:ctx->dfAddPipe];
+            [enc setBuffer:D->hBuf offset:0 atIndex:0];
+            [enc setBuffer:D->aBuf offset:0 atIndex:1];
+            [enc setBytes:&convN length:4 atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(convWg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            // MLP sublayer
+            enc_norm(enc, ctx, D->hBuf, 0, L->ln2, D->nBuf, 0, Bf, D->hidden, 1, D->hidden, D->hidden, 0);
+            enc_gemv(enc, ctx, L->mlpConvProj, D->nBuf, 0, D->kpBuf, 0, Bf, 4 * D->convGroups, 0, 4 * D->convGroups);
+            [enc setComputePipelineState:ctx->dfConvPipe];
+            [enc setBuffer:D->nBuf offset:0 atIndex:0];
+            [enc setBuffer:D->kpBuf offset:0 atIndex:1];
+            [enc setBuffer:L->mlpConvBase offset:0 atIndex:2];
+            [enc setBuffer:D->aBuf offset:0 atIndex:3];
+            [enc setBytes:&preConv length:sizeof(preConv) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(convWg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            enc_gemv(enc, ctx, L->gate, D->aBuf, 0, D->gBuf, 0, Bf, D->inter, 0, D->inter);
+            enc_gemv(enc, ctx, L->up, D->aBuf, 0, D->uBuf, 0, Bf, D->inter, 0, D->inter);
+            uint32_t siluN = Bf * D->inter;
+            [enc setComputePipelineState:ctx->siluPipe];
+            [enc setBuffer:D->gBuf offset:0 atIndex:0];
+            [enc setBuffer:D->uBuf offset:0 atIndex:1];
+            [enc setBytes:&siluN length:4 atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((siluN + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc_gemv(enc, ctx, L->down, D->uBuf, 0, D->tBuf, 0, Bf, D->hidden, 0, D->hidden);
+
+            [enc setComputePipelineState:ctx->dfConvPipe];
+            [enc setBuffer:D->tBuf offset:0 atIndex:0];
+            [enc setBuffer:D->kpBuf offset:0 atIndex:1];
+            [enc setBuffer:L->mlpConvBase offset:0 atIndex:2];
+            [enc setBuffer:D->aBuf offset:0 atIndex:3];
+            [enc setBytes:&postConv length:sizeof(postConv) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(convWg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [enc setComputePipelineState:ctx->dfAddPipe];
+            [enc setBuffer:D->hBuf offset:0 atIndex:0];
+            [enc setBuffer:D->aBuf offset:0 atIndex:1];
+            [enc setBytes:&convN length:4 atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(convWg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+
+        // Final norm on mask rows 1..R, target lmHead, top-K, selector hidden projection — all in ONE CB!
+        enc_norm(enc, ctx, D->hBuf, (uint64_t)D->hidden * 4, D->norm, D->finBuf, 0, R, D->hidden, 1, D->hidden, D->hidden, 0);
+        enc_gemv(enc, ctx, ctx->lmHead, D->finBuf, 0, D->logitsBuf, 0, R, D->vocab, 0, D->vocab);
+
+        DfTopkParams tkp = { D->vocab, D->selectorTopK, 64, 0 };
+        [enc setComputePipelineState:ctx->dfTopk1Pipe];
+        [enc setBuffer:D->logitsBuf offset:0 atIndex:0];
+        [enc setBuffer:D->topScBuf offset:0 atIndex:1];
+        [enc setBytes:&tkp length:sizeof(tkp) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(R, 64, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc setComputePipelineState:ctx->dfTopk2Pipe];
+        [enc setBuffer:D->topScBuf offset:0 atIndex:0];
+        [enc setBuffer:D->topOutBuf offset:0 atIndex:1];
+        [enc setBytes:&tkp length:sizeof(tkp) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(R, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        enc_gemv(enc, ctx, D->hiddenProj, D->finBuf, 0, D->hgOutBuf, 0, R, D->selectorRank, 0, D->selectorRank);
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return -4;
+
+        // Pairwise codebook path selector on host (~0.05 ms)
+        const float *topF = (const float *)D->topOutBuf.contents;
+        const uint32_t *topU = (const uint32_t *)D->topOutBuf.contents;
+        const float *hgF = (const float *)D->hgOutBuf.contents;
+        uint32_t rk = D->selectorRank;
+        float ag[512];
+        uint32_t prev = verified_token;
+        for (uint32_t t = 0; t < R; t++) {
+            const uint16_t *aRow = D->predCodebook + (uint64_t)prev * rk;
+            const float *gRow = hgF + (size_t)t * rk;
+            for (uint32_t j = 0; j < rk; j++) ag[j] = bf16_to_f32(aRow[j]) * gRow[j];
+            uint32_t base = t * 2u * D->selectorTopK;
+            uint32_t bestId = topU[base + D->selectorTopK];
+            float bestScore = -1e30f;
+            for (uint32_t ci = 0; ci < D->selectorTopK; ci++) {
+                uint32_t cid = topU[base + D->selectorTopK + ci];
+                if (cid >= D->vocab) continue;
+                const uint16_t *bRow = D->succCodebook + (uint64_t)cid * rk;
+                float score = topF[base + ci];
+                for (uint32_t j = 0; j < rk; j++) score += ag[j] * bf16_to_f32(bRow[j]);
+                if (score > bestScore) { bestScore = score; bestId = cid; }
+            }
+            out_drafts[t] = bestId;
+            prev = bestId;
+        }
+        return 0;
+    }
+}
+
+void qwen4_metal_dflash_reset(void *handle) {
+    if (!handle) return;
+    MetalStageCtx *ctx = (__bridge MetalStageCtx *)handle;
+    if (ctx->dflash) { ctx->dflash->tappedCount = 0; ctx->dflash->ctxLen = 0; }
 }
 
 void qwen4_metal_stage_destroy(void *handle) {

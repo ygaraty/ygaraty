@@ -46,6 +46,22 @@ const SYMBOLS = {
     parameters: ["pointer"] as const,
     result: "void" as const,
   },
+  qwen4_metal_dflash_load: {
+    parameters: ["pointer", "buffer"] as const,
+    result: "i32" as const,
+  },
+  qwen4_metal_dflash_commit_context: {
+    parameters: ["pointer", "u32", "u32"] as const,
+    result: "i32" as const,
+  },
+  qwen4_metal_dflash_draft: {
+    parameters: ["pointer", "u32", "u32", "u32", "buffer"] as const,
+    result: "i32" as const,
+  },
+  qwen4_metal_dflash_reset: {
+    parameters: ["pointer"] as const,
+    result: "void" as const,
+  },
 };
 
 function cstr(s: string): Uint8Array<ArrayBuffer> {
@@ -65,6 +81,7 @@ export class Qwen4MetalStage {
   readonly totalLayers: number;
   readonly hasPle: boolean;
   readonly hasMtp: boolean;
+  readonly hasDflash: boolean;
   readonly ple: Qwen4NgramLookup | null;
   position = 0;
   mtpPosition = 0;
@@ -74,7 +91,7 @@ export class Qwen4MetalStage {
   private pleBuf = new Float32Array(8 * 2048);
   private hidIn = new Float32Array(8 * 8192);
   private hidOut = new Float32Array(8 * 8192);
-  private draftOut = new Uint32Array(1);
+  private draftOut = new Uint32Array(8);
 
   constructor(
     libPath: string,
@@ -84,6 +101,7 @@ export class Qwen4MetalStage {
     last: number,
     context: number,
     mtpManifestPath?: string | null,
+    dflashDir?: string | null,
   ) {
     this.manifest = JSON.parse(Deno.readTextFileSync(manifestPath));
     this.manifest.config.context = context;
@@ -133,15 +151,25 @@ export class Qwen4MetalStage {
     );
     if (!this.handle) throw Error("qwen4_metal_stage_create failed");
 
-    if (mtpManifestPath && last === this.totalLayers) {
+    if (dflashDir && last === this.totalLayers) {
+      const rc = this.lib.symbols.qwen4_metal_dflash_load(
+        this.handle,
+        cstr(dflashDir),
+      );
+      if (rc !== 0) throw Error(`qwen4_metal_dflash_load failed (${rc})`);
+      this.hasDflash = true;
+      this.hasMtp = false;
+    } else if (mtpManifestPath && last === this.totalLayers) {
       const rc = this.lib.symbols.qwen4_metal_mtp_load(
         this.handle,
         cstr(mtpManifestPath),
       );
       if (rc !== 0) throw Error(`qwen4_metal_mtp_load failed (${rc})`);
       this.hasMtp = true;
+      this.hasDflash = false;
     } else {
       this.hasMtp = false;
+      this.hasDflash = false;
     }
   }
 
@@ -217,10 +245,12 @@ export class Qwen4MetalStage {
     const out = isFinal ? new Float32Array(0) : new Float32Array(tokens.length * 8192);
     for (let i = 0; i < tokens.length; i += 8) {
       const c = Math.min(8, tokens.length - i);
+      const startPos = this.position;
       const slice = tokens.subarray(i, i + c);
       this.tokIn.set(slice, 0);
-      const pleBuf = await this.fillPle(slice, this.position);
+      const pleBuf = await this.fillPle(slice, startPos);
       this.forwardChunk(c, pleBuf, null, false, !isFinal, false);
+      if (this.hasDflash) this.dflashCommitContext(c, startPos);
       if (!isFinal) out.set(this.hidOut.subarray(0, c * 8192), i * 8192);
     }
     return out;
@@ -229,11 +259,13 @@ export class Qwen4MetalStage {
   async prefillResiduals(tokens: Uint32Array, inputs: Float32Array[]): Promise<void> {
     for (let i = 0; i < tokens.length; i += 8) {
       const c = Math.min(8, tokens.length - i);
+      const startPos = this.position;
       const slice = tokens.subarray(i, i + c);
       this.tokIn.set(slice, 0);
       for (let j = 0; j < c; j++) this.hidIn.set(inputs[i + j], j * 8192);
-      const pleBuf = await this.fillPle(slice, this.position);
+      const pleBuf = await this.fillPle(slice, startPos);
       this.forwardChunk(c, pleBuf, this.hidIn, false, false, false);
+      if (this.hasDflash) this.dflashCommitContext(c, startPos);
     }
   }
 
@@ -275,6 +307,24 @@ export class Qwen4MetalStage {
     if (rc !== 0) throw Error(`qwen4_metal_mtp_step failed (${rc})`);
     this.mtpPosition++;
     return select ? this.draftOut[0] : -1;
+  }
+
+  dflashCommitContext(count: number, pos0: number): void {
+    if (!this.hasDflash) return;
+    const rc = this.lib.symbols.qwen4_metal_dflash_commit_context(this.handle, count, pos0);
+    if (rc !== 0) throw Error(`qwen4_metal_dflash_commit_context failed (${rc})`);
+  }
+
+  dflashDraft(verifiedToken: number, pos: number, K: number): Uint32Array {
+    const rc = this.lib.symbols.qwen4_metal_dflash_draft(
+      this.handle,
+      verifiedToken,
+      pos,
+      K,
+      this.draftOut,
+    );
+    if (rc !== 0) throw Error(`qwen4_metal_dflash_draft failed (${rc})`);
+    return new Uint32Array(this.draftOut.subarray(0, K));
   }
 
   reset(): void {

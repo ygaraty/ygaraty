@@ -97,9 +97,7 @@ try {
       activationBatch: true,
       activationBatchMax: useMetalStage ? 8 : 32,
       mtpVerify: true,
-      mtpHead: useMetalStage
-        ? Boolean(config.mtpManifest)
-        : Boolean(config.mtpManifest || dflashDir),
+      mtpHead: Boolean(config.mtpManifest || dflashDir),
       prefillBatch: useMetalStage
         ? 8
         : (config.slot === 0 && config.cpuExpertLibrary && Deno.build.os === "linux" ? 32 : 1),
@@ -120,6 +118,7 @@ try {
       joined.last,
       joined.context,
       config.mtpManifest,
+      dflashDir,
     );
     await (await request("/qwen4/ready", new Uint8Array())).arrayBuffer();
     console.log(
@@ -127,8 +126,8 @@ try {
         ready: true,
         executor: "metal-native",
         routedExperts: "metal-resident",
-        mtpHead: metalStage.hasMtp,
-        drafter: metalStage.hasMtp ? "metal-mtp" : "none",
+        mtpHead: metalStage.hasMtp || metalStage.hasDflash,
+        drafter: metalStage.hasDflash ? "metal-dflash2" : (metalStage.hasMtp ? "metal-mtp" : "none"),
         slot: config.slot,
         layers: [metalStage.first, metalStage.last],
       }),
@@ -180,15 +179,22 @@ try {
         const K = view.getUint32(0, true);
         const token = view.getUint32(4, true);
         const hidden = metalStage.first === 0 ? undefined : new Float32Array(raw.slice(8));
+        const startPos = metalStage.position;
         const nextTok = await metalStage.runToken(token, hidden);
+        if (metalStage.hasDflash) metalStage.dflashCommitContext(1, startPos);
         const out = new Uint32Array(1 + K);
         out[0] = nextTok;
-        if (K > 0 && metalStage.hasMtp) {
-          let dTok = metalStage.mtpStep(nextTok, 0, true);
-          out[1] = dTok;
-          for (let k = 1; k < K; k++) {
-            dTok = metalStage.mtpStep(dTok, 0xffffffff, true);
-            out[1 + k] = dTok;
+        if (K > 0) {
+          if (metalStage.hasDflash) {
+            const drafted = metalStage.dflashDraft(nextTok, startPos + 1, K);
+            for (let k = 0; k < K; k++) out[1 + k] = drafted[k];
+          } else if (metalStage.hasMtp) {
+            let dTok = metalStage.mtpStep(nextTok, 0, true);
+            out[1] = dTok;
+            for (let k = 1; k < K; k++) {
+              dTok = metalStage.mtpStep(dTok, 0xffffffff, true);
+              out[1 + k] = dTok;
+            }
           }
         }
         body = new Uint8Array(out.buffer);
@@ -214,22 +220,29 @@ try {
               await metalStage.ple.lookup(tokens[j], startPos + j);
             }
           }
-          if (metalStage.hasMtp) {
+          if (metalStage.hasDflash) {
+            metalStage.dflashCommitContext(accepted, startPos);
+          } else if (metalStage.hasMtp) {
             const rejectedExtra = Math.max(0, (M - 2) - Math.max(0, accepted - 2));
             metalStage.mtpPosition = Math.max(0, metalStage.mtpPosition - rejectedExtra);
           }
           const out = new Uint32Array(1 + accepted + K);
           out[0] = accepted;
           for (let j = 0; j < accepted; j++) out[1 + j] = preds[j];
-          if (K > 0 && metalStage.hasMtp) {
-            for (let j = 0; j + 1 < accepted; j++) {
-              metalStage.mtpStep(preds[j], j, false);
-            }
-            let dTok = metalStage.mtpStep(preds[accepted - 1], accepted - 1, true);
-            out[1 + accepted] = dTok;
-            for (let k = 1; k < K; k++) {
-              dTok = metalStage.mtpStep(dTok, 0xffffffff, true);
-              out[1 + accepted + k] = dTok;
+          if (K > 0) {
+            if (metalStage.hasDflash) {
+              const drafted = metalStage.dflashDraft(preds[accepted - 1], startPos + accepted, K);
+              for (let k = 0; k < K; k++) out[1 + accepted + k] = drafted[k];
+            } else if (metalStage.hasMtp) {
+              for (let j = 0; j + 1 < accepted; j++) {
+                metalStage.mtpStep(preds[j], j, false);
+              }
+              let dTok = metalStage.mtpStep(preds[accepted - 1], accepted - 1, true);
+              out[1 + accepted] = dTok;
+              for (let k = 1; k < K; k++) {
+                dTok = metalStage.mtpStep(dTok, 0xffffffff, true);
+                out[1 + accepted + k] = dTok;
+              }
             }
           }
           body = new Uint8Array(out.buffer);
@@ -260,6 +273,7 @@ try {
           const tokens = Uint32Array.from({ length: M }, (_, j) => view.getUint32((2 + j) * 4, true));
           const inputs = Array.from({ length: M }, (_, j) =>
             new Float32Array(raw.slice(floatBase + j * width * 4, floatBase + (j + 1) * width * 4)));
+          const startPos = metalStage.position;
           const preds = (await metalStage.verify(tokens, inputs)) as Uint32Array;
           let accepted = 1;
           for (let k = 0; k < M - 1; k++) {
@@ -267,22 +281,29 @@ try {
             else break;
           }
           metalStage.commitVerify(accepted);
-          if (metalStage.hasMtp) {
+          if (metalStage.hasDflash) {
+            metalStage.dflashCommitContext(accepted, startPos);
+          } else if (metalStage.hasMtp) {
             const rejectedExtra = Math.max(0, (M - 2) - Math.max(0, accepted - 2));
             metalStage.mtpPosition = Math.max(0, metalStage.mtpPosition - rejectedExtra);
           }
           const out = new Uint32Array(1 + accepted + K);
           out[0] = accepted;
           for (let j = 0; j < accepted; j++) out[1 + j] = preds[j];
-          if (K > 0 && metalStage.hasMtp) {
-            for (let j = 0; j + 1 < accepted; j++) {
-              metalStage.mtpStep(preds[j], j, false);
-            }
-            let dTok = metalStage.mtpStep(preds[accepted - 1], accepted - 1, true);
-            out[1 + accepted] = dTok;
-            for (let k = 1; k < K; k++) {
-              dTok = metalStage.mtpStep(dTok, 0xffffffff, true);
-              out[1 + accepted + k] = dTok;
+          if (K > 0) {
+            if (metalStage.hasDflash) {
+              const drafted = metalStage.dflashDraft(preds[accepted - 1], startPos + accepted, K);
+              for (let k = 0; k < K; k++) out[1 + accepted + k] = drafted[k];
+            } else if (metalStage.hasMtp) {
+              for (let j = 0; j + 1 < accepted; j++) {
+                metalStage.mtpStep(preds[j], j, false);
+              }
+              let dTok = metalStage.mtpStep(preds[accepted - 1], accepted - 1, true);
+              out[1 + accepted] = dTok;
+              for (let k = 1; k < K; k++) {
+                dTok = metalStage.mtpStep(dTok, 0xffffffff, true);
+                out[1 + accepted + k] = dTok;
+              }
             }
           }
           body = new Uint8Array(out.buffer);
@@ -301,12 +322,16 @@ try {
       } else if (operation === "prefill") {
         const token = new DataView(raw).getUint32(0, true);
         const hidden = metalStage.first === 0 ? undefined : new Float32Array(raw.slice(4));
+        const startPos = metalStage.position;
         await metalStage.advance(token, hidden);
+        if (metalStage.hasDflash) metalStage.dflashCommitContext(1, startPos);
       } else if (operation === "step-token" || operation === "step") {
         const token = new DataView(raw).getUint32(0, true);
         const hidden = metalStage.first === 0 ? undefined : new Float32Array(raw.slice(4));
+        const startPos = metalStage.position;
         if (metalStage.last === metalStage.totalLayers) {
           body = new Uint8Array(tokenBody(await metalStage.runToken(token, hidden)));
+          if (metalStage.hasDflash) metalStage.dflashCommitContext(1, startPos);
           if (operation === "step") {
             digest = Array.from(
               new Uint8Array(await crypto.subtle.digest("SHA-256", body)),
