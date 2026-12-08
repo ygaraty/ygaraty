@@ -755,9 +755,11 @@ kernel void moe_topk(
     threadgroup float pArr[256];
     pArr[tid] = prob;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float sum8 = 0.0f;
+    threadgroup float sum8;
     threadgroup uint32_t chosen[8];
     threadgroup float chosenW[8];
+    if (tid == 0u) sum8 = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint k = 0u; k < 8u; k++) {
         sv[tid] = pArr[tid];
         si[tid] = tid;
