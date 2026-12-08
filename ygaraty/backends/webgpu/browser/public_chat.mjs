@@ -629,6 +629,7 @@ async function sendMessage(text) {
     if (!usage) updateContextMeter();
     persistCurrent();
     setStatus('Ready', 'ready');
+    if (IS_BROWSER) refreshStatus();
   } catch (error) {
     controller.abort();
     const stopped = error.name === 'AbortError';
@@ -655,6 +656,23 @@ $('chat').onsubmit = async event => {
   $('message').oninput();
   await sendMessage(text);
 };
+
+if ($('toggle-theme') && IS_BROWSER) {
+  const applyTheme = mode => {
+    document.documentElement?.setAttribute?.('data-theme', mode);
+    $('toggle-theme').textContent = mode === 'dark' ? 'Light' : 'Dark';
+  };
+  const savedTheme = (() => { try { return localStorage.getItem('ygaraty.chat.theme'); } catch { return null; } })();
+  if (savedTheme === 'dark' || savedTheme === 'light') applyTheme(savedTheme);
+  $('toggle-theme').onclick = () => {
+    const cur = document.documentElement?.getAttribute?.('data-theme');
+    const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)')?.matches;
+    const isDark = cur ? cur === 'dark' : prefersDark;
+    const next = isDark ? 'light' : 'dark';
+    applyTheme(next);
+    try { localStorage.setItem('ygaraty.chat.theme', next); } catch {}
+  };
+}
 
 renderHistoryList();
 updateContextMeter(0);

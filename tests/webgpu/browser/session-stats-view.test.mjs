@@ -12,6 +12,17 @@ const status = {
 
 test('chat status bar: tokens, speed, TTFT, context, chats, network', () => {
   assert.equal(barText(status), '1,234 tokens · avg 19.8 tok/s · TTFT 0.61 s · context 4,608 · 0/1 chats · relay');
+  assert.equal(
+    barText({
+      ...status,
+      stats: {
+        ...status.stats,
+        tokens_per_s: {last: 44.2, average: 41.8},
+        ttft_s: {last: 0.19, average: 0.24},
+      },
+    }),
+    '1,234 tokens · 44.2 tok/s (avg 41.8 tok/s) · TTFT 0.19 s · context 4,608 · 0/1 chats · relay',
+  );
   assert.equal(barText({stats: {}}), '– tokens · avg – · TTFT – · context – · –/– chats · –');
   assert.match(barText({...status, network: 'WebRTC: A→B connected'}), /WebRTC: A→B connected$/);
 });

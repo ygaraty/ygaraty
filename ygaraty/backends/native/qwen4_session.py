@@ -213,6 +213,14 @@ class Session:
         self.mtp_drafts = mtp_drafts
         self.no_auth = bool(no_auth)
         self._last_sampling = (0.0, 1.0, 0, 0)
+        self.total_tokens = 0
+        self.completed_requests = 0
+        self.last_tok_s = None
+        self.tok_s_sum = 0.0
+        self.tok_s_count = 0
+        self.last_ttft_s = None
+        self.ttft_sum = 0.0
+        self.ttft_count = 0
         self.warmup_enabled = bool(warmup)
         self.warmed = not self.warmup_enabled
         self._warmup_started = False
@@ -292,6 +300,12 @@ class Session:
         ready = all(w["ready"] for w in workers) and self.warmed
         with self.chat_lock:
             active = self.max_chats - len(self.available)
+            total_tokens = self.total_tokens
+            completed = self.completed_requests
+            avg_tps = (self.tok_s_sum / self.tok_s_count) if self.tok_s_count else None
+            last_tps = self.last_tok_s
+            avg_ttft = (self.ttft_sum / self.ttft_count) if self.ttft_count else None
+            last_ttft = self.last_ttft_s
         return {
             "state": "ready" if ready else "unavailable",
             "network": "relay",
@@ -301,7 +315,13 @@ class Session:
                 "context_tokens": self.config["context"],
                 "slots": self.max_chats,
                 "warmed": self.warmed,
-                "stats": {"active_requests": active},
+                "stats": {
+                    "active_requests": active,
+                    "total_tokens": total_tokens if completed else None,
+                    "requests": {"completed": completed},
+                    "tokens_per_s": {"last": last_tps, "average": avg_tps},
+                    "ttft_s": {"last": last_ttft, "average": avg_ttft},
+                },
                 "workers": [
                     {"stage": chr(ord("A") + w["slot"]),
                      "state": "ready" if w["ready"] else "waiting"}
@@ -827,6 +847,19 @@ class Session:
             )
             elapsed = time.perf_counter() - started
             decode = sum(s["totalSeconds"] for s in samples[len(ids) - resumed :])
+            decode_tps = (len(generated) - 1) / decode if decode and len(generated) > 1 else None
+            if self.warmed:
+                with self.chat_lock:
+                    self.total_tokens += len(generated)
+                    self.completed_requests += 1
+                    if decode_tps is not None:
+                        self.last_tok_s = decode_tps
+                        self.tok_s_sum += decode_tps
+                        self.tok_s_count += 1
+                    if ttft is not None:
+                        self.last_ttft_s = ttft
+                        self.ttft_sum += ttft
+                        self.ttft_count += 1
             if conversation:
                 # The last sampled token has not been consumed by either worker.
                 retain = (conversation, settings, ids + generated[:-1])
