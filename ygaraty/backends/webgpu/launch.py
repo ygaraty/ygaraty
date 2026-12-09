@@ -474,6 +474,13 @@ def _add_launch_arguments(parser):
         action="store_true",
         help="Allow unauthenticated local API/chat access on loopback (127.0.0.1/localhost only)",
     )
+    parser.add_argument(
+        "--bg",
+        "--daemon",
+        dest="bg",
+        action="store_true",
+        help="Run in the background (detached; uses caffeinate on macOS; manage with ps/stop/logs/open)",
+    )
 
 
 def add_parser(commands):

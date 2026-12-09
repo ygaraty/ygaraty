@@ -15,8 +15,10 @@ from .qwen4_session import model_identity
 def invitation(value):
     url = urlsplit(value)
     fragment = parse_qs(url.fragment)
+    loopback = url.hostname in ("127.0.0.1", "localhost", "::1")
+    valid_scheme = url.scheme == "https" or (url.scheme == "http" and loopback)
     if (
-        url.scheme != "https"
+        not valid_scheme
         or not url.hostname
         or url.username
         or url.password
@@ -26,7 +28,9 @@ def invitation(value):
         or len(fragment.get("key", [])) != 1
         or len(fragment["key"][0]) < 32
     ):
-        raise ValueError("Expected an HTTPS Qwen4 contributor invitation")
+        raise ValueError(
+            "Expected an HTTPS Qwen4 contributor invitation (or HTTP on loopback)"
+        )
     return url._replace(fragment="", path="").geturl(), fragment["key"][0]
 
 

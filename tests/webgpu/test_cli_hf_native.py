@@ -277,5 +277,68 @@ class ToolCallingTests(unittest.TestCase):
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"city": "Lisbon"})
 
 
+class LoopbackHttpAndDaemonTests(unittest.TestCase):
+    def test_qwen4_invitation_allows_http_on_loopback_only(self):
+        from ygaraty.backends.native.qwen4_contributor import invitation
+
+        key = "k" * 40
+        url, parsed_key = invitation(f"http://127.0.0.1:8765/qwen4#family=qwen4&key={key}")
+        self.assertEqual(url, "http://127.0.0.1:8765")
+        self.assertEqual(parsed_key, key)
+        url2, _ = invitation(f"http://localhost:8765/qwen4#family=qwen4&key={key}")
+        self.assertEqual(url2, "http://localhost:8765")
+        with self.assertRaises(ValueError):
+            invitation(f"http://192.168.2.119:8765/qwen4#family=qwen4&key={key}")
+        url3, _ = invitation(f"https://192.168.2.119:8765/qwen4#family=qwen4&key={key}")
+        self.assertEqual(url3, "https://192.168.2.119:8765")
+
+    def test_daemon_registry_ps_logs_and_bg_command(self):
+        from ygaraty.backends.webgpu import daemon
+
+        cmd = daemon.strip_bg_flags(["run", "qwen4-35b-a3b", "--bg", "--port", "8765"])
+        self.assertNotIn("--bg", cmd)
+        self.assertIn("--no-terminal-chat", cmd)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sf = root / "sessions.json"
+            logf = root / "ygaraty.log"
+            logf.write_text("line1\nline2\nready\n")
+            with patch.dict(os.environ, {"YGARATY_SESSIONS_FILE": str(sf)}):
+                daemon.register_session(
+                    dict(
+                        id="qwen4-8765",
+                        pid=os.getpid(),
+                        model="qwen4-35b-a3b",
+                        host="127.0.0.1",
+                        port=8765,
+                        chat_url="http://127.0.0.1:8765/chat#key=abc",
+                        api_url="http://127.0.0.1:8765/v1",
+                        workspace=str(root),
+                        log_file=str(logf),
+                        started_at=1700000000,
+                    )
+                )
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = daemon.run_ps(argparse.Namespace(json=True))
+                self.assertEqual(rc, 0)
+                rows = json.loads(buf.getvalue())
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["id"], "qwen4-8765")
+
+                buf2 = io.StringIO()
+                with redirect_stdout(buf2):
+                    rc = daemon.run_logs(argparse.Namespace(target="qwen4-8765", lines=2, follow=False))
+                self.assertEqual(rc, 0)
+                self.assertEqual(buf2.getvalue().strip().splitlines(), ["line2", "ready"])
+
+                buf3 = io.StringIO()
+                with patch("webbrowser.open") as wb, redirect_stdout(buf3):
+                    rc = daemon.run_open(argparse.Namespace(target=None))
+                self.assertEqual(rc, 0)
+                wb.assert_called_once_with("http://127.0.0.1:8765/chat#key=abc")
+
+
 if __name__ == "__main__":
     unittest.main()

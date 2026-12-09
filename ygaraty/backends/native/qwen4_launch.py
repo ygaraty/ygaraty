@@ -192,18 +192,21 @@ def run(args, resolved=None):
                 "Qwen4 contributor invitations require an HTTPS origin"
             )
     elif not args.public:
-        address = (
-            (lan_address() if args.lan == "auto" else check_address(args.lan))
-            if args.lan
-            else "127.0.0.1"
-        )
         if args.lan:
+            address = (
+                lan_address() if args.lan == "auto" else check_address(args.lan)
+            )
             args.host = address
-        elif args.host not in ("127.0.0.1", "localhost"):
-            raise ValueError("Use --lan ADDRESS to serve Qwen4 on the network")
-        host = f"[{address}]" if ":" in address else address
-        args.public_url = f"https://{host}:{args.port}"
-        args.tls = lan_certificate(args.workspace / ".lan", address)
+            host = f"[{address}]" if ":" in address else address
+            args.public_url = f"https://{host}:{args.port}"
+            args.tls = lan_certificate(args.workspace / ".lan", address)
+        else:
+            if args.host not in ("127.0.0.1", "localhost", "::1"):
+                raise ValueError("Use --lan ADDRESS to serve Qwen4 on the network")
+            address = args.host
+            host = f"[{address}]" if ":" in address else address
+            args.public_url = f"http://{host}:{args.port}"
+            args.tls = None
     if args.share and args.host not in ("127.0.0.1", "localhost"):
         raise ValueError("Use a loopback --host for the public Qwen4 tunnel")
     no_auth = getattr(args, "no_auth", False)

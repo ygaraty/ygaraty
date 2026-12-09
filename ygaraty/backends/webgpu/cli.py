@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import secrets
+import sys
 import uuid
 from contextlib import suppress
 from pathlib import Path
@@ -381,13 +382,14 @@ def main(argv=None):
         dest="command", required=True, metavar="COMMAND"
     )
     model_parser(commands)
-    from . import bootstrap, catalog, contributors, launch, status_command
+    from . import bootstrap, catalog, contributors, daemon, launch, status_command
 
     catalog.add_parser(commands)
     bootstrap.add_parser(commands)
     launch_parser = launch.add_parser(commands)
     run_parser = launch.add_run_parser(commands)
     contributors.add_parser(commands)
+    daemon.add_parsers(commands)
     init = commands.add_parser(
         "init", help="Create separate owner and contributor credentials"
     )
@@ -478,7 +480,18 @@ def main(argv=None):
         if args.command in {"contribute", "join"}:
             return contributors.run(args)
         if args.command in {"launch", "run"}:
+            if getattr(args, "bg", False):
+                raw_argv = list(sys.argv[1:] if argv is None else argv)
+                return daemon.start_background(raw_argv, args)
             return launch.run(args)
+        if args.command == "ps":
+            return daemon.run_ps(args)
+        if args.command == "stop":
+            return daemon.run_stop(args)
+        if args.command == "logs":
+            return daemon.run_logs(args)
+        if args.command == "open":
+            return daemon.run_open(args)
         if args.command == "models":
             return catalog.run(args)
         if args.command == "status":
