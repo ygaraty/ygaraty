@@ -161,27 +161,33 @@ KERNEL_REGISTRY: dict[str, KernelSpec] = {
         metal_threads=(128, 1, 1),
         vulkan_bindings=("storage", "storage", "storage", "storage"),
     ),
-    # Dense/hybrid Qwen3.5 & S5 fused decode kernels
+    # Dense/hybrid Qwen3.5 & S5 parameterized fused decode kernels
     "fused_qkv_gate_ab": KernelSpec(
         kernel_id="fused_qkv_gate_ab",
-        metal_entry="q4_delta_shared_4096",
+        metal_entry="q4k_delta_fused",
         vulkan_define="SHADER_gemv_Q4_K",
         metal_threads=(128, 1, 1),
         vulkan_bindings=("storage", "storage", "storage", "storage", "storage", "storage"),
+        metal_source=METAL_PACKED_DIR / "decode_q4k_delta_fused.metal",
+        push_bytes=32,
     ),
     "fused_gate_up_swiglu": KernelSpec(
         kernel_id="fused_gate_up_swiglu",
-        metal_entry="s5_q4_gate_up",
+        metal_entry="q4k_gate_up_swiglu",
         vulkan_define="SHADER_gemv_Q4_K",
         metal_threads=(128, 1, 1),
         vulkan_bindings=("storage", "storage", "storage", "storage"),
+        metal_source=METAL_PACKED_DIR / "decode_q4k_gate_up_swiglu.metal",
+        push_bytes=16,
     ),
     "down_residual_add": KernelSpec(
         kernel_id="down_residual_add",
-        metal_entry="s5_down_q6_k",
+        metal_entry="q6k_down_res",
         vulkan_define="SHADER_gemv_Q6_K",
         metal_threads=(128, 1, 1),
         vulkan_bindings=("storage", "storage", "storage"),
+        metal_source=METAL_PACKED_DIR / "decode_q4k_q6k_down_res.metal",
+        push_bytes=16,
     ),
     "grouped_attention_decode": KernelSpec(
         kernel_id="grouped_attention_decode",

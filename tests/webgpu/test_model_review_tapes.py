@@ -63,3 +63,37 @@ def test_model_audit_single_worker_speed_ordering():
     assert r_08.dispatch_reduction_pct > 30.0
     assert r_s5.dispatch_reduction_pct > 30.0
     assert r_9b.dispatch_reduction_pct > 30.0
+
+
+def test_direct_qwen35_stage_and_heterogeneous_27b_plan_compile():
+    from ygaraty.compiler.model_audit import AMD_680M, APPLE_M5
+    from ygaraty.models.qwen import (
+        compile_qwen35_direct_stage,
+        plan_and_compile_qwen35,
+    )
+
+    # Single-worker direct Metal compile for 0.8B, s5-nano, 9B with new fused kernels
+    for name in ("qwen3.5-0.8b", "s5-nano", "qwen3.5-9b"):
+        manifest = preset_manifest(name, context=16384)
+        layers = manifest["config"]["layers"]
+        img = compile_qwen35_direct_stage(
+            manifest, 0, layers, target="metal", context=16384
+        )
+        assert img["target"] == "metal-ir-v2"
+        entries = {s["entry"] for s in img["shaders"]}
+        assert {"q4k_delta_fused", "q4k_gate_up_swiglu", "q6k_down_res"} <= entries
+        validate_stage_image(img)
+
+    # 2-worker heterogeneous AMD 680M (Vulkan) + Apple M5 (Metal) on Qwen3.8-27B
+    m27 = preset_manifest("qwen3.8-27b", context=16384)
+    plan, images = plan_and_compile_qwen35(m27, [AMD_680M, APPLE_M5], context=16384)
+    assert plan.fits_all is True
+    assert len(images) == 2
+    assert images[0]["target"] == "vulkan-ir-v2"
+    assert images[1]["target"] == "metal-ir-v2"
+    # M5 gets strictly more layers than AMD 680M
+    assert (plan.stages[1].last - plan.stages[1].first) > (
+        plan.stages[0].last - plan.stages[0].first
+    )
+    for img in images:
+        validate_stage_image(img)
