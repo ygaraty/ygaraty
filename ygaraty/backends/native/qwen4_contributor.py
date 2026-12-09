@@ -269,29 +269,70 @@ def main(argv=None):
             ca_file = fetch_pinned_cert(url, tls_spki, root / "pinned.pem")
 
         caps = detect_worker_capabilities(args.backend)
-        use_python_native = (
-            os.getenv("YGARATY_QWEN4_HOST", "native").lower() != "deno"
+        host_mode = os.getenv("YGARATY_QWEN4_HOST", "auto").lower()
+        use_native_stage = (
+            host_mode != "deno"
             and args.backend in ("auto", "metal", "vulkan")
             and (
                 (metal_stage_lib is not None and metal_shader_dir is not None)
                 or (vulkan_stage_lib is not None and vulkan_spv_dir is not None)
             )
         )
-        if use_python_native:
-            from .qwen4_native_host import run_native_contributor
-
+        if use_native_stage:
             is_vulkan = vulkan_stage_lib is not None and (
                 args.backend == "vulkan" or metal_stage_lib is None
             )
+            stage_lib = vulkan_stage_lib if is_vulkan else metal_stage_lib
+            stage_dir = vulkan_spv_dir if is_vulkan else metal_shader_dir
+            stage_backend = "vulkan" if is_vulkan else "metal"
+
+            if host_mode in ("auto", "c"):
+                from .native_build import ensure_qwen4_worker_binary
+
+                worker_bin = ensure_qwen4_worker_binary(quiet=False)
+                if worker_bin is not None:
+                    cmd = [
+                        str(worker_bin),
+                        "--url",
+                        url,
+                        "--key",
+                        key,
+                        "--identity",
+                        identity,
+                        "--slot",
+                        str(args.slot),
+                        "--manifest",
+                        str(manifest_file),
+                        "--lib",
+                        str(stage_lib),
+                        "--shader-dir",
+                        str(stage_dir),
+                        "--backend",
+                        stage_backend,
+                        "--capabilities",
+                        json.dumps(caps),
+                    ]
+                    if mtp_manifest_file is not None and not is_vulkan:
+                        cmd += ["--mtp-manifest", str(mtp_manifest_file)]
+                    if dflash_dir is not None and not is_vulkan:
+                        cmd += ["--dflash-dir", str(dflash_dir)]
+                    if ca_file is not None:
+                        cmd += ["--ca-cert", str(ca_file)]
+                    if tls_spki and url.startswith("https://"):
+                        cmd += ["--pin-spki", tls_spki]
+                    return subprocess.call(cmd)
+
+            from .qwen4_native_host import run_native_contributor
+
             return run_native_contributor(
                 url=url,
                 key=key,
                 identity=identity,
                 slot=args.slot,
                 manifest_path=manifest_file,
-                lib_path=vulkan_stage_lib if is_vulkan else metal_stage_lib,
-                shader_dir=vulkan_spv_dir if is_vulkan else metal_shader_dir,
-                backend="vulkan" if is_vulkan else "metal",
+                lib_path=stage_lib,
+                shader_dir=stage_dir,
+                backend=stage_backend,
                 capabilities=caps,
                 mtp_manifest_path=mtp_manifest_file,
                 dflash_dir=dflash_dir,
