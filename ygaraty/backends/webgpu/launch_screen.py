@@ -101,14 +101,19 @@ def header(args, links, out=None):
         "",
         f"  {style.bold('Ygaraty')}  " + " · ".join(facts),
         "",
-        "  Join with ygaraty contribute --runtime native using this invitation:" if native else
-        f"  Open this link in Chrome or Edge on a computer{gpu}:",
-        "",
-        f"    {style.link(links['contribute'])}",
-        "",
-        "  Each contributor needs local Qwen4 GGUF shards and its assigned slot." if native else f"  {who}",
-        f"  {sharing_line(args, style)}",
     ]
+    if native and getattr(args, "local_worker", False) and workers == 1:
+        lines.append("  Starting the local Qwen4 worker.")
+    else:
+        lines.extend([
+            "  Join with ygaraty contribute --runtime native using this invitation:" if native else
+            f"  Open this link in Chrome or Edge on a computer{gpu}:",
+            "",
+            f"    {style.link(links['contribute'])}",
+            "",
+            "  Each contributor needs local Qwen4 GGUF shards and its assigned slot." if native else f"  {who}",
+        ])
+    lines.append(f"  {sharing_line(args, style)}")
     route = getattr(args, "route_label", None)
     if route:
         lines.append("  " + style.dim(f"Network between workers: {route}."))

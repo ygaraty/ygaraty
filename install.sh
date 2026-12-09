@@ -94,7 +94,7 @@ main() {
         "$python" -m venv "$root/venv"
         "$root/venv/bin/python" -m pip install --upgrade --only-binary=:all: 'pip>=26.2'
         "$root/venv/bin/python" -m pip install \
-            "$source[server,prepare]"
+            "$source[server,prepare,qwen4]"
         "$root/venv/bin/python" -I -c 'import uvicorn; from ygaraty.backends.webgpu.server import create_app'
         "$executable" --help >/dev/null
         printf '%s\n' "$ref" > "$root/.installed"
