@@ -54,7 +54,7 @@ class UpdateTests(unittest.TestCase):
         update(self.root, run=self.run_command)
         installs = [c for c in self.calls if c[1:4] == ["-m", "pip", "install"]]
         self.assertEqual(installs[0][4:], ["--upgrade", "--only-binary=:all:", "pip>=26.2"])
-        self.assertTrue(installs[1][-1].endswith("[server,prepare]"))
+        self.assertTrue(installs[1][-1].endswith("[server,prepare,qwen4]"))
 
     def test_failures_leave_original_active(self):
         for predicate in (

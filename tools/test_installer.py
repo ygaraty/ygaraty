@@ -66,7 +66,7 @@ for name in ('python', 'ygaraty'):
         installs = [json.loads(line) for line in self.log.read_text().splitlines()
                     if '"pip"' in line]
         self.assertEqual(installs[0], ["-m", "pip", "install", "--upgrade", "--only-binary=:all:", "pip>=26.2"])
-        self.assertTrue(installs[1][-1].endswith("[server,prepare]"))
+        self.assertTrue(installs[1][-1].endswith("[server,prepare,qwen4]"))
 
     def test_reuse_after_managed_update(self):
         self.assertEqual(self.run_installer('--install-only').returncode, 0)
