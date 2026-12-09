@@ -70,9 +70,13 @@ def lower_tape_to_stage_ir(
         return buf_name
 
     # Shared scratch buffers
+    inter = int(cfg.get("intermediate", hidden * 3))
     builder.buffer("ids", 64 * 4)
     builder.buffer("x", hidden * hc * 4)
     builder.buffer("h", hidden * 4)
+    builder.buffer("mlp_act", max(inter, hidden) * 4)
+    builder.buffer("mlp_up", max(inter, hidden) * 4)
+    builder.buffer("qkv_buf", max(inter, hidden * 4) * 4)
     builder.buffer("ple_in", hidden * 4)
     builder.buffer("router_logits", experts * 4)
     builder.buffer("expert_ids", top_k * 4)
@@ -123,6 +127,88 @@ def lower_tape_to_stage_ir(
                 ["x", "h"],
                 (_ceildiv(a["hidden"], 64), 1, 1),
                 push=[a["layer"], a["hidden"], a["hc"], 0],
+            )
+        elif op == "rms_norm":
+            layer = a["layer"]
+            w = _gguf(f"w_{node.id}_norm", a.get("weight"))
+            bufs = ["x", w, "h"] if w else ["x", "h"]
+            builder.emit_dispatch(
+                "rms_norm",
+                bufs,
+                (1, 1, 1),
+                push=[layer, a["hidden"], 0, 0],
+            )
+        elif op == "fused_qkv_gate_ab":
+            layer = a["layer"]
+            w_qkv = _gguf(f"w_{layer}_qkv", a.get("weight_qkv"))
+            w_gate = _gguf(f"w_{layer}_gate", a.get("weight_gate"))
+            w_a = _gguf(f"w_{layer}_alpha", a.get("weight_alpha"))
+            w_b = _gguf(f"w_{layer}_beta", a.get("weight_beta"))
+            bufs = ["h", "qkv_buf"] + [w for w in (w_qkv, w_gate, w_a, w_b) if w]
+            builder.emit_dispatch(
+                "fused_qkv_gate_ab",
+                bufs,
+                (_ceildiv(a["conv_dim"] + a["val_dim"], 64), 1, 1),
+                push=[layer, a["hidden"], a["conv_dim"], a["val_dim"]],
+            )
+        elif op == "causal_conv1d":
+            layer = a["layer"]
+            conv_name = f"conv_state_{layer}"
+            if conv_name not in builder.names:
+                builder.buffer(conv_name, max(1, a["kernel"] - 1) * a["conv_dim"] * 4)
+                builder.mark_reset(conv_name)
+            w = _gguf(f"w_{layer}_conv1d", a.get("weight"))
+            bufs = ["qkv_buf", conv_name] + ([w] if w else [])
+            builder.emit_dispatch(
+                "delta_conv",
+                bufs,
+                (_ceildiv(a["conv_dim"], 64), 1, 1),
+                push=[layer, 0, a["conv_dim"], a["kernel"]],
+                push_patches=[(1, "position")],
+            )
+        elif op == "grouped_attention":
+            layer = a["layer"]
+            kv_name = f"kv_f16_{layer}"
+            kv_dim = a["kv_heads"] * a["head_dim"]
+            if kv_name not in builder.names:
+                builder.buffer(kv_name, a["slots"] * a["context"] * kv_dim * 2 * 2)
+                builder.mark_reset(kv_name)
+            builder.emit_dispatch(
+                "grouped_attention_decode",
+                ["qkv_buf", kv_name, "h"],
+                (a["heads"], 1, 1),
+                push=[layer, 0, a["heads"], a["head_dim"]],
+                push_patches=[(1, "position")],
+            )
+        elif op == "fused_gate_up_swiglu":
+            layer = a["layer"]
+            wg = _gguf(f"w_{layer}_ffn_gate", a.get("weight_gate"))
+            wu = _gguf(f"w_{layer}_ffn_up", a.get("weight_up"))
+            bufs = [w for w in (wg, wu) if w] + ["h", "mlp_act"]
+            builder.emit_dispatch(
+                "fused_gate_up_swiglu",
+                bufs,
+                (_ceildiv(a["intermediate"], 4), 1, 1),
+                push=[layer, a["hidden"], a["intermediate"], 0],
+            )
+        elif op == "silu_mul":
+            builder.emit_dispatch(
+                "silu_mul",
+                ["mlp_act", "mlp_up", "mlp_act"],
+                (_ceildiv(a["intermediate"], 64), 1, 1),
+                push=[a["layer"], a["intermediate"], 0, 0],
+            )
+        elif op == "down_residual_add":
+            layer = a["layer"]
+            role = a.get("role", "down")
+            w = _gguf(f"w_{layer}_{role}", a.get("weight"))
+            src = "mlp_act" if role == "ffn_down" else "h"
+            bufs = ([w] if w else []) + [src, "x"]
+            builder.emit_dispatch(
+                "down_residual_add",
+                bufs,
+                (_ceildiv(a["out_dim"], 4), 1, 1),
+                push=[layer, a["in_dim"], a["out_dim"], 0],
             )
         elif op == "gated_delta":
             layer = a["layer"]
@@ -224,6 +310,18 @@ def lower_tape_to_stage_ir(
                     (_ceildiv(a["vocab"], 64), 1, 1),
                     push=[a["vocab"], a["hidden"], 0, 0],
                 )
+        elif op == "matmul":
+            layer = a.get("layer", 0)
+            role = a.get("role", node.id)
+            w = _gguf(f"w_{layer}_{role}", a.get("weight"))
+            out_dim = int(node.shape[1])
+            bufs = ["h", w, "qkv_buf"] if w else ["h", "qkv_buf"]
+            builder.emit_dispatch(
+                "gemv_dense_q4k",
+                bufs,
+                (_ceildiv(out_dim, 64), 1, 1),
+                push=[layer, hidden, out_dim, 0],
+            )
         elif op == "sample":
             builder.emit_sample(
                 "logits",
