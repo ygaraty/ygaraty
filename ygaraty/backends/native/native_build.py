@@ -235,11 +235,10 @@ def ensure_qwen4_worker_binary(
     if not shutil.which("pkg-config") or not (shutil.which("cc") or shutil.which("clang")):
         return None
     base = cache_root or default_cache_root()
-    digest = _sources_digest(
+    digest = source_digest(
         ("agent/qwen4_worker.c", "agent/build_qwen4_worker.sh"),
-        f"worker:{platform.system()}:{platform.machine()}",
     )
-    out_dir = base / f"qwen4-worker-{digest}"
+    out_dir = base / f"qwen4-worker-{platform.system().lower()}-{platform.machine()}-{digest}"
     binary = out_dir / "ygaraty-qwen4-worker"
     if binary.is_file():
         return binary
