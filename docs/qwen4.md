@@ -1,76 +1,67 @@
-# Qwen4-35B-A3B with `ygaraty launch`
+# Qwen4-35B-A3B Guide
 
-Ygaraty runs **Qwen4-35B-A3B (`Q4_K_M`)** through the standard `ygaraty launch`
-and `ygaraty contribute --runtime native` workflow, serving both the built-in
-web chat UI and the OpenAI-compatible `/v1` API.
+Ygaraty runs **Qwen4-35B-A3B** (35B sparse MoE, 3B active parameters, 32K–128K QSA sparse attention) with **zero-config native GPU stages**:
 
-By default, `ygaraty launch qwen4-35B-A3B` configures:
+- **Apple Silicon (Native Metal):** Single-`MTLCommandBuffer` 40/40 resident IQ MoE + native `Q4_0` MTP & DFlash2 drafters — **38.6 tok/s** plain, **44.9 tok/s** with MTP `K=1` on a 24 GB Apple M5.
+- **Linux AMD / Intel / NVIDIA (Native Vulkan 1.2/1.3):** Zero-ROCm C99 + GLSL 450 compute stage with forced wave32 and MoE specialization constants — **13.7–14.8 tok/s** full 40/40 resident on an AMD Radeon 680M laptop iGPU with `0.00` memory pressure.
+- **WebGPU fallback (`--backend webgpu`):** Cross-platform hybrid GPU + CPU experts for environments without a local C/shader compiler.
 
-- **2 native contributors** with a **16 / 24** layer split (`[0, 16)` on slot 0, `[16, 40)` on slot 1)
-- **Hybrid GPU-resident `Q4_K` MoE** (up to 10 GPU MoE layers on Linux Vulkan / 20 GPU MoE layers on macOS Metal, remaining layers on packed CPU experts)
-- **32,768-token context** using FP16 KV caches and 32K QSA sparse attention (**2,048** default / up to **8,192** max output tokens)
-- **Native `Q4_0` MTP speculative decoding** (`--mtp-drafts 1`, auto-discovered when `mtp-Qwen4-35B-A3B-Q4_0.gguf` sits next to the shards; `--mtp-drafts 0` disables)
-- **Optional startup warmup** (`--warmup`) so WGSL shaders and OS page caches are hot before the first chat
-- **True 2-row microbatching** (`YGARATY_DECODE_BATCH_MAX=2`) when serving multiple concurrent chats (`--slots 2` or `--slots 4`)
-- **Built-in Web Chat UI** with streaming Markdown, copyable code blocks, inline/display LaTeX (KaTeX), live `tok/s`, and a 32K context meter
+## Quickest Way to Run (1 Laptop)
 
-## Prerequisites
+Requires **Deno 2** plus `clang` (macOS) or `glslc` + `gcc` + `libvulkan` (Linux). Check your setup with `ygaraty doctor`.
 
-Install the optional tokenizer dependency from this checkout:
+```sh
+# Run directly from Hugging Face (auto-builds Metal/Vulkan stage on first run)
+ygaraty run unsloth/Qwen4-35B-A3B-GGUF:IQ2_S --open-chat
 
-```bash
-python -m pip install -e '.[qwen4]'
+# Or run from a local folder of GGUF shards you already downloaded
+ygaraty run ./my-qwen4-folder/ --open-chat
+
+# Background server for Cursor / Continue / Python OpenAI SDK (no auth on 127.0.0.1)
+ygaraty run unsloth/Qwen4-35B-A3B-GGUF:IQ2_S --no-auth --bg
+ygaraty connect
 ```
 
-Each contributor machine needs:
-- **Deno 2** with hardware WebGPU support (tested with 2.9.8)
-- The local C/wgpu native library (`libygaraty.dylib` on macOS, `libygaraty.so` on Linux) and optional packed CPU expert library
-- All three `Qwen4-35B-A3B-Q4_K_M-*.gguf` shards from the
-  [pinned GGUF release](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/06c1bf24df22f0045948928730f4ac8169a81f30)
-  (32.90 GB total), placed in `~/.cache/ygaraty/models/qwen4-35b-a3b/06c1bf24df22f0045948928730f4ac8169a81f30/`
-  or passed via `--checkpoint FIRST_SHARD.gguf`.
+### Auto-Discovered Sidecars
 
-## Launch on a LAN
+If you place any of these next to your GGUF shards in the same folder, Ygaraty discovers and uses them automatically:
 
-Start the coordinator on the host machine (for example, an Apple M5 on your LAN):
+- `mtp-*.gguf` — Native `Q4_0` Multi-Token Prediction (MTP) speculative head (`--speculative auto`, `--draft-tokens 1`)
+- `dflash/` (`config.json` + `model.safetensors`) — DFlash2 speculative drafter (`--drafter ./dflash --draft-tokens 3`)
+- `*-ngram*.gguf` — Per-Layer Embedding (PLE) n-gram shard
 
-```bash
-ygaraty launch qwen4-35B-A3B --lan auto --port 18888 --warmup
+## Split Across 2 Laptops Over Wi-Fi
+
+**Host (e.g., Apple M5):**
+```sh
+ygaraty launch unsloth/Qwen4-35B-A3B-GGUF:IQ2_S --workers 2 --lan --warmup
 ```
 
-This prints:
-- A contributor invitation URL (`https://<host>:18888/qwen4#family=qwen4&key=...`)
-- Once both contributors join, a private **Web chat** URL (`https://<host>:18888/chat#key=...`) and `/v1` API endpoint.
-
-## Connect Contributors
-
-On **Worker 0** (e.g., Linux Radeon 680M, layers `[0, 16)`):
-
-```bash
-YGARATY_LAN_CERT=/path/to/cert.pem \
-ygaraty contribute "https://<host>:18888/qwen4#family=qwen4&key=..." \
-  --runtime native \
-  --qwen4-gguf /path/to/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
-  --native-library /path/to/libygaraty.so \
-  --cpu-expert-library /path/to/libexpert-batch.so \
-  --cpu-expert-threads 8 \
-  --slot 0
+**Worker 0 & Worker 1:**
+```sh
+# Joins automatically using the pinned TLS certificate and advertised HF repo
+ygaraty join 'https://192.168.x.x:8765/qwen4#family=qwen4&key=...' --slot 0
+ygaraty join 'https://192.168.x.x:8765/qwen4#family=qwen4&key=...' --slot 1
 ```
 
-On **Worker 1** (e.g., Apple M5, layers `[16, 40)`):
+Pass `--model ./local-folder/` on `ygaraty join` if the weights are already on disk, or `--backend metal|vulkan|webgpu` to override auto-detection.
 
-```bash
-YGARATY_LAN_CERT=/path/to/cert.pem \
-ygaraty contribute "https://<host>:18888/qwen4#family=qwen4&key=..." \
-  --runtime native \
-  --qwen4-gguf /path/to/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
-  --native-library /path/to/libygaraty.dylib \
-  --cpu-expert-library /path/to/cpu-pool.dylib \
-  --cpu-expert-threads 4 \
-  --slot 1
+## Useful Options
+
+- `--quant IQ2_S` / `Q4_K_M` — select a quantization when pointing at a multi-quant repo or folder
+- `--context 32768` (up to `131072` with QSA sparse attention)
+- `--max-tokens 4096` — default reply cap
+- `--speculative off` — disable speculative decoding (`K=0`)
+- `--backend auto|metal|vulkan|webgpu` — force a specific compute backend
+- **Sampling & Tool Calling:** `/v1/chat/completions` supports `temperature` (`0.0`–`2.0`), `top_p`, `top_k`, `seed`, and OpenAI `tools` / `tool_choice` (`<tool_call>` parsing).
+
+## Benchmark Locally
+
+```sh
+ygaraty bench unsloth/Qwen4-35B-A3B-GGUF:IQ2_S
 ```
 
-## Research & Performance
+## Research & Performance Details
 
 - [Qwen4-35B-A3B over Wi-Fi: 31.95 tok/s aggregate, 13.03 tok/s single-chat (MTP), and 32K context](../research/qwen4-hybrid-moe-mtp-32k.md)
 - [Qwen4 inference performance development](../research/qwen4-performance-development.md)
