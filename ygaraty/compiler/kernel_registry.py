@@ -49,6 +49,20 @@ KERNEL_REGISTRY: dict[str, KernelSpec] = {
         metal_threads=(128, 1, 1),
         vulkan_bindings=("storage", "storage", "storage"),
     ),
+    "hc_mix": KernelSpec(
+        kernel_id="hc_mix",
+        metal_entry="qwen4_element",
+        vulkan_define="SHADER_qwen4_element",
+        metal_threads=(128, 1, 1),
+        vulkan_bindings=("storage", "storage"),
+    ),
+    "ple_inject": KernelSpec(
+        kernel_id="ple_inject",
+        metal_entry="ple_conv",
+        vulkan_define="SHADER_ple_conv",
+        metal_threads=(128, 1, 1),
+        vulkan_bindings=("storage", "storage", "storage"),
+    ),
     "rms_norm": KernelSpec(
         kernel_id="rms_norm",
         metal_entry="rms_norm",

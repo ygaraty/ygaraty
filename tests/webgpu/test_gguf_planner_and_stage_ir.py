@@ -330,3 +330,48 @@ def test_two_phase_auto_split_barrier_and_stage_image_endpoint():
 
     caps = detect_worker_capabilities("auto")
     assert caps["memory_budget_bytes"] > 0 and caps["bandwidth_gb_s"] > 0
+
+
+def test_qwen4_shapetape_lowers_and_links_to_metal_and_vulkan():
+    from ygaraty.compiler.kernel_registry import link_stage_image
+    from ygaraty.compiler.tape_inference import (
+        build_qwen4_tape,
+        lower_tape_to_stage_ir,
+    )
+
+    manifest = _mock_qwen4_manifest(layers=8, context=4096)
+    manifest["config"]["ple_layers"] = [0]
+
+    # 1. Build pure ShapeTape graph (zero backend code)
+    tape = build_qwen4_tape(manifest, first=0, last=8, context=4096, dflash_drafts=3)
+    tape_ops = {n.op for n in tape.nodes}
+    assert {
+        "embedding",
+        "ple_inject",
+        "hc_mix",
+        "gated_delta",
+        "qsa_select_pools",
+        "qsa_sparse_attention",
+        "moe_route",
+        "moe_matmul",
+        "moe_combine",
+        "matmul",
+        "sample",
+        "speculative_draft",
+    } <= tape_ops
+
+    # 2. Lower generically from ShapeTape -> Stage Image IR v2
+    portable = lower_tape_to_stage_ir(tape, manifest, first=0, last=8, context=4096)
+    assert portable["format"] == FORMAT_V2
+    assert portable["speculative"]["mode"] == "dflash"
+    assert portable["speculative"]["draftCount"] == 3
+    assert portable["tapeSummary"]["nodes"] == len(tape.nodes)
+    validate_stage_image(portable)
+
+    # 3. Link to both Metal and Vulkan using the unified kernel registry
+    metal = link_stage_image(portable, target="metal")
+    vulkan = link_stage_image(portable, target="vulkan")
+    assert metal["target"] == "metal-ir-v2"
+    assert vulkan["target"] == "vulkan-ir-v2"
+    validate_stage_image(metal)
+    validate_stage_image(vulkan)

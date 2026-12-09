@@ -81,6 +81,26 @@ The coordinator stays in Python (HTTP API, tokenizer, planner, chat UI), while n
 - **`ygaraty-qwen4-worker` ([`qwen4_worker.c`](../ygaraty/backends/native/agent/qwen4_worker.c)):** Auto-built and used by default for Native Metal and Native Vulkan Qwen4 workers. Links only `libcurl`, `json-c`, `libcrypto`, and `libdl`; implements PLE n-gram `pread` + `IQ4_NL`/`Q8_0`/`BF16` decoding and rollback in C; supports SPKI TLS pinning (`--pin-spki`); and drives `libqwen4_metal_stage.dylib` / `libqwen4_vulkan_stage.so` directly with no Python or Deno runtime.
 - **`ygaraty-agent` ([`agent.c`](../ygaraty/backends/native/agent/agent.c) + [`packed_stage.inc`](../ygaraty/backends/native/agent/packed_stage.inc)):** Executes compiled Stage Image IR v1 and v2 directly over the `yg_*` Metal/Vulkan command buffer ABI ([`stage_commands.h`](../ygaraty/backends/native/stage_commands.h): `YG_CMD_DISPATCH`, `YG_CMD_COPY`, `YG_CMD_FILL_ZERO`, `YG_CMD_DISPATCH_INDIRECT`, `YG_CMD_PUSH_4`).
 
-## 5. How Everything Converges Going Forward
+## 5. Describing Inference Models with `ShapeTape`
 
-Right now `ygaraty-qwen4-worker` runs the hand-tuned Qwen4 Metal/Vulkan stages directly for maximum throughput (**44.9 tok/s** on M5, **14.8 tok/s** on AMD 680M), while `agent.c` + `stage_ir.py` + `kernel_registry.py` provide the general compiled-IR path. Because both share the same GGUF planner, the same kernel library, the same `qwen4_sampler.h`, and the same C `libcurl` + `json-c` worker shell, new model families only need a Python IR lowering to run natively across Metal, Vulkan, and browser WebGPU without writing new C/ObjC host loops.
+Because [`ygaraty/compiler/tape_inference.py`](../ygaraty/compiler/tape_inference.py) lowers any `ShapeTape` graph generically to Stage Image IR v2, a full hybrid MoE model like Qwen4-35B-A3B (hyper-connections, PLE, DeltaNet, QSA sparse attention, routed MoE, in-stage sampling, and DFlash2/MTP speculative drafting) can be expressed purely as a `ShapeTape` and compiled to Metal, Vulkan, or WebGPU:
+
+```python
+from ygaraty.compiler.gguf_planner import WorkerProfile, extract_gguf_profile, plan_distributed_stages
+from ygaraty.compiler.kernel_registry import link_stage_image
+from ygaraty.compiler.tape_inference import build_qwen4_tape, lower_tape_to_stage_ir
+
+# 1. Profile raw GGUF headers and auto-split across heterogeneous GPUs
+profile = extract_gguf_profile(manifest)
+plan = plan_distributed_stages(profile, [amd_worker, m5_worker])
+
+# 2. Describe each worker's layer slice purely as a ShapeTape
+for st, target in zip(plan.stages, ("vulkan", "metal")):
+    tape = build_qwen4_tape(manifest, st.first, st.last, mtp_drafts=1)
+    stage_ir = lower_tape_to_stage_ir(tape, manifest, first=st.first, last=st.last)
+    linked = link_stage_image(stage_ir, target=target)
+```
+
+## 6. How Everything Converges Going Forward
+
+Right now `ygaraty-qwen4-worker` runs the hand-tuned Qwen4 Metal/Vulkan stages directly for maximum throughput (**44.9 tok/s** on M5, **14.8 tok/s** on AMD 680M), while `ShapeTape` → `tape_inference.py` → `stage_ir.py` → `kernel_registry.py` → `agent.c` provides the general compiled-IR path. Because both share the same GGUF planner, the same kernel library, the same `qwen4_sampler.h`, and the same C `libcurl` + `json-c` worker shell, new model families only need a `ShapeTape` recipe to run natively across Metal, Vulkan, and browser WebGPU without writing new C/ObjC host loops.
