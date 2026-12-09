@@ -84,11 +84,16 @@ class SessionStats:
                 self.rates.append(rate)
             self.last = dict(
                 ttft_s=_round(ttft),
+                prefill_tokens_per_s=_round(prompt / ttft, 1)
+                if ttft is not None and ttft > 0 and prompt > 0
+                else None,
                 tokens_per_s=_round(rate, 1),
                 prompt_tokens=int(prompt or 0),
                 generated_tokens=int(generated or 0),
                 seconds=_round(now - record.started),
             )
+
+            return dict(self.last)
 
     def summary(self):
         now = self.clock()
