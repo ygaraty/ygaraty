@@ -382,7 +382,16 @@ def main(argv=None):
         dest="command", required=True, metavar="COMMAND"
     )
     model_parser(commands)
-    from . import bootstrap, catalog, contributors, daemon, launch, status_command
+    from . import (
+        bootstrap,
+        catalog,
+        contributors,
+        daemon,
+        diagnostics,
+        launch,
+        models_cache,
+        status_command,
+    )
 
     catalog.add_parser(commands)
     bootstrap.add_parser(commands)
@@ -390,6 +399,8 @@ def main(argv=None):
     run_parser = launch.add_run_parser(commands)
     contributors.add_parser(commands)
     daemon.add_parsers(commands)
+    diagnostics.add_parsers(commands)
+    models_cache.add_parsers(commands)
     init = commands.add_parser(
         "init", help="Create separate owner and contributor credentials"
     )
@@ -492,6 +503,18 @@ def main(argv=None):
             return daemon.run_logs(args)
         if args.command == "open":
             return daemon.run_open(args)
+        if args.command == "doctor":
+            return diagnostics.run_doctor(args)
+        if args.command == "bench":
+            return diagnostics.run_bench(args)
+        if args.command == "connect":
+            return diagnostics.run_connect(args)
+        if args.command == "pull":
+            return models_cache.run_pull(args)
+        if args.command == "ls":
+            return models_cache.run_ls(args)
+        if args.command == "rm":
+            return models_cache.run_rm(args)
         if args.command == "models":
             return catalog.run(args)
         if args.command == "status":

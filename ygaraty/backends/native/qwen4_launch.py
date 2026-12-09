@@ -175,6 +175,9 @@ def run(args, resolved=None):
     ).resolve()
     args.keys = args.workspace / "keys"
     args.native_qwen4 = True
+    raw_model = getattr(args, "model", None) or getattr(args, "model_pos", None) or ""
+    if "/" in raw_model and not Path(raw_model).expanduser().exists():
+        args.hf_spec = raw_model
     args.context = context
     args.model_id = "qwen4"
     args.share = args.public

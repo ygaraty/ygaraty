@@ -340,5 +340,73 @@ class LoopbackHttpAndDaemonTests(unittest.TestCase):
                 wb.assert_called_once_with("http://127.0.0.1:8765/chat#key=abc")
 
 
+class LanPinDoctorCacheConnectTests(unittest.TestCase):
+    def test_invitation_details_parses_tls_spki_and_hf_spec(self):
+        from ygaraty.backends.native.qwen4_contributor import invitation_details
+
+        key = "k" * 40
+        url, k, spki, hf = invitation_details(
+            f"https://192.168.2.119:18876/qwen4#family=qwen4&key={key}"
+            "&tls-spki=abc123%3D&hf=unsloth%2FQwen4-35B-A3B-GGUF%3AIQ2_S"
+        )
+        self.assertEqual(url, "https://192.168.2.119:18876")
+        self.assertEqual(k, key)
+        self.assertEqual(spki, "abc123=")
+        self.assertEqual(hf, "unsloth/Qwen4-35B-A3B-GGUF:IQ2_S")
+
+    def test_join_uses_hf_from_invitation_when_model_omitted(self):
+        top = argparse.ArgumentParser()
+        subs = top.add_subparsers(dest="command")
+        contributors.add_parser(subs)
+        key = "a" * 40
+        url = (
+            f"https://192.168.2.119:18876/qwen4#family=qwen4&key={key}"
+            "&hf=unsloth%2FQwen4-35B-A3B-GGUF%3AIQ2_S"
+        )
+        args = top.parse_args(["join", url])
+        cmd = contributors.command(args)
+        self.assertIn("--gguf", cmd)
+        self.assertIn("unsloth/Qwen4-35B-A3B-GGUF:IQ2_S", cmd)
+
+    def test_doctor_and_connect_snippets(self):
+        from ygaraty.backends.webgpu import diagnostics
+
+        report = diagnostics.collect_doctor_report()
+        self.assertIn(report["recommended_backend"], ("metal", "vulkan", "webgpu"))
+        self.assertIn(report["recommended_quant"], ("IQ2_S", "Q4_K_M"))
+
+        snip = diagnostics.format_connect_snippets(
+            "http://127.0.0.1:8765/v1", model="qwen4", api_key="local", client="all"
+        )
+        self.assertIn("http://127.0.0.1:8765/v1/chat/completions", snip)
+        self.assertIn("OpenAI(", snip)
+        self.assertIn("Cursor", snip)
+
+    def test_model_cache_ls_and_rm(self):
+        from ygaraty.backends.webgpu import models_cache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hf_dir = root / "yg_hf" / "unsloth--Qwen4-35B-A3B-GGUF"
+            hf_dir.mkdir(parents=True)
+            (hf_dir / "Qwen4-35B-A3B-IQ2_S.gguf").write_bytes(b"123456")
+            (hf_dir / "mtp-Qwen4-35B-A3B-Q4_0.gguf").write_bytes(b"mtp")
+            with patch.dict(
+                os.environ,
+                {"YGARATY_HF_CACHE_DIR": str(root / "yg_hf"), "HF_HOME": str(root / "empty_hf")},
+            ):
+                rows = models_cache.list_cached_models()
+                matched = [r for r in rows if r["name"] == "unsloth/Qwen4-35B-A3B-GGUF"]
+                self.assertEqual(len(matched), 1)
+                self.assertEqual(matched[0]["quants"], ["IQ2_S"])
+                self.assertIn("MTP", matched[0]["sidecars"])
+
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = models_cache.run_rm(argparse.Namespace(target="unsloth/Qwen4-35B-A3B-GGUF"))
+                self.assertEqual(rc, 0)
+                self.assertFalse(hf_dir.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

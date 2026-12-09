@@ -57,8 +57,13 @@ def connection_details(args):
 
         invitation["tls-spki"] = certificate_pin(tls[0])
     if getattr(args, "native_qwen4", False):
+        q4_inv = {"family": "qwen4", "key": contributor}
+        if "tls-spki" in invitation:
+            q4_inv["tls-spki"] = invitation["tls-spki"]
+        if hf_spec := getattr(args, "hf_spec", None):
+            q4_inv["hf"] = hf_spec
         return {
-            "contribute": origin + "/qwen4#" + urlencode(dict(family="qwen4", key=contributor)),
+            "contribute": origin + "/qwen4#" + urlencode(q4_inv),
             "chat": origin + "/chat#" + urlencode({"key": owner}),
             "api": origin + "/v1",
         }

@@ -1,9 +1,11 @@
 """Join Qwen4 sessions using verified local weights and C/wgpu."""
 
 import argparse
+import hmac
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import tempfile
 from pathlib import Path
@@ -12,7 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 from .qwen4_session import model_identity
 
 
-def invitation(value):
+def invitation_details(value):
     url = urlsplit(value)
     fragment = parse_qs(url.fragment)
     loopback = url.hostname in ("127.0.0.1", "localhost", "::1")
@@ -31,13 +33,39 @@ def invitation(value):
         raise ValueError(
             "Expected an HTTPS Qwen4 contributor invitation (or HTTP on loopback)"
         )
-    return url._replace(fragment="", path="").geturl(), fragment["key"][0]
+    spki = (fragment.get("tls-spki") or [None])[0]
+    hf_spec = (fragment.get("hf") or [None])[0]
+    return url._replace(fragment="", path="").geturl(), fragment["key"][0], spki, hf_spec
+
+
+def invitation(value):
+    url, key, _, _ = invitation_details(value)
+    return url, key
+
+
+def fetch_pinned_cert(base_url: str, expected_spki: str, dest: Path) -> Path:
+    """Fetch the LAN server's leaf certificate and verify its SPKI SHA-256 pin."""
+    from ..webgpu.lan import certificate_pin
+
+    parsed = urlsplit(base_url)
+    host = parsed.hostname
+    port = parsed.port or 443
+    pem = ssl.get_server_certificate((host, port))
+    dest.write_text(pem, encoding="utf-8")
+    actual = certificate_pin(dest)
+    if not hmac.compare_digest(actual, expected_spki):
+        dest.unlink(missing_ok=True)
+        raise ValueError(
+            f"TLS certificate pin mismatch for {host}:{port} "
+            "(refusing to trust untrusted certificate)"
+        )
+    return dest
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("url")
-    p.add_argument("--gguf", "--model", dest="gguf", required=True, help="Local .gguf, local HF folder, or HF repo (org/repo[:QUANT])")
+    p.add_argument("--gguf", "--model", dest="gguf", default=None, help="Local .gguf, local HF folder, or HF repo (org/repo[:QUANT])")
     p.add_argument("--quant", help="Quantization selector for HF repos or multi-quant folders")
     p.add_argument(
         "--backend",
@@ -78,7 +106,12 @@ def main(argv=None):
         p.error("--cpu-expert-layer-batch requires --cpu-expert-library")
     if args.cpu_expert_threads is not None and not args.cpu_expert_library:
         p.error("--cpu-expert-threads requires --cpu-expert-library")
-    url, key = invitation(args.url)
+    url, key, tls_spki, hf_spec = invitation_details(args.url)
+    if not args.gguf:
+        if hf_spec:
+            args.gguf = hf_spec
+        else:
+            p.error("--gguf/--model is required unless the invitation includes hf=...")
     if (
         (args.native_library and not args.native_library.is_file())
         or (args.cpu_expert_library and not args.cpu_expert_library.is_file())
@@ -270,6 +303,9 @@ def main(argv=None):
             if not ca.is_file():
                 p.error("YGARATY_LAN_CERT must name an existing certificate")
             command.append(f"--cert={ca}")
+        elif tls_spki and url.startswith("https://"):
+            pinned = fetch_pinned_cert(url, tls_spki, root / "pinned.pem")
+            command.append(f"--cert={pinned}")
         return subprocess.call([*command, str(script), str(config)])
 
 

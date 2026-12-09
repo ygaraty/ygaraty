@@ -80,6 +80,9 @@ def command(args):
             raise ValueError("Qwen4 requires --runtime native, one process, and --backend auto|metal|vulkan|webgpu")
         model_arg = getattr(args, "model", None) or getattr(args, "qwen4_gguf", None)
         if not model_arg:
+            hf_vals = fragment.get("hf") or []
+            model_arg = hf_vals[0] if hf_vals else None
+        if not model_arg:
             raise ValueError("Qwen4 requires --model (local .gguf, local HF folder, or org/repo[:QUANT])")
         model_str = str(model_arg)
         library = getattr(args, "native_library", None)
