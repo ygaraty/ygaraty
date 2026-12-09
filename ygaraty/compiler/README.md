@@ -77,7 +77,12 @@ there is no universal pass sequence for every engine.
 | `optimizer.py` | `OptimizerPlanBuilder`: norm/clipping, SGD/Adam updates and state assembly |
 | `layouts.py`, `convolution.py` | Shared packed tensor layouts and convolution shape contracts |
 | `spec.py` | Restricted data-only forward model specification, reconstruction and validation |
-| `cost.py`, `export.py` | Work estimates and readable/JSONL task-plan export |
+| `cost.py`, `export.py` | Work estimates (dense, MoE, DeltaNet, QSA) and readable/JSONL task-plan export |
+| `gguf_planner.py` | Direct-GGUF model profiler and exact-DP heterogeneous distributed stage planner |
+| `stage_ir.py`, `packed_stage.py` | Format-1 and format-2 Stage Image IR (direct GGUF slices, push constants, indirect/indexed MoE, in-stage sampling, MTP/DFlash speculative descriptors) |
+| `kernel_registry.py`, `packed_metal.py`, `vulkan_library.py` | Unified Metal & Vulkan kernel registry, specialization constants, and Stage Image linkers |
+
+For the full end-to-end connection between the compiler, distributed planner, kernel registry, and zero-Python C contributors, see [Architecture](../../docs/architecture.md).
 
 Operation-family sequence mixins share `Lowering` state; they do not own separate
 lifecycle state. Model recipes belong in `ygaraty.models`. Numerical kernels
