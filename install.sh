@@ -18,7 +18,7 @@ Launch options include --workspace, --model, --open-chat, --host and --port.
 
 Environment:
   YGARATY_INSTALL_DIR  Installation directory (default: ~/.local/share/ygaraty)
-  YGARATY_REF          Public Git branch/tag/commit (default: v0.1.0a1)
+  YGARATY_REF          Public Git branch/tag/commit (default: main)
   YGARATY_WORKSPACE_ROOT  Model cache parent (default: INSTALL_DIR/workspaces)
   YGARATY_SOURCE_DIR   Install an existing public checkout instead of downloading
   PYTHON              Python executable (default: python3)
@@ -69,7 +69,7 @@ main() {
     fi
     local root=${YGARATY_INSTALL_DIR:-"$HOME/.local/share/ygaraty"}
     local python=${PYTHON:-python3}
-    local ref=${YGARATY_REF:-v0.1.0a1}
+    local ref=${YGARATY_REF:-main}
     [[ "$root" == /* ]] || fail 'YGARATY_INSTALL_DIR must be an absolute path'
     local executable="$root/venv/bin/ygaraty"
     if [[ ! -f "$root/.installed" ]]; then
@@ -94,7 +94,7 @@ main() {
         "$python" -m venv "$root/venv"
         "$root/venv/bin/python" -m pip install --upgrade --only-binary=:all: 'pip>=26.2'
         "$root/venv/bin/python" -m pip install \
-            "$source[server,prepare]"
+            "$source[server,prepare,qwen4]"
         "$root/venv/bin/python" -I -c 'import uvicorn; from ygaraty.backends.webgpu.server import create_app'
         "$executable" --help >/dev/null
         printf '%s\n' "$ref" > "$root/.installed"

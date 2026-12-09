@@ -359,8 +359,8 @@ async function copy(id, button) {
     const input = $(id), type = input.type;
     input.type = 'text'; input.select?.(); document.execCommand?.('copy'); input.type = type;
   }
-  const label = button.textContent;
-  button.textContent = 'Copied'; setTimeout(() => { button.textContent = label; }, 1500);
+  button.classList.add('copied');
+  setTimeout(() => button.classList.remove('copied'), 1500);
 }
 for (const [button, field] of [['copy-key', 'key'], ['copy-url', 'api-url'], ['copy-model', 'model']]) {
   if ($(button)) $(button).onclick = () => copy(field, $(button));

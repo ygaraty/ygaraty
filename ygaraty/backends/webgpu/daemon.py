@@ -85,7 +85,7 @@ def strip_bg_flags(argv: list[str]) -> list[str]:
 
 def build_background_command(argv: list[str]) -> list[str]:
     """Build the detached child command, wrapping with caffeinate -is on macOS."""
-    cmd = [sys.executable, "-m", "ygaraty.cli", *strip_bg_flags(argv)]
+    cmd = [sys.executable, "-m", "ygaraty", *strip_bg_flags(argv)]
     if platform.system() == "Darwin" and shutil.which("caffeinate"):
         return ["caffeinate", "-is", *cmd]
     return cmd

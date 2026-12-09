@@ -38,8 +38,10 @@ interface Config {
 }
 const config: Config = JSON.parse(await Deno.readTextFile(Deno.args[0]));
 const base = new URL(config.url);
+const localHttp = base.protocol === "http:" &&
+  ["127.0.0.1", "localhost", "[::1]"].includes(base.hostname);
 if (
-  base.protocol !== "https:" || base.username || base.password || base.search ||
+  (base.protocol !== "https:" && !localHttp) || base.username || base.password || base.search ||
   base.hash
 ) {
   throw Error("Invalid coordinator origin");

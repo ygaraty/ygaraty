@@ -200,7 +200,7 @@ def detect_gguf_family(gguf_path: Path) -> str | None:
     arch = (header.architecture() or "").lower()
     tensor_names = set(header.tensors.keys())
     if (
-        arch in ("qwen4", "qwen3_next", "qwen35moe")
+        arch in ("qwen4exp", "qwen4", "qwen3_next", "qwen35moe")
         or any("hc_attn_norm" in k for k in tensor_names)
         or any("ple_key" in k for k in tensor_names)
     ):

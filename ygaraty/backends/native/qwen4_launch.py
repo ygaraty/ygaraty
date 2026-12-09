@@ -31,7 +31,8 @@ SHARD = "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
 class NativeServer:
     """Expose the native HTTP listener through the launch lifecycle."""
 
-    def __init__(self, http):
+    def __init__(self, http, local_worker=None):
+        self.local_worker = local_worker
         self.http = http
         self.started = self.should_exit = False
 
@@ -39,6 +40,8 @@ class NativeServer:
         self.http.timeout = 0.2
         self.started = True
         while not self.should_exit:
+            if self.local_worker is not None and self.local_worker.poll() is not None:
+                raise ValueError(f"Local Qwen4 worker exited with code {self.local_worker.returncode}. See worker output above.")
             await asyncio.to_thread(self.http.handle_request)
 
 
@@ -329,7 +332,7 @@ def run(args, resolved=None):
                 worker_cmd += ["--dflash", str(Path(drafter).resolve())]
             local_proc = subprocess.Popen(worker_cmd, env=env)
         try:
-            asyncio.run(serve_launch(NativeServer(http), app, args))
+            asyncio.run(serve_launch(NativeServer(http, local_proc), app, args))
         except KeyboardInterrupt:
             pass
         finally:
