@@ -12,8 +12,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from ygaraty.backends.webgpu.graph import ShapeTape
-
+from .arena import allocate_arena
+from .shapes import ShapeTape
 from .stage_ir import StageImageV2Builder, _ceildiv
 
 
@@ -82,30 +82,50 @@ def build_qwen4_tape(
         )
 
         if recurrent[layer]:
+            vh = int(cfg.get("vh", 32))
+            dh = int(cfg.get("dh", 128))
+            state_id = tape.declare_state(
+                f"delta_state_{layer}",
+                (slots * vh, dh * dh),
+                dtype="f32",
+                layer=layer,
+                kind="deltanet",
+            )
             x = tape._op(
                 "gated_delta",
-                [x, h],
+                [x, h, state_id],
                 (1, hidden * hc),
                 {
                     "layer": layer,
-                    "vh": int(cfg.get("vh", 32)),
-                    "dh": int(cfg.get("dh", 128)),
+                    "vh": vh,
+                    "dh": dh,
                     "slots": slots,
+                    "state": state_id,
                     "weight": prefix + "attn_qkv.weight",
                 },
                 name=f"l{layer}_delta",
             )
         else:
+            kv_heads = int(cfg.get("kv_heads", 2))
+            head_dim = int(cfg.get("head_dim", 256))
+            kv_id = tape.declare_state(
+                f"kv_q8_{layer}",
+                (slots * ctx, kv_heads * _ceildiv(head_dim, 32) * 34 * 2),
+                dtype="u8",
+                layer=layer,
+                kind="kv_q8",
+            )
             pools = tape._op(
                 "qsa_select_pools",
-                [h],
+                [h, kv_id],
                 (1, 4),
                 {
                     "layer": layer,
-                    "kv_heads": int(cfg.get("kv_heads", 2)),
-                    "head_dim": int(cfg.get("head_dim", 256)),
+                    "kv_heads": kv_heads,
+                    "head_dim": head_dim,
                     "context": ctx,
                     "slots": slots,
+                    "state": kv_id,
                     "weight": prefix + "attn_q.weight",
                 },
                 name=f"l{layer}_qsa_pools",
@@ -447,8 +467,11 @@ def lower_tape_to_stage_ir(
             draft_program=draft_prog,
         )
 
+    arena_plan = allocate_arena(tape)
+    builder.data["arena"] = arena_plan.to_dict()
     builder.data["tapeSummary"] = {
         "nodes": len(tape.nodes),
+        "states": len(getattr(tape, "states", {})),
         "ops": sorted({n.op for n in tape.nodes}),
     }
     return builder.finish()

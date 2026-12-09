@@ -375,3 +375,41 @@ def test_qwen4_shapetape_lowers_and_links_to_metal_and_vulkan():
     assert vulkan["target"] == "vulkan-ir-v2"
     validate_stage_image(metal)
     validate_stage_image(vulkan)
+
+
+def test_unified_shapetape_and_arena_allocator_for_training_and_inference():
+    from ygaraty.backends.webgpu.graph import ShapeTape as WebgpuShapeTape
+    from ygaraty.compiler.arena import allocate_arena
+    from ygaraty.compiler.shapes import ShapeTape as CompilerShapeTape
+    from ygaraty.compiler.tape_inference import (
+        build_qwen4_tape,
+        lower_tape_to_stage_ir,
+    )
+
+    # Single unified ShapeTape across compiler and webgpu
+    assert WebgpuShapeTape is CompilerShapeTape
+
+    # 1. Inference ShapeTape: persistent KV/DeltaNet states stay pinned, intermediates alias
+    manifest = _mock_qwen4_manifest(layers=8, context=4096)
+    inf_tape = build_qwen4_tape(manifest, first=0, last=8, context=4096)
+    assert len(inf_tape.states) == 8  # 6 DeltaNet + 2 Q8_0 KV states
+    img = lower_tape_to_stage_ir(inf_tape, manifest, first=0, last=8, context=4096)
+    assert img["tapeSummary"]["states"] == 8
+    assert img["arena"]["aliasedBytes"] < img["arena"]["unaliasedBytes"]
+    assert img["arena"]["reuseRatio"] > 2.0
+
+    # 2. Training ShapeTape (forward + backward): parameters stay pinned, activations alias
+    tr_tape = CompilerShapeTape()
+    x = tr_tape.declare("x", (4, 16), {"kind": "zeros"})
+    w1 = tr_tape.declare("w1", (16, 16), {"kind": "zeros"}, parameter=True)
+    w2 = tr_tape.declare("w2", (16, 16), {"kind": "zeros"}, parameter=True)
+    w3 = tr_tape.declare("w3", (16, 8), {"kind": "zeros"}, parameter=True)
+    h1 = tr_tape.relu(tr_tape.matmul(x, w1))
+    h2 = tr_tape.relu(tr_tape.matmul(h1, w2))
+    loss = tr_tape.sum(tr_tape.matmul(h2, w3))
+    tr_tape.backward(loss)
+
+    tr_arena = allocate_arena(tr_tape)
+    assert "w1" not in tr_arena.assignments and "w2" not in tr_arena.assignments
+    assert tr_arena.aliased_bytes < tr_arena.unaliased_bytes
+    assert tr_arena.saved_bytes > 0
