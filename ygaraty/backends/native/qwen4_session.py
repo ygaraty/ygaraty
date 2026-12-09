@@ -192,6 +192,8 @@ class Session:
         warmup=False,
         mtp_drafts=1,
         no_auth=False,
+        auto_plan=False,
+        plan_timeout=30.0,
     ):
         c = manifest["config"]
         if isinstance(split, (list, tuple)):
@@ -226,6 +228,10 @@ class Session:
         self.key, self.api_key = key, api_key
         self.vocab = manifest["tensors"]["token_embd.weight"]["shape"][0]
         self.join_lock, self.chat_lock = threading.Lock(), threading.Lock()
+        self.plan_cond = threading.Condition(self.join_lock)
+        self.auto_plan = bool(auto_plan) and len(self.slots) > 1
+        self.plan_timeout = float(plan_timeout)
+        self._plan_ready = not self.auto_plan
 
         if max_chats not in (1, 2, 4):
             raise ValueError("max_chats must be 1, 2 or 4")
@@ -290,7 +296,29 @@ class Session:
             slot.prefill_batch = size
             slot.worker = secrets.token_hex(24)
             slot.seen = time.monotonic()
-            return dict(
+            need_barrier = self.auto_plan or data.get("twoPhase") is True
+            if need_barrier and len(self.slots) > 1 and self.model_profile is not None:
+                if all(s.worker is not None for s in self.slots):
+                    if not self._plan_ready:
+                        plan = self.plan_splits(
+                            [s.capabilities or {} for s in self.slots]
+                        )
+                        for s, st in zip(self.slots, plan.stages):
+                            s.first = st.first
+                            s.last = st.last
+                        self.distributed_plan = plan
+                        self._plan_ready = True
+                        self.plan_cond.notify_all()
+                else:
+                    self._plan_ready = False
+                    if not self.plan_cond.wait_for(
+                        lambda: self._plan_ready, timeout=self.plan_timeout
+                    ):
+                        slot.worker = None
+                        raise TimeoutError(
+                            "Timed out waiting for peer workers to report capabilities"
+                        )
+            reply = dict(
                 worker=slot.worker,
                 first=slot.first,
                 last=slot.last,
@@ -299,6 +327,16 @@ class Session:
                 context=self.config["context"],
                 identity=self.identity,
             )
+            if self.distributed_plan is not None:
+                st = self.distributed_plan.stages[requested]
+                reply["planStage"] = dict(
+                    pleResident=st.ple_resident,
+                    moeResidentLayers=list(st.moe_resident_layers),
+                    moeOffloadedLayers=list(st.moe_offloaded_layers),
+                    plannedSlots=st.planned_slots,
+                    estimatedGpuBytes=st.estimated_gpu_bytes,
+                )
+            return reply
 
     def find(self, worker):
         for slot in self.slots:
@@ -340,7 +378,31 @@ class Session:
                 slot.first = st.first
                 slot.last = st.last
             self.distributed_plan = plan
+            self._plan_ready = True
+            self.plan_cond.notify_all()
         return plan
+
+    def stage_image(self, slot_index, *, target="portable"):
+        """Compile (and optionally link) a format-2 Stage Image IR for a session slot."""
+        from ygaraty.compiler.kernel_registry import link_stage_image
+        from ygaraty.compiler.stage_ir import compile_qwen4_stage_ir
+
+        if not 0 <= slot_index < len(self.slots):
+            raise ValueError("Invalid slot index")
+        slot = self.slots[slot_index]
+        img = compile_qwen4_stage_ir(
+            self.manifest,
+            slot.first,
+            slot.last,
+            context=self.config.get("context"),
+            slots=self.max_chats,
+            mtp_drafts=self.mtp_drafts if slot_index == len(self.slots) - 1 else 0,
+        )
+        if target in ("metal", "vulkan"):
+            return link_stage_image(img, target=target)
+        if target != "portable":
+            raise ValueError(f"Unsupported stage-image target: {target!r}")
+        return img
 
     def status(self):
         out = dict(
@@ -1111,6 +1173,15 @@ def handler(session):
                     result = session.generate(data)
                 elif path == "/qwen4/join" and post:
                     result = session.join(json.loads(body))
+                elif path.startswith("/qwen4/stage-image/") and not post:
+                    from urllib.parse import parse_qs
+
+                    raw_slot = path[len("/qwen4/stage-image/") :]
+                    if not raw_slot.isdigit():
+                        raise ValueError("Invalid slot index")
+                    qs = parse_qs(urlsplit(self.path).query)
+                    target = (qs.get("target") or ["portable"])[0]
+                    result = session.stage_image(int(raw_slot), target=target)
                 elif (
                     path in ("/qwen4/ready", "/qwen4/leave", "/qwen4/exchange")
                     and post
@@ -1213,6 +1284,7 @@ def load_session(
     warmup=False,
     mtp_drafts=1,
     no_auth=False,
+    auto_plan=False,
 ):
     from ..webgpu.checkpoints.qwen4_gguf import Model
     from ..webgpu.checkpoints.qwen4_tokenizer import TextTokenizer
@@ -1240,6 +1312,7 @@ def load_session(
         warmup=warmup,
         mtp_drafts=mtp_drafts,
         no_auth=no_auth,
+        auto_plan=auto_plan,
     )
 
 

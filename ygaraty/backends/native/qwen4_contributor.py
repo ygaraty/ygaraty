@@ -43,6 +43,26 @@ def invitation(value):
     return url, key
 
 
+def detect_worker_capabilities(backend: str = "auto") -> dict:
+    """Build a WorkerProfile-compatible capability payload for /qwen4/join."""
+    import platform
+
+    from ..webgpu.diagnostics import _system_ram_gib
+
+    ram_gib = float(_system_ram_gib() or 16.0)
+    sysname = platform.system()
+    is_mac = sysname == "Darwin"
+    resolved_backend = (
+        ("metal" if is_mac else "vulkan") if backend == "auto" else backend
+    )
+    return {
+        "memory_budget_bytes": int(ram_gib * (1024**3) * 0.75),
+        "bandwidth_gb_s": 150.0 if is_mac else 100.0,
+        "backend": resolved_backend,
+        "device_name": f"{sysname}-{platform.machine()}",
+    }
+
+
 def fetch_pinned_cert(base_url: str, expected_spki: str, dest: Path) -> Path:
     """Fetch the LAN server's leaf certificate and verify its SPKI SHA-256 pin."""
     from ..webgpu.lan import certificate_pin
@@ -269,6 +289,7 @@ def main(argv=None):
                     profileHost=args.profile_host,
                     tensorIO=args.tensor_io,
                     moeBatchSize=args.moe_batch_size,
+                    capabilities=detect_worker_capabilities(args.backend),
                 )
             )
         )

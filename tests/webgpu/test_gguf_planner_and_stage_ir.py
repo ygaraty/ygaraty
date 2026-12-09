@@ -252,3 +252,81 @@ def test_stage_ir_rejects_v2_features_in_v1_image():
     builder.begin_batch(prog)
     with pytest.raises(ValueError, match="Unknown push patch variable"):
         builder.emit_dispatch("k", ["a"], (1, 1, 1), push=[0], push_patches=[(0, "bogus")])
+
+
+def test_kernel_registry_links_metal_and_vulkan_stage_images():
+    from ygaraty.compiler.kernel_registry import link_stage_image
+
+    manifest = _mock_qwen4_manifest(layers=4, context=4096)
+    portable = compile_qwen4_stage_ir(manifest, first=0, last=4, context=4096, mtp_drafts=1)
+
+    metal = link_stage_image(portable, target="metal")
+    assert metal["target"] == "metal-ir-v2"
+    assert metal["kernelLibrary"]["backend"] == "metal"
+    assert all("entry" in s and "cacheKey" in s and "threads" in s for s in metal["shaders"])
+    validate_stage_image(metal)
+
+    vulkan = link_stage_image(portable, target="vulkan", spec_constants={"SUBGROUP_SIZE": 64})
+    assert vulkan["target"] == "vulkan-ir-v2"
+    assert vulkan["kernelLibrary"]["specConstants"]["SUBGROUP_SIZE"] == 64
+    assert all(
+        s["entry"] == "main" and "define" in s and "cacheKey" in s and "bindings" in s
+        for s in vulkan["shaders"]
+    )
+    validate_stage_image(vulkan)
+
+
+def test_two_phase_auto_split_barrier_and_stage_image_endpoint():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ygaraty.backends.native.qwen4_contributor import detect_worker_capabilities
+
+    manifest = _mock_qwen4_manifest(layers=40, context=8192)
+    session = Session(
+        manifest,
+        "cafebabe" * 8,
+        None,
+        workers=2,
+        split=20,
+        key="a" * 32,
+        api_key="b" * 32,
+        max_chats=1,
+        auto_plan=True,
+        plan_timeout=5.0,
+    )
+
+    def join_worker(slot: int, budget_gib: int, bw: float, backend: str):
+        return session.join(
+            {
+                "identity": "cafebabe" * 8,
+                "executor": "c-wgpu",
+                "slot": slot,
+                "capabilities": {
+                    "memory_budget_bytes": budget_gib * GIB,
+                    "bandwidth_gb_s": bw,
+                    "backend": backend,
+                },
+            }
+        )
+
+    with ThreadPoolExecutor(2) as pool:
+        f0 = pool.submit(join_worker, 0, 12, 75.0, "vulkan")
+        f1 = pool.submit(join_worker, 1, 24, 155.0, "metal")
+        r0, r1 = f0.result(timeout=5), f1.result(timeout=5)
+
+    assert r0["first"] == 0 and r0["last"] == r1["first"] and r1["last"] == 40
+    # M5 (slot 1) must get more layers than AMD 680M (slot 0)
+    assert (r1["last"] - r1["first"]) > (r0["last"] - r0["first"])
+    assert "planStage" in r0 and r0["planStage"]["pleResident"] is True
+    assert "planStage" in r1
+
+    # Unified stage-image generation from the session for both backends
+    vk_img = session.stage_image(0, target="vulkan")
+    mt_img = session.stage_image(1, target="metal")
+    assert vk_img["target"] == "vulkan-ir-v2"
+    assert vk_img["layers"] == [r0["first"], r0["last"]]
+    assert mt_img["target"] == "metal-ir-v2"
+    assert mt_img["layers"] == [r1["first"], r1["last"]]
+
+    caps = detect_worker_capabilities("auto")
+    assert caps["memory_budget_bytes"] > 0 and caps["bandwidth_gb_s"] > 0

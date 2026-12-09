@@ -97,6 +97,7 @@ try {
       identity: config.identity,
       executor: "c-wgpu",
       slot: config.slot,
+      capabilities: config.capabilities ?? undefined,
       decodeBatch: useNativeStage ? 1 : 4,
       prefixFork: !useNativeStage,
       activationBatch: true,

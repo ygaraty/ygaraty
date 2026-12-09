@@ -4,7 +4,8 @@ static Stage *gpu;
 extern uint32_t yg_spirv(Stage *, const uint32_t *, size_t, const char *, const uint32_t *, uint32_t);
 
 static void validate_target(void) {
-    check(!strcmp(str(need(image, "target")), "vulkan"), "expected a Vulkan stage image");
+    const char *target = str(need(image, "target"));
+    check(!strcmp(target, "vulkan") || !strcmp(target, "vulkan-ir-v2"), "expected a Vulkan stage image");
 }
 static uint32_t compile_shader(J *shader) {
     J *code = need(shader, "spirv"), *types = need(shader, "bindings");

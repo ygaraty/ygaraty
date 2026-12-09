@@ -112,6 +112,59 @@ static uint32_t binding(uint32_t i) {
     return bindings[i];
 }
 static void *readback(uint32_t id, uint32_t size);
+static uint32_t current_seq_len = 1, current_slot_idx = 0;
+
+static uint32_t float_bits(float v) {
+    uint32_t u = 0;
+    memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+static uint32_t resolve_push_var(const char *name, uint32_t expert_slot) {
+    if (!strcmp(name, "position")) return position;
+    if (!strcmp(name, "seq_len")) return current_seq_len;
+    if (!strcmp(name, "slot_idx")) return current_slot_idx;
+    if (!strcmp(name, "expert_slot")) return expert_slot;
+    if (!strcmp(name, "temperature_bits")) return float_bits(sampler_cfg.temperature);
+    if (!strcmp(name, "top_p_bits")) return float_bits(sampler_cfg.top_p);
+    if (!strcmp(name, "top_k")) return sampler_cfg.top_k;
+    if (!strcmp(name, "seed")) return (uint32_t)(sampler_cfg.rng & 0xFFFFFFFFu);
+    return 0;
+}
+
+static void push_cmd(uint32_t **buf, size_t *len, size_t *cap, const uint32_t w[6]) {
+    if (*len >= *cap) {
+        size_t next = *cap ? (*cap * 2) : 64;
+        uint32_t *p = realloc(*buf, next * 6 * sizeof(uint32_t));
+        check(p != NULL, "command buffer grow");
+        *buf = p;
+        *cap = next;
+    }
+    memcpy(*buf + (*len) * 6, w, 6 * sizeof(uint32_t));
+    (*len)++;
+}
+
+static void emit_push_constants(J *op, uint32_t expert_slot, uint32_t **cmd, size_t *queued, size_t *cap) {
+    J *push = field(op, "push");
+    if (!push || !count(push)) return;
+    size_t n = count(push);
+    check(n <= 16, "push constants exceed 64 bytes");
+    uint32_t vals[16] = {0};
+    for (size_t k = 0; k < n; k++)
+        vals[k] = num(item(push, k));
+    J *patches = field(op, "pushPatches");
+    for (size_t k = 0; patches && k < count(patches); k++) {
+        J *p = item(patches, k);
+        uint32_t wi = number(p, "word");
+        check(wi < n, "push patch word out of range");
+        vals[wi] = resolve_push_var(str(need(p, "var")), expert_slot);
+    }
+    for (uint32_t off = 0; off < n; off += 4) {
+        uint32_t w[6] = {YG_CMD_PUSH_4, off, vals[off], vals[off + 1], vals[off + 2], vals[off + 3]};
+        push_cmd(cmd, queued, cap, w);
+    }
+}
+
 static void execute(J *program, const uint32_t *feedback_copy) {
     for (size_t i = 0; i < count(program); i++) {
         J *batch = item(program, i), *args = need(batch, "words"), *patches = need(batch, "positions"),
@@ -124,38 +177,67 @@ static void execute(J *program, const uint32_t *feedback_copy) {
         }
         // Copy the argmax into the input before the first compute pass only.
         size_t prefix = i == 0 && feedback_copy != NULL;
-        uint32_t *cmd = array(count(ops) + prefix, 6 * sizeof(*cmd));
+        size_t cap = count(ops) + prefix + 16;
+        uint32_t *cmd = array(cap, 6 * sizeof(*cmd));
         size_t queued = 0;
-        if (prefix) {
-            memcpy(cmd, feedback_copy, 6 * sizeof(*cmd));
-            queued = 1;
-        }
+        if (prefix)
+            push_cmd(&cmd, &queued, &cap, feedback_copy);
         int has_sample = 0;
         uint32_t sample_logits = 0, sample_token = 0, sample_vocab = 0;
         for (size_t j = 0; j < count(ops); j++) {
             J *op = item(ops, j);
             if (json_object_is_type(op, json_type_array)) {
-                uint32_t *w = cmd + queued * 6;
-                w[1] = binding(num(item(op, 0)));
-                for (unsigned k = 1; k <= 3; k++)
-                    w[k + 1] = num(item(op, k));
-                queued++;
+                uint32_t w[6] = {
+                    YG_CMD_DISPATCH,
+                    binding(num(item(op, 0))),
+                    num(item(op, 1)),
+                    num(item(op, 2)),
+                    num(item(op, 3)),
+                    0,
+                };
+                push_cmd(&cmd, &queued, &cap, w);
             } else {
                 const char *kind = str(need(op, "op"));
                 if (!strcmp(kind, "dispatch")) {
+                    emit_push_constants(op, 0, &cmd, &queued, &cap);
                     J *grid = need(op, "grid");
-                    uint32_t *w = cmd + queued * 6;
-                    w[1] = binding(number(op, "binding"));
-                    for (unsigned k = 0; k < 3; k++)
-                        w[k + 2] = num(item(grid, k));
-                    queued++;
+                    uint32_t w[6] = {
+                        YG_CMD_DISPATCH,
+                        binding(number(op, "binding")),
+                        num(item(grid, 0)),
+                        num(item(grid, 1)),
+                        num(item(grid, 2)),
+                        0,
+                    };
+                    push_cmd(&cmd, &queued, &cap, w);
+                } else if (!strcmp(kind, "dispatch_indirect")) {
+                    emit_push_constants(op, 0, &cmd, &queued, &cap);
+                    uint32_t w[6] = {
+                        YG_CMD_DISPATCH_INDIRECT,
+                        binding(number(op, "binding")),
+                        buffer_id(number(op, "argsBuffer")),
+                        field(op, "argsOffset") ? number(op, "argsOffset") : 0,
+                        0,
+                        0,
+                    };
+                    push_cmd(&cmd, &queued, &cap, w);
+                } else if (!strcmp(kind, "indexed_dispatch")) {
+                    uint32_t cnt = number(op, "count");
+                    uint32_t bnd = binding(number(op, "binding"));
+                    J *grid = need(op, "grid");
+                    uint32_t gx = num(item(grid, 0)), gy = num(item(grid, 1)), gz = num(item(grid, 2));
+                    for (uint32_t e = 0; e < cnt; e++) {
+                        emit_push_constants(op, e, &cmd, &queued, &cap);
+                        uint32_t w[6] = {YG_CMD_DISPATCH, bnd, gx, gy, gz, 0};
+                        push_cmd(&cmd, &queued, &cap, w);
+                    }
                 } else if (!strcmp(kind, "sample")) {
                     has_sample = 1;
                     sample_logits = number(op, "logitsBuffer");
                     sample_token = number(op, "tokenBuffer");
                     sample_vocab = number(op, "vocab");
                 } else {
-                    die("indirect/indexed dispatch requires backend yg_execute_indirect support");
+                    die("unsupported Stage Image IR command op");
                 }
             }
         }
@@ -185,6 +267,16 @@ static void execute(J *program, const uint32_t *feedback_copy) {
             check(yg_write(gpu, buffer_id(sample_token), 0, &tok, sizeof(tok)), "sample token write");
         }
     }
+}
+static void run_speculative_if_present(void) {
+    J *spec = field(image, "speculative");
+    if (!spec) return;
+    J *draft = field(spec, "draftProgram");
+    if (draft && count(draft))
+        execute(draft, NULL);
+    J *verify = field(spec, "verifyProgram");
+    if (verify && count(verify))
+        execute(verify, NULL);
 }
 static void *readback(uint32_t id, uint32_t size) {
     uint32_t read = yg_buffer(gpu, size, 9 /* copy destination and readback */);
@@ -246,6 +338,7 @@ static void reset_state(void) {
 }
 static void submit_step(const uint32_t *ids, uint32_t n, int emit) {
     (void)emit;
+    current_seq_len = n;
     uint32_t capacity = number(image, "capacity"), vocab = number(image, "vocab");
     check(n && position <= capacity && n <= capacity - position, "context limit");
     uint32_t input = buffer_id(number(image, "ids"));
@@ -262,6 +355,8 @@ static void submit_step(const uint32_t *ids, uint32_t n, int emit) {
             check(yg_execute(gpu, copy, 1, 0, &unused), "GPU token feedback");
     }
     execute(item(need(image, "programs"), n - 1), !ids && batch_feedback_copy ? copy : NULL);
+    if (n == 1)
+        run_speculative_if_present();
     position += n;
 }
 static uint32_t read_token(void) {
@@ -274,6 +369,7 @@ static uint32_t read_token(void) {
 static uint32_t chunk_limit(void) { return (uint32_t)count(need(image, "programs")); }
 static void *hidden_output(uint32_t bytes) { return readback(number(image, "x"), bytes); }
 static void hidden_step(const void *data, uint32_t bytes, uint32_t n) {
+    current_seq_len = n;
     check(yg_write(gpu, buffer_id(number(image, "x")), 0, data, bytes), "activation upload");
     execute(item(need(image, "programs"), n-1), NULL);
 }

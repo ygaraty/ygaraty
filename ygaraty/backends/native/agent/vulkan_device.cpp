@@ -106,7 +106,9 @@ extern "C" void yg_limits(Stage *s, uint64_t out[6]) {
 extern "C" uint32_t yg_buffer(Stage *s, uint32_t size, uint32_t usage) {
     Buffer b{}; b.size = size;
     VkBufferCreateInfo desc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    desc.size = size; desc.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    desc.size = size;
+    desc.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                 VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
     if (usage & 64) desc.usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
     if (usage & 128) desc.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     check(vkCreateBuffer(s->device, &desc, nullptr, &b.buffer), "create buffer");
@@ -161,8 +163,10 @@ extern "C" uint32_t yg_spirv(Stage *s, const uint32_t *words, size_t count, cons
     VkDescriptorSetLayoutCreateInfo layout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     layout.bindingCount = slots; layout.pBindings = bindings.data();
     check(vkCreateDescriptorSetLayout(s->device, &layout, nullptr, &p.set), "create descriptor layout");
+    VkPushConstantRange pushRange{VK_SHADER_STAGE_COMPUTE_BIT, 0, 64};
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pl.setLayoutCount = 1; pl.pSetLayouts = &p.set;
+    pl.pushConstantRangeCount = 1; pl.pPushConstantRanges = &pushRange;
     check(vkCreatePipelineLayout(s->device, &pl, nullptr, &p.layout), "create pipeline layout");
     VkShaderModuleCreateInfo shader{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     shader.codeSize = count * sizeof(*words); shader.pCode = words;
@@ -225,15 +229,32 @@ extern "C" int yg_execute(Stage *s, const uint32_t *ops, uint32_t count, int tim
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(cmd, &begin), "begin command buffer");
+    uint32_t push_buf[16] = {0};
+    uint32_t push_words = 0;
     for (uint32_t i = 0; i < count; i++) {
         auto w = ops + 6*i;
+        if (w[0] == YG_CMD_PUSH_4) {
+            uint32_t off = w[1];
+            if (off + 4 > 16) return 0;
+            std::memcpy(push_buf + off, w + 2, 16);
+            if (off + 4 > push_words) push_words = off + 4;
+            continue;
+        }
         barrier(cmd, false);
-        if (w[0] == 0) {
+        if (w[0] == YG_CMD_DISPATCH || w[0] == YG_CMD_DISPATCH_INDIRECT) {
             auto b = s->bindings.at(w[1]); auto &p = s->pipelines.at(b.pipeline);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &b.set, 0, nullptr);
-            vkCmdDispatch(cmd, w[2], w[3], w[4]);
-        } else if (w[0] == 1) {
+            if (push_words) {
+                vkCmdPushConstants(cmd, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_words * 4, push_buf);
+                push_words = 0;
+            }
+            if (w[0] == YG_CMD_DISPATCH) {
+                vkCmdDispatch(cmd, w[2], w[3], w[4]);
+            } else {
+                vkCmdDispatchIndirect(cmd, s->buffers.at(w[2]).buffer, w[3]);
+            }
+        } else if (w[0] == YG_CMD_COPY) {
             VkBufferCopy region{w[3], w[4], w[5]};
             vkCmdCopyBuffer(cmd, s->buffers.at(w[1]).buffer, s->buffers.at(w[2]).buffer, 1, &region);
         } else if (w[0] == 2) {

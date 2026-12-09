@@ -385,6 +385,14 @@ static void serve(void) {
             check(!first_layer && r.n > 0 && r.n % 4 == 0, "invalid prompt bytes");
             json_object_put(turn);
             turn = json_object_get(r.meta);
+            {
+                J *sp = field(r.meta, "sampling");
+                float temp = (sp && field(sp, "temperature")) ? (float)json_object_get_double(field(sp, "temperature")) : 0.0f;
+                float top_p = (sp && field(sp, "top_p")) ? (float)json_object_get_double(field(sp, "top_p")) : 1.0f;
+                uint32_t top_k = (sp && field(sp, "top_k")) ? number(sp, "top_k") : 0;
+                uint64_t seed = (sp && field(sp, "seed")) ? number64(sp, "seed") : 0;
+                qwen4_sampler_configure(&sampler_cfg, temp, top_p, top_k, seed);
+            }
             uint32_t *ids = (uint32_t *)r.data, token = 0,
                      max = (uint32_t)chunk_limit();
             size_t n = r.n / 4;

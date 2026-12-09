@@ -234,15 +234,17 @@ def run(args, resolved=None):
         warmup=getattr(args, "warmup", False),
         mtp_drafts=mtp_drafts,
         no_auth=no_auth,
+        auto_plan=auto_splits,
     )
     if auto_splits and session.model_profile is not None:
+        import platform
+
         from ygaraty.compiler.gguf_planner import GIB, WorkerProfile
 
-        from ..webgpu.diagnostics import detect_system
+        from ..webgpu.diagnostics import _system_ram_gib
 
-        sys_info = detect_system()
-        local_mem = int((sys_info.get("ram_gb") or 16) * GIB * 0.75)
-        local_bw = 150.0 if sys_info.get("os") == "Darwin" else 100.0
+        local_mem = int((_system_ram_gib() or 16.0) * GIB * 0.75)
+        local_bw = 150.0 if platform.system() == "Darwin" else 100.0
         worker_profiles = [
             WorkerProfile(
                 memory_budget_bytes=local_mem,
