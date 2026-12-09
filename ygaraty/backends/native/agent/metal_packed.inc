@@ -6,7 +6,8 @@ uint32_t metal_pipeline(Stage *, const char *, const char *, const uint32_t *, c
                         uint32_t, const uint32_t *, uint32_t);
 static void validate_target(void) {
     const char *target = str(need(image,"target"));
-    check(!strcmp(target, "metal-packed-9b") || !strcmp(target, "metal-packed-s5"), "expected compiled packed Metal image");
+    check(!strcmp(target, "metal-packed-9b") || !strcmp(target, "metal-packed-s5") || !strcmp(target, "metal-ir-v2"),
+          "expected compiled packed Metal image");
 }
 static uint32_t *words(J *);
 static uint32_t compile_shader(J *s) {

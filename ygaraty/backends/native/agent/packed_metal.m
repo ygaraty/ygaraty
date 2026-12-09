@@ -149,9 +149,16 @@ int yg_execute(Stage *s,const uint32_t *commands,uint32_t count,int timed,double
         id<MTLCommandBuffer> cmd=[c->queue commandBuffer];
         if (!cmd) return 0;
         id<MTLComputeCommandEncoder> enc=nil;
+        uint32_t push_buf[16] = {0};
+        uint32_t push_words = 0;
         for (unsigned i=0;i<count;i++) {
             const uint32_t *w=commands+6*i;
-            if (w[0]==0) {
+            if (w[0]==YG_CMD_PUSH_4) {
+                uint32_t off = w[1];
+                if (off + 4 > 16) return 0;
+                memcpy(push_buf + off, w + 2, 16);
+                if (off + 4 > push_words) push_words = off + 4;
+            } else if (w[0]==YG_CMD_DISPATCH || w[0]==YG_CMD_DISPATCH_INDIRECT) {
                 if (!w[1] || w[1]>=c->groups.count) return 0;
                 Group *g=c->groups[w[1]]; Pipe *p=g->pipe;
                 if (!enc) enc=[cmd computeCommandEncoder];
@@ -161,8 +168,19 @@ int yg_execute(Stage *s,const uint32_t *commands,uint32_t count,int timed,double
                 uint32_t lengths[Slots];
                 for (unsigned j=0;j<p->sizeCount;j++) lengths[j]=g->lengths[p->sizes[j]];
                 if (p->sizeCount) [enc setBytes:lengths length:p->sizeCount*4 atIndex:Slots];
+                if (push_words) {
+                    uint32_t push_slot = (g->count < Slots) ? g->count : (Slots - 1);
+                    [enc setBytes:push_buf length:push_words*4 atIndex:push_slot];
+                    push_words = 0;
+                }
                 for (unsigned j=0;j<p->scratchCount;j++) [enc setThreadgroupMemoryLength:(p->scratch[j]+15u)&~15u atIndex:j];
-                [enc dispatchThreadgroups:MTLSizeMake(w[2],w[3],w[4]) threadsPerThreadgroup:p->threads];
+                if (w[0]==YG_CMD_DISPATCH) {
+                    [enc dispatchThreadgroups:MTLSizeMake(w[2],w[3],w[4]) threadsPerThreadgroup:p->threads];
+                } else {
+                    id<MTLBuffer> args=buffer(c,w[2]);
+                    if (!args || (uint64_t)w[3]+12>args.length) return 0;
+                    [enc dispatchThreadgroupsWithIndirectBuffer:args indirectBufferOffset:w[3] threadsPerThreadgroup:p->threads];
+                }
             } else {
                 [enc endEncoding]; enc=nil;
                 id<MTLBuffer> from=buffer(c,w[1]);

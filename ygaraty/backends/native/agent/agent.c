@@ -2,6 +2,7 @@
 // A single-slot contributor for one assigned stage. The image is a local compiler artifact.
 #include <ctype.h>
 #include <curl/curl.h>
+#include <fcntl.h>
 #include <json-c/json.h>
 #include <math.h>
 #include <openssl/evp.h>
@@ -13,6 +14,8 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+#include <unistd.h>
+#include "../qwen4_sampler.h"
 
 typedef struct json_object J;
 typedef struct {
@@ -34,6 +37,8 @@ static time_t beat;
 static int local_feedback, batch_feedback_copy;
 static J *stop_ids;
 static uint32_t first_layer, last_layer, model_layers, hidden_row_bytes;
+static const char *gguf_dir;
+static Qwen4Sampler sampler_cfg = {0.0f, 1.0f, 0, 0};
 
 static volatile sig_atomic_t stopping;
 static void stop(int sig) {
@@ -73,6 +78,12 @@ static uint32_t num(J *v) {
     return (uint32_t)n;
 }
 static uint32_t number(J *v, const char *k) { return num(need(v, k)); }
+static uint64_t number64(J *v, const char *k) {
+    J *x = need(v, k);
+    int64_t n = json_object_get_int64(x);
+    check(json_object_is_type(x, json_type_int) && n >= 0, "expected u64");
+    return (uint64_t)n;
+}
 static const char *str(J *v) {
     check(json_object_is_type(v, json_type_string), "expected string");
     return json_object_get_string(v);
@@ -374,6 +385,14 @@ static void serve(void) {
             check(!first_layer && r.n > 0 && r.n % 4 == 0, "invalid prompt bytes");
             json_object_put(turn);
             turn = json_object_get(r.meta);
+            {
+                J *sp = field(r.meta, "sampling");
+                float temp = (sp && field(sp, "temperature")) ? (float)json_object_get_double(field(sp, "temperature")) : 0.0f;
+                float top_p = (sp && field(sp, "top_p")) ? (float)json_object_get_double(field(sp, "top_p")) : 1.0f;
+                uint32_t top_k = (sp && field(sp, "top_k")) ? number(sp, "top_k") : 0;
+                uint64_t seed = (sp && field(sp, "seed")) ? number64(sp, "seed") : 0;
+                qwen4_sampler_configure(&sampler_cfg, temp, top_p, top_k, seed);
+            }
             uint32_t *ids = (uint32_t *)r.data, token = 0,
                      max = (uint32_t)chunk_limit();
             size_t n = r.n / 4;
@@ -635,8 +654,14 @@ static void run_agent(const char *file, const char *link) {
     close_stage();
 }
 int main(int argc, char **argv) {
+    gguf_dir = getenv("YGARATY_GGUF_DIR");
+    if (argc == 6 && !strcmp(argv[1], "--gguf-dir")) {
+        gguf_dir = argv[2];
+        argv += 2;
+        argc -= 2;
+    }
     if (argc != 2 && argc != 4) {
-        fprintf(stderr, "Usage: ygaraty-agent --check | --image FILE SESSION_LINK\n");
+        fprintf(stderr, "Usage: ygaraty-agent [--gguf-dir DIR] --check | --image FILE SESSION_LINK\n");
         return 2;
     }
     signal(SIGINT, stop);

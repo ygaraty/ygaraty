@@ -19,7 +19,7 @@ Run a quick hardware check:
 ygaraty doctor
 ```
 
-`ygaraty doctor` checks your GPU backend (Apple Metal or Linux Vulkan), RAM, and Deno, and prints the exact command recommended for your machine.
+`ygaraty doctor` checks your GPU backend (Apple Metal or Linux Vulkan) and RAM, and prints the exact command recommended for your machine. Native Metal and Vulkan workers run without Deno.
 
 ## 2. Run a model on one machine
 
@@ -59,7 +59,7 @@ If a model is larger than one laptop's memory, split it across two devices on yo
 
 **On Laptop 1 (coordinator):**
 ```sh
-ygaraty launch unsloth/Qwen4-35B-A3B-GGUF:IQ2_S --workers 2 --lan --warmup
+ygaraty launch unsloth/Qwen4-35B-A3B-GGUF:IQ2_S --workers 2 --splits auto --lan --warmup
 ```
 
 **On Laptop 2 (worker):**
@@ -67,7 +67,7 @@ ygaraty launch unsloth/Qwen4-35B-A3B-GGUF:IQ2_S --workers 2 --lan --warmup
 ygaraty join 'https://192.168.x.x:8765/qwen4#family=qwen4&key=...'
 ```
 
-The contributor link embeds both the model's Hugging Face reference and the server's TLS certificate pin (`tls-spki`), so Laptop 2 verifies the connection and joins automatically without copying certificate files.
+The contributor link embeds both the model's Hugging Face reference and the server's TLS certificate pin (`tls-spki`), so Laptop 2 verifies the connection, reports its hardware capabilities, receives its automatically balanced layer split, and joins without copying certificate files.
 
 ## 5. Try a tiny browser-only model (optional)
 

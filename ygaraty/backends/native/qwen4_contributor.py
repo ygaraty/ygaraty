@@ -43,6 +43,26 @@ def invitation(value):
     return url, key
 
 
+def detect_worker_capabilities(backend: str = "auto") -> dict:
+    """Build a WorkerProfile-compatible capability payload for /qwen4/join."""
+    import platform
+
+    from ..webgpu.diagnostics import _system_ram_gib
+
+    ram_gib = float(_system_ram_gib() or 16.0)
+    sysname = platform.system()
+    is_mac = sysname == "Darwin"
+    resolved_backend = (
+        ("metal" if is_mac else "vulkan") if backend == "auto" else backend
+    )
+    return {
+        "memory_budget_bytes": int(ram_gib * (1024**3) * 0.75),
+        "bandwidth_gb_s": 150.0 if is_mac else 100.0,
+        "backend": resolved_backend,
+        "device_name": f"{sysname}-{platform.machine()}",
+    }
+
+
 def fetch_pinned_cert(base_url: str, expected_spki: str, dest: Path) -> Path:
     """Fetch the LAN server's leaf certificate and verify its SPKI SHA-256 pin."""
     from ..webgpu.lan import certificate_pin
@@ -119,9 +139,6 @@ def main(argv=None):
         or args.slot not in (0, 1)
     ):
         p.error("Invalid native library, expert cache or slot")
-    deno = shutil.which("deno")
-    if not deno:
-        p.error("Deno 2 is required for Qwen4 host scheduling")
     from ..webgpu.checkpoints import gguf_remote
     from ..webgpu.checkpoints.qwen4_gguf import Model
     from ..webgpu.checkpoints.source import resolve_model_source
@@ -242,6 +259,89 @@ def main(argv=None):
             )
         )
         gpu_budget_mib = int(os.getenv("YGARATY_GPU_BUDGET_MIB", "0") or "0")
+        ca_file = None
+        certificate = os.getenv("YGARATY_LAN_CERT")
+        if certificate:
+            ca_file = Path(certificate).resolve()
+            if not ca_file.is_file():
+                p.error("YGARATY_LAN_CERT must name an existing certificate")
+        elif tls_spki and url.startswith("https://"):
+            ca_file = fetch_pinned_cert(url, tls_spki, root / "pinned.pem")
+
+        caps = detect_worker_capabilities(args.backend)
+        host_mode = os.getenv("YGARATY_QWEN4_HOST", "auto").lower()
+        use_native_stage = (
+            host_mode != "deno"
+            and args.backend in ("auto", "metal", "vulkan")
+            and (
+                (metal_stage_lib is not None and metal_shader_dir is not None)
+                or (vulkan_stage_lib is not None and vulkan_spv_dir is not None)
+            )
+        )
+        if use_native_stage:
+            is_vulkan = vulkan_stage_lib is not None and (
+                args.backend == "vulkan" or metal_stage_lib is None
+            )
+            stage_lib = vulkan_stage_lib if is_vulkan else metal_stage_lib
+            stage_dir = vulkan_spv_dir if is_vulkan else metal_shader_dir
+            stage_backend = "vulkan" if is_vulkan else "metal"
+
+            if host_mode in ("auto", "c"):
+                from .native_build import ensure_qwen4_worker_binary
+
+                worker_bin = ensure_qwen4_worker_binary(quiet=False)
+                if worker_bin is not None:
+                    cmd = [
+                        str(worker_bin),
+                        "--url",
+                        url,
+                        "--key",
+                        key,
+                        "--identity",
+                        identity,
+                        "--slot",
+                        str(args.slot),
+                        "--manifest",
+                        str(manifest_file),
+                        "--lib",
+                        str(stage_lib),
+                        "--shader-dir",
+                        str(stage_dir),
+                        "--backend",
+                        stage_backend,
+                        "--capabilities",
+                        json.dumps(caps),
+                    ]
+                    if mtp_manifest_file is not None and not is_vulkan:
+                        cmd += ["--mtp-manifest", str(mtp_manifest_file)]
+                    if dflash_dir is not None and not is_vulkan:
+                        cmd += ["--dflash-dir", str(dflash_dir)]
+                    if ca_file is not None:
+                        cmd += ["--ca-cert", str(ca_file)]
+                    if tls_spki and url.startswith("https://"):
+                        cmd += ["--pin-spki", tls_spki]
+                    return subprocess.call(cmd)
+
+            from .qwen4_native_host import run_native_contributor
+
+            return run_native_contributor(
+                url=url,
+                key=key,
+                identity=identity,
+                slot=args.slot,
+                manifest_path=manifest_file,
+                lib_path=stage_lib,
+                shader_dir=stage_dir,
+                backend=stage_backend,
+                capabilities=caps,
+                mtp_manifest_path=mtp_manifest_file,
+                dflash_dir=dflash_dir,
+                ca_file=ca_file,
+            )
+
+        deno = shutil.which("deno")
+        if not deno:
+            p.error("Deno 2 is required for c-wgpu/webgpu Qwen4 host scheduling")
         config = root / "contributor.json"
         config.write_text(
             json.dumps(
@@ -269,6 +369,7 @@ def main(argv=None):
                     profileHost=args.profile_host,
                     tensorIO=args.tensor_io,
                     moeBatchSize=args.moe_batch_size,
+                    capabilities=caps,
                 )
             )
         )
@@ -297,15 +398,8 @@ def main(argv=None):
             f"--allow-net={hostname}:{host.port or 443}",
             "--allow-ffi=" + ",".join(map(str, libraries)),
         ]
-        certificate = os.getenv("YGARATY_LAN_CERT")
-        if certificate:
-            ca = Path(certificate).resolve()
-            if not ca.is_file():
-                p.error("YGARATY_LAN_CERT must name an existing certificate")
-            command.append(f"--cert={ca}")
-        elif tls_spki and url.startswith("https://"):
-            pinned = fetch_pinned_cert(url, tls_spki, root / "pinned.pem")
-            command.append(f"--cert={pinned}")
+        if ca_file is not None:
+            command.append(f"--cert={ca_file}")
         return subprocess.call([*command, str(script), str(config)])
 
 

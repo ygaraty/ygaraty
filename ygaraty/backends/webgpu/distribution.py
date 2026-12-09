@@ -51,6 +51,13 @@ class Operation(StrEnum):
     MOE_MATMUL = "moe_matmul"
     SILU_MUL_HALVES = "silu_mul_halves"
     MOE_COMBINE = "moe_combine"
+    # Qwen4 / hybrid MoE + sparse attention + speculative inference ops.
+    HC_MIX = "hc_mix"
+    PLE_INJECT = "ple_inject"
+    QSA_SELECT_POOLS = "qsa_select_pools"
+    QSA_SPARSE_ATTENTION = "qsa_sparse_attention"
+    SAMPLE = "sample"
+    SPECULATIVE_DRAFT = "speculative_draft"
 
 
 class Binding(StrEnum):

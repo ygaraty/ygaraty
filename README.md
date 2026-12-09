@@ -6,6 +6,7 @@
   <a href="https://ygaraty.github.io/ygaraty/">Documentation</a> ·
   <a href="docs/quickstart.md">Quickstart</a> ·
   <a href="docs/qwen4.md">Qwen4-35B Guide</a> ·
+  <a href="docs/architecture.md">Architecture</a> ·
   <a href="TESTED.md">Benchmarks</a> ·
   <a href="research/README.md">Research</a>
 </p>
@@ -23,7 +24,7 @@ Ygaraty turns a MacBook, a Linux laptop, or a group of everyday devices into a f
 
 ## Install (30 seconds)
 
-Requires **Python 3.12+**, **Git**, and **curl** (plus **Deno 2** for Qwen4).
+Requires **Python 3.12+**, **Git**, and **curl** for the coordinator CLI. Native Metal (macOS) and Vulkan (Linux) contributors run as standalone C binaries with **no Deno and no Python required on worker machines**.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ygaraty/ygaraty/main/install.sh | bash -s -- --install-only
@@ -74,7 +75,7 @@ Have a Mac and a Linux laptop on the same Wi-Fi? Split a large model across both
 
 **On Laptop 1 (host):**
 ```sh
-ygaraty launch unsloth/Qwen4-35B-A3B-GGUF:IQ2_S --workers 2 --lan --warmup
+ygaraty launch unsloth/Qwen4-35B-A3B-GGUF:IQ2_S --workers 2 --splits auto --lan --warmup
 ```
 
 **On Laptop 2 (join using the link printed by Laptop 1):**
@@ -82,7 +83,7 @@ ygaraty launch unsloth/Qwen4-35B-A3B-GGUF:IQ2_S --workers 2 --lan --warmup
 ygaraty join 'https://192.168.x.x:8765/qwen4#family=qwen4&key=...'
 ```
 
-*(If Laptop 2 already has the GGUF folder locally, pass `--model ./my-hf-folder/` to skip downloading.)*
+*(With `--splits auto`, both machines report their RAM and bandwidth on join and Ygaraty automatically balances layers across heterogeneous GPUs. If Laptop 2 already has the GGUF folder locally, pass `--model ./my-hf-folder/` to skip downloading.)*
 
 ### 4. Try a tiny model in your browser (no native build needed)
 

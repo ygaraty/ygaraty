@@ -13,6 +13,7 @@ You get a built-in web chat (with Markdown, code blocks, LaTeX math, and collaps
 
 ## Go Deeper
 
+- **Architecture:** [Compiler, Distributed Planner, Kernel Registry & Zero-Python Contributors](architecture.md)
 - **Reference:** [CLI commands](commands.md) · [Advanced settings](advanced.md) · [Troubleshooting](troubleshooting.md)
 - **Public browser bundles & legacy prep:** [Public bundles](public-bundles.md) · [Model bundles](model-bundles.md) · [WebRTC & TURN](turn.md) · [Kyse models](kyse.md)
 - **Framework & Training Research:** [Python API & Tape IR](python-api.md) · [DiLoCo distributed training](distributed-training.md) · [Native peer-tree training](native-training.md)

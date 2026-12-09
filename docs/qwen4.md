@@ -8,7 +8,7 @@ Ygaraty runs **Qwen4-35B-A3B** (35B sparse MoE, 3B active parameters, 32K–128K
 
 ## Quickest Way to Run (1 Laptop)
 
-Requires **Deno 2** plus `clang` (macOS) or `glslc` + `gcc` + `libvulkan` (Linux). Check your setup with `ygaraty doctor`.
+Requires `clang` (macOS) or `glslc` + `gcc` + `libvulkan` (Linux) — **no Deno required** (and native contributors run as a standalone zero-Python C binary `ygaraty-qwen4-worker` when `libcurl` + `json-c` + `libcrypto` headers are present). Check your setup with `ygaraty doctor`.
 
 ```sh
 # Run directly from Hugging Face (auto-builds Metal/Vulkan stage on first run)
@@ -34,20 +34,21 @@ If you place any of these next to your GGUF shards in the same folder, Ygaraty d
 
 **Host (e.g., Apple M5):**
 ```sh
-ygaraty launch unsloth/Qwen4-35B-A3B-GGUF:IQ2_S --workers 2 --lan --warmup
+ygaraty launch unsloth/Qwen4-35B-A3B-GGUF:IQ2_S --workers 2 --splits auto --lan --warmup
 ```
 
 **Worker 0 & Worker 1:**
 ```sh
-# Joins automatically using the pinned TLS certificate and advertised HF repo
+# Joins automatically using the pinned TLS certificate, advertised HF repo, and auto-split planner
 ygaraty join 'https://192.168.x.x:8765/qwen4#family=qwen4&key=...' --slot 0
 ygaraty join 'https://192.168.x.x:8765/qwen4#family=qwen4&key=...' --slot 1
 ```
 
-Pass `--model ./local-folder/` on `ygaraty join` if the weights are already on disk, or `--backend metal|vulkan|webgpu` to override auto-detection.
+Pass `--model ./local-folder/` on `ygaraty join` if the weights are already on disk, `--splits 0,16,40` to override `--splits auto`, or `--backend metal|vulkan|webgpu` to override auto-detection.
 
 ## Useful Options
 
+- `--splits auto` (or `0,16,40`) — automatically balance layers across heterogeneous workers based on reported RAM and bandwidth
 - `--quant IQ2_S` / `Q4_K_M` — select a quantization when pointing at a multi-quant repo or folder
 - `--context 32768` (up to `131072` with QSA sparse attention)
 - `--max-tokens 4096` — default reply cap

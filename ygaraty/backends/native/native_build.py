@@ -221,3 +221,47 @@ def ensure_native_stage(
         return NativeStageArtifact("vulkan", lib, spv)
 
     return None
+
+
+def ensure_qwen4_worker_binary(
+    *, cache_root: Path | None = None, quiet: bool = False
+) -> Path | None:
+    """Build and cache the zero-Python standalone C Qwen4 contributor binary."""
+    agent_dir = NATIVE_DIR / "agent"
+    src = agent_dir / "qwen4_worker.c"
+    script = agent_dir / "build_qwen4_worker.sh"
+    if not src.is_file() or not script.is_file():
+        return None
+    if not shutil.which("pkg-config") or not (shutil.which("cc") or shutil.which("clang")):
+        return None
+    base = cache_root or default_cache_root()
+    digest = source_digest(
+        ("agent/qwen4_worker.c", "agent/build_qwen4_worker.sh"),
+    )
+    out_dir = base / f"qwen4-worker-{platform.system().lower()}-{platform.machine()}-{digest}"
+    binary = out_dir / "ygaraty-qwen4-worker"
+    if binary.is_file():
+        return binary
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    if not quiet:
+        print(
+            f"Building zero-Python C contributor ({digest}) -> {binary} ...",
+            file=sys.stderr,
+            flush=True,
+        )
+    tmp = Path(tempfile.mkdtemp(prefix="yg-worker-build-", dir=out_dir.parent))
+    try:
+        subprocess.run(
+            ["sh", str(script), str(tmp / "ygaraty-qwen4-worker")],
+            check=True,
+            stdout=subprocess.DEVNULL if quiet else None,
+            stderr=subprocess.DEVNULL if quiet else None,
+        )
+        if out_dir.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+        else:
+            tmp.rename(out_dir)
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        return None
+    return binary if binary.is_file() else None

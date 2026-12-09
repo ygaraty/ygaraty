@@ -3,6 +3,13 @@
 #include <stdint.h>
 
 /* Context-owned GPU command handles. Zero denotes allocation failure. */
+enum {
+    YG_CMD_DISPATCH = 0,          /* [0, binding, x, y, z, 0] */
+    YG_CMD_COPY = 1,              /* [1, src_buf, dst_buf, src_off, dst_off, bytes] */
+    YG_CMD_FILL_ZERO = 2,         /* [2, buf, off, bytes, 0, 0] */
+    YG_CMD_DISPATCH_INDIRECT = 3, /* [3, binding, args_buf, args_off, 0, 0] */
+    YG_CMD_PUSH_4 = 4,            /* [4, word_offset, w0, w1, w2, w3] */
+};
 typedef struct Stage Stage;
 Stage *yg_open(void);
 void yg_close(Stage *);

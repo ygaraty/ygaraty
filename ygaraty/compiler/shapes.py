@@ -8,6 +8,12 @@ from ygaraty.compiler.tape import Tape
 
 
 class ShapeTape(Tape):
+    """Unified shape-only Tape supporting both differentiable training and stateful inference."""
+
+    def __init__(self):
+        super().__init__()
+        self.states: dict[str, dict] = {}
+
     def declare(self, name, shape, initializer, parameter=False):
         name = self._name(name)
         self.shapes[name] = tuple(shape)
@@ -15,6 +21,30 @@ class ShapeTape(Tape):
         if parameter:
             self.parameters.append(name)
         return name
+
+    def declare_state(
+        self,
+        name,
+        shape,
+        *,
+        dtype="f32",
+        reset=True,
+        **meta,
+    ):
+        """Declare a persistent mutable state tensor (KV cache, DeltaNet state, optimizer moment)."""
+        name = self._name(name)
+        self.shapes[name] = tuple(shape)
+        self.states[name] = dict(
+            shape=list(shape),
+            dtype=str(dtype),
+            reset=bool(reset),
+            **meta,
+        )
+        return name
+
+    def op(self, op, inputs, shape, attrs=None, name=None):
+        """Public wrapper around _op for declarative inference/custom graph nodes."""
+        return self._op(op, inputs, shape, attrs=attrs, name=name)
 
     def input(self, name, data, *, parameter=False):
         # Reverse-mode construction only needs a scalar seed for this model.
