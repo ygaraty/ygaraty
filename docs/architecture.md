@@ -83,18 +83,19 @@ The coordinator stays in Python (HTTP API, tokenizer, planner, chat UI), while n
 
 ## 5. Describing Inference Models with `ShapeTape`
 
-Because [`ygaraty/compiler/tape_inference.py`](../ygaraty/compiler/tape_inference.py) lowers any `ShapeTape` graph generically to Stage Image IR v2, a full hybrid MoE model like Qwen4-35B-A3B (hyper-connections, PLE, DeltaNet, QSA sparse attention, routed MoE, in-stage sampling, and DFlash2/MTP speculative drafting) can be expressed purely as a `ShapeTape` and compiled to Metal, Vulkan, or WebGPU:
+Model recipes live under [`ygaraty/models/qwen/`](../ygaraty/models/qwen/README.md) (`qwen4_tape.py`, `qwen35_tape.py`) and lower through the model-agnostic compiler pass [`ygaraty/compiler/tape_inference.py`](../ygaraty/compiler/tape_inference.py) + buffer arena allocator [`ygaraty/compiler/arena.py`](../ygaraty/compiler/arena.py):
 
 ```python
 from ygaraty.compiler.gguf_planner import WorkerProfile, extract_gguf_profile, plan_distributed_stages
 from ygaraty.compiler.kernel_registry import link_stage_image
-from ygaraty.compiler.tape_inference import build_qwen4_tape, lower_tape_to_stage_ir
+from ygaraty.compiler.tape_inference import lower_tape_to_stage_ir
+from ygaraty.models.qwen import build_qwen4_tape
 
 # 1. Profile raw GGUF headers and auto-split across heterogeneous GPUs
 profile = extract_gguf_profile(manifest)
 plan = plan_distributed_stages(profile, [amd_worker, m5_worker])
 
-# 2. Describe each worker's layer slice purely as a ShapeTape
+# 2. Describe each worker's layer slice purely as a unified ShapeTape
 for st, target in zip(plan.stages, ("vulkan", "metal")):
     tape = build_qwen4_tape(manifest, st.first, st.last, mtp_drafts=1)
     stage_ir = lower_tape_to_stage_ir(tape, manifest, first=st.first, last=st.last)

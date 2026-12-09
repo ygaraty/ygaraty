@@ -334,10 +334,8 @@ def test_two_phase_auto_split_barrier_and_stage_image_endpoint():
 
 def test_qwen4_shapetape_lowers_and_links_to_metal_and_vulkan():
     from ygaraty.compiler.kernel_registry import link_stage_image
-    from ygaraty.compiler.tape_inference import (
-        build_qwen4_tape,
-        lower_tape_to_stage_ir,
-    )
+    from ygaraty.compiler.tape_inference import lower_tape_to_stage_ir
+    from ygaraty.models.qwen import build_qwen4_tape
 
     manifest = _mock_qwen4_manifest(layers=8, context=4096)
     manifest["config"]["ple_layers"] = [0]
