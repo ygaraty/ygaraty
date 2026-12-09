@@ -148,16 +148,20 @@ def run(args, resolved=None):
     if not 1 <= args.port <= 65535:
         raise ValueError("Require port 1–65535")
     bounds = [0, 40] if args.workers == 1 else [0, 16, 40]
+    auto_splits = False
     if args.splits is not None:
-        bounds = [int(x) for x in args.splits.split(",")]
-    if (
+        if str(args.splits).strip().lower() == "auto":
+            auto_splits = True
+        else:
+            bounds = [int(x) for x in args.splits.split(",")]
+    if not auto_splits and (
         len(bounds) != args.workers + 1
         or bounds[0] != 0
         or bounds[-1] != 40
         or any(a >= b for a, b in zip(bounds, bounds[1:]))
     ):
         raise ValueError(
-            "Qwen4 --splits must span 0 to 40 with one interval per worker"
+            "Qwen4 --splits must span 0 to 40 with one interval per worker (or 'auto')"
         )
     gguf, layout = _resolve_qwen4_gguf(args, resolved=resolved)
     if not gguf.is_file():
@@ -222,7 +226,7 @@ def run(args, resolved=None):
     session = load_session(
         gguf,
         args.workers,
-        bounds[1],
+        bounds if len(bounds) > 2 else bounds[1],
         (args.keys / "contributor.key").read_text().strip(),
         (args.keys / "owner.key").read_text().strip(),
         args.slots,
@@ -231,6 +235,25 @@ def run(args, resolved=None):
         mtp_drafts=mtp_drafts,
         no_auth=no_auth,
     )
+    if auto_splits and session.model_profile is not None:
+        from ygaraty.compiler.gguf_planner import GIB, WorkerProfile
+
+        from ..webgpu.diagnostics import detect_system
+
+        sys_info = detect_system()
+        local_mem = int((sys_info.get("ram_gb") or 16) * GIB * 0.75)
+        local_bw = 150.0 if sys_info.get("os") == "Darwin" else 100.0
+        worker_profiles = [
+            WorkerProfile(
+                memory_budget_bytes=local_mem,
+                bandwidth_gb_s=local_bw,
+                name=f"slot-{i}",
+            )
+            for i in range(args.workers)
+        ]
+        plan = session.plan_splits(worker_profiles)
+        session.apply_plan(plan)
+        bounds = list(plan.bounds)
     session.generation_defaults = dict(
         max_tokens=output_limit,
         prefill_pipeline=True,

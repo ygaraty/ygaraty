@@ -33,8 +33,36 @@ static void load_buffers(size_t start, size_t end) {
         buffers[i] = yg_buffer(gpu, size, number(b, "usage"));
         check(buffers[i], "device buffer");
         allocated += size;
-        J *files = field(b, "files"), *test = field(b, "test"), *bytes = field(b, "bytes");
-        if (test) {
+        J *files = field(b, "files"), *test = field(b, "test"), *bytes = field(b, "bytes"),
+          *gguf = field(b, "gguf");
+        if (gguf) {
+            const char *rel = str(need(gguf, "path"));
+            uint64_t file_off = number64(gguf, "offset");
+            uint32_t length = number(gguf, "length");
+            check(length <= size, "gguf tensor exceeds allocation");
+            char full[4096];
+            if (gguf_dir && rel[0] != '/')
+                snprintf(full, sizeof(full), "%s/%s", gguf_dir, rel);
+            else
+                snprintf(full, sizeof(full), "%s", rel);
+            int fd = open(full, O_RDONLY);
+            check(fd >= 0, "open local gguf shard");
+            uint32_t chunk_cap = length < (16u << 20) ? length : (16u << 20);
+            unsigned char *buf = array(chunk_cap, 1);
+            uint32_t done = 0;
+            while (done < length) {
+                uint32_t want = length - done;
+                if (want > chunk_cap)
+                    want = chunk_cap;
+                ssize_t got = pread(fd, buf, want, (off_t)(file_off + done));
+                check(got == (ssize_t)want, "pread gguf tensor slice");
+                check(yg_write(gpu, buffers[i], done, buf, want), "gguf weight upload");
+                done += want;
+            }
+            free(buf);
+            close(fd);
+            check(yg_wait(gpu), "finish gguf upload");
+        } else if (test) {
             Reply r = fetch(str(test), size);
             check(r.n > 0 && r.n <= size, "test size");
             check(yg_write(gpu, buffers[i], 0, r.data, (uint32_t)r.n), "test upload");
@@ -83,6 +111,7 @@ static uint32_t binding(uint32_t i) {
     check(bindings[i], "bind");
     return bindings[i];
 }
+static void *readback(uint32_t id, uint32_t size);
 static void execute(J *program, const uint32_t *feedback_copy) {
     for (size_t i = 0; i < count(program); i++) {
         J *batch = item(program, i), *args = need(batch, "words"), *patches = need(batch, "positions"),
@@ -96,14 +125,39 @@ static void execute(J *program, const uint32_t *feedback_copy) {
         // Copy the argmax into the input before the first compute pass only.
         size_t prefix = i == 0 && feedback_copy != NULL;
         uint32_t *cmd = array(count(ops) + prefix, 6 * sizeof(*cmd));
-        if (prefix)
+        size_t queued = 0;
+        if (prefix) {
             memcpy(cmd, feedback_copy, 6 * sizeof(*cmd));
+            queued = 1;
+        }
+        int has_sample = 0;
+        uint32_t sample_logits = 0, sample_token = 0, sample_vocab = 0;
         for (size_t j = 0; j < count(ops); j++) {
             J *op = item(ops, j);
-            uint32_t *w = cmd + (prefix + j) * 6;
-            w[1] = binding(num(item(op, 0)));
-            for (unsigned k = 1; k <= 3; k++)
-                w[k + 1] = num(item(op, k));
+            if (json_object_is_type(op, json_type_array)) {
+                uint32_t *w = cmd + queued * 6;
+                w[1] = binding(num(item(op, 0)));
+                for (unsigned k = 1; k <= 3; k++)
+                    w[k + 1] = num(item(op, k));
+                queued++;
+            } else {
+                const char *kind = str(need(op, "op"));
+                if (!strcmp(kind, "dispatch")) {
+                    J *grid = need(op, "grid");
+                    uint32_t *w = cmd + queued * 6;
+                    w[1] = binding(number(op, "binding"));
+                    for (unsigned k = 0; k < 3; k++)
+                        w[k + 2] = num(item(grid, k));
+                    queued++;
+                } else if (!strcmp(kind, "sample")) {
+                    has_sample = 1;
+                    sample_logits = number(op, "logitsBuffer");
+                    sample_token = number(op, "tokenBuffer");
+                    sample_vocab = number(op, "vocab");
+                } else {
+                    die("indirect/indexed dispatch requires backend yg_execute_indirect support");
+                }
+            }
         }
         J *splits = field(batch, "attentionSplits");
         for (size_t j = 0; splits && j < count(splits); j++) {
@@ -121,8 +175,15 @@ static void execute(J *program, const uint32_t *feedback_copy) {
                   "uniform upload");
         free(u);
         double unused;
-        check(yg_execute(gpu, cmd, (uint32_t)(count(ops) + prefix), 0, &unused), "compute submission");
+        if (queued)
+            check(yg_execute(gpu, cmd, (uint32_t)queued, 0, &unused), "compute submission");
         free(cmd);
+        if (has_sample) {
+            float *logits = readback(sample_logits, sample_vocab * sizeof(float));
+            uint32_t tok = qwen4_sample_logits(logits, sample_vocab, &sampler_cfg);
+            free(logits);
+            check(yg_write(gpu, buffer_id(sample_token), 0, &tok, sizeof(tok)), "sample token write");
+        }
     }
 }
 static void *readback(uint32_t id, uint32_t size) {

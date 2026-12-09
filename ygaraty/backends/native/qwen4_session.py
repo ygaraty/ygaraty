@@ -65,6 +65,7 @@ class Slot:
         self.prefill_batch = 1
         self.mtp_verify = False
         self.mtp_head = False
+        self.capabilities = None
         self.seen = 0.0
 
     def call(self, operation, body=b"", position=0, timeout=120):
@@ -193,11 +194,33 @@ class Session:
         no_auth=False,
     ):
         c = manifest["config"]
-        bounds = [0, c["layers"]] if workers == 1 else [0, split, c["layers"]]
-        if workers not in (1, 2) or any(
-            a >= b for a, b in zip(bounds, bounds[1:])
-        ):
-            raise ValueError("Invalid layer placement")
+        if isinstance(split, (list, tuple)):
+            bounds = [int(x) for x in split]
+            if (
+                len(bounds) != workers + 1
+                or bounds[0] != 0
+                or bounds[-1] != c["layers"]
+                or any(a >= b for a, b in zip(bounds, bounds[1:]))
+            ):
+                raise ValueError("Invalid layer placement")
+        else:
+            bounds = [0, c["layers"]] if workers == 1 else [0, split, c["layers"]]
+            if workers not in (1, 2) or any(
+                a >= b for a, b in zip(bounds, bounds[1:])
+            ):
+                raise ValueError("Invalid layer placement")
+        self.manifest = manifest
+        self.distributed_plan = None
+        try:
+            from ygaraty.compiler.gguf_planner import extract_gguf_profile
+
+            self.model_profile = (
+                extract_gguf_profile(manifest)
+                if "tensors" in manifest and "layers" in c
+                else None
+            )
+        except Exception:
+            self.model_profile = None
         self.slots = [Slot(a, b) for a, b in zip(bounds, bounds[1:])]
         self.config, self.identity, self.tokenizer = c, identity, tokenizer
         self.key, self.api_key = key, api_key
@@ -259,6 +282,11 @@ class Session:
             slot.prefix_fork = data.get("prefixFork") is True
             slot.mtp_verify = data.get("mtpVerify") is True
             slot.mtp_head = data.get("mtpHead") is True
+            slot.capabilities = (
+                dict(data["capabilities"])
+                if isinstance(data.get("capabilities"), dict)
+                else None
+            )
             slot.prefill_batch = size
             slot.worker = secrets.token_hex(24)
             slot.seen = time.monotonic()
@@ -278,8 +306,44 @@ class Session:
                 return slot
         raise ValueError("Unknown contributor")
 
+    def plan_splits(self, workers):
+        """Compute an optimal heterogeneous layer split from WorkerProfiles or capability dicts."""
+        from ygaraty.compiler.gguf_planner import (
+            WorkerProfile,
+            plan_distributed_stages,
+        )
+
+        if self.model_profile is None:
+            raise ValueError("Session manifest does not include tensor sizes for planning")
+        profiles = [
+            w
+            if isinstance(w, WorkerProfile)
+            else WorkerProfile.from_capabilities(w, name=f"slot-{i}")
+            for i, w in enumerate(workers)
+        ]
+        if len(profiles) != len(self.slots):
+            raise ValueError("Worker profile count must match session slots")
+        return plan_distributed_stages(
+            self.model_profile,
+            profiles,
+            requested_slots=self.max_chats,
+        )
+
+    def apply_plan(self, plan):
+        """Apply a DistributedPlan before workers are ready/loaded."""
+        with self.join_lock:
+            if any(s.ready or s.inflight for s in self.slots):
+                raise RuntimeError("Cannot apply a new layer plan while workers are active")
+            if len(plan.stages) != len(self.slots):
+                raise ValueError("Plan stage count does not match session slots")
+            for slot, st in zip(self.slots, plan.stages):
+                slot.first = st.first
+                slot.last = st.last
+            self.distributed_plan = plan
+        return plan
+
     def status(self):
-        return dict(
+        out = dict(
             model="qwen4",
             workers=[
                 dict(
@@ -294,6 +358,9 @@ class Session:
                 for i, s in enumerate(self.slots)
             ],
         )
+        if self.distributed_plan is not None:
+            out["plan"] = self.distributed_plan.to_dict()
+        return out
 
     def chat_status(self):
         workers = self.status()["workers"]

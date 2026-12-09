@@ -180,6 +180,23 @@ class Image:
         )
         return self.names[name]
 
+    def gguf_buffer(self, name, *, shard, path, tensor, offset, length, quant, usage=140):
+        """Declare a buffer backed by a direct GGUF tensor slice (upgrades image to format 2)."""
+        self.data["format"] = max(self.data.get("format", 1), 2)
+        return self.buffer(
+            name,
+            length,
+            usage=usage,
+            gguf=dict(
+                shard=int(shard),
+                path=str(path),
+                tensor=str(tensor),
+                offset=int(offset),
+                length=int(length),
+                quant=str(quant),
+            ),
+        )
+
     def begin(self, program):
         self.batch = dict(commands=[], words=[], positions=[])
         program.append(self.batch)

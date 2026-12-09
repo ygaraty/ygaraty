@@ -71,4 +71,21 @@ def task_work(
         return inputs[0][0] * inputs[0][1] * (stop - start) * passes
     if op in _OWNER_TRANSFER:
         return input_elements + attrs.get("elements", 0)
+    if op == "moe_matmul":
+        top_k = max(1, int(attrs.get("top_k", 1)))
+        inner = int(attrs.get("inner", width))
+        return rows * inner * width * top_k
+    if op in ("moe_route", "moe_route_softmax"):
+        experts = max(1, int(attrs.get("experts", width)))
+        return rows * width * experts
+    if op == "moe_combine":
+        top_k = max(1, int(attrs.get("top_k", 1)))
+        return rows * width * top_k
+    if op == "gated_delta":
+        heads = max(1, int(attrs.get("v_heads", attrs.get("heads", 1))))
+        head_dim = max(1, int(attrs.get("head_dim", 128)))
+        return rows * heads * head_dim * head_dim * 2
+    if op == "qsa_attention":
+        top_k_pools = max(1, int(attrs.get("top_k_pools", attrs.get("steps", 1))))
+        return rows * width * top_k_pools * 2
     return input_elements + output_elements
