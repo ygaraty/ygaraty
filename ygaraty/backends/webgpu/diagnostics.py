@@ -116,7 +116,7 @@ def run_doctor(args) -> int:
     print(f"  System:   {report['os']} ({report['arch']}), Python {report['python']}")
     ram = f"{report['ram_gib']} GiB" if report["ram_gib"] is not None else "unknown"
     print(f"  Memory:   {ram}")
-    print(f"  Deno:     {report['deno'] or 'MISSING (install Deno 2 for Qwen4 host scheduling)'}")
+    print(f"  Deno:     {report['deno'] or 'not installed (optional; native Metal/Vulkan runs without Deno)'}")
     if report["os"] == "Darwin":
         print(f"  Metal:    {'ready (clang + arm64)' if report['metal_toolchain'] else 'unavailable'}")
     elif report["os"] == "Linux":

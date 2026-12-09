@@ -139,9 +139,6 @@ def main(argv=None):
         or args.slot not in (0, 1)
     ):
         p.error("Invalid native library, expert cache or slot")
-    deno = shutil.which("deno")
-    if not deno:
-        p.error("Deno 2 is required for Qwen4 host scheduling")
     from ..webgpu.checkpoints import gguf_remote
     from ..webgpu.checkpoints.qwen4_gguf import Model
     from ..webgpu.checkpoints.source import resolve_model_source
@@ -262,6 +259,48 @@ def main(argv=None):
             )
         )
         gpu_budget_mib = int(os.getenv("YGARATY_GPU_BUDGET_MIB", "0") or "0")
+        ca_file = None
+        certificate = os.getenv("YGARATY_LAN_CERT")
+        if certificate:
+            ca_file = Path(certificate).resolve()
+            if not ca_file.is_file():
+                p.error("YGARATY_LAN_CERT must name an existing certificate")
+        elif tls_spki and url.startswith("https://"):
+            ca_file = fetch_pinned_cert(url, tls_spki, root / "pinned.pem")
+
+        caps = detect_worker_capabilities(args.backend)
+        use_python_native = (
+            os.getenv("YGARATY_QWEN4_HOST", "native").lower() != "deno"
+            and args.backend in ("auto", "metal", "vulkan")
+            and (
+                (metal_stage_lib is not None and metal_shader_dir is not None)
+                or (vulkan_stage_lib is not None and vulkan_spv_dir is not None)
+            )
+        )
+        if use_python_native:
+            from .qwen4_native_host import run_native_contributor
+
+            is_vulkan = vulkan_stage_lib is not None and (
+                args.backend == "vulkan" or metal_stage_lib is None
+            )
+            return run_native_contributor(
+                url=url,
+                key=key,
+                identity=identity,
+                slot=args.slot,
+                manifest_path=manifest_file,
+                lib_path=vulkan_stage_lib if is_vulkan else metal_stage_lib,
+                shader_dir=vulkan_spv_dir if is_vulkan else metal_shader_dir,
+                backend="vulkan" if is_vulkan else "metal",
+                capabilities=caps,
+                mtp_manifest_path=mtp_manifest_file,
+                dflash_dir=dflash_dir,
+                ca_file=ca_file,
+            )
+
+        deno = shutil.which("deno")
+        if not deno:
+            p.error("Deno 2 is required for c-wgpu/webgpu Qwen4 host scheduling")
         config = root / "contributor.json"
         config.write_text(
             json.dumps(
@@ -289,7 +328,7 @@ def main(argv=None):
                     profileHost=args.profile_host,
                     tensorIO=args.tensor_io,
                     moeBatchSize=args.moe_batch_size,
-                    capabilities=detect_worker_capabilities(args.backend),
+                    capabilities=caps,
                 )
             )
         )
@@ -318,15 +357,8 @@ def main(argv=None):
             f"--allow-net={hostname}:{host.port or 443}",
             "--allow-ffi=" + ",".join(map(str, libraries)),
         ]
-        certificate = os.getenv("YGARATY_LAN_CERT")
-        if certificate:
-            ca = Path(certificate).resolve()
-            if not ca.is_file():
-                p.error("YGARATY_LAN_CERT must name an existing certificate")
-            command.append(f"--cert={ca}")
-        elif tls_spki and url.startswith("https://"):
-            pinned = fetch_pinned_cert(url, tls_spki, root / "pinned.pem")
-            command.append(f"--cert={pinned}")
+        if ca_file is not None:
+            command.append(f"--cert={ca_file}")
         return subprocess.call([*command, str(script), str(config)])
 
 
