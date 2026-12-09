@@ -4,6 +4,7 @@
 // argmax) inside ONE SINGLE MTLCommandBuffer with zero wgpu-native overhead.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "qwen4_sampler.h"
 #include <fcntl.h>
 #include <math.h>
 #include <stdint.h>
@@ -220,6 +221,7 @@ typedef struct { uint32_t V, K, splits, pad; } DfTopkParams;
     id<MTLBuffer> routerScoresBuf, topIdsBuf, topWeightsBuf, moeMidBuf, moeOutBuf;
     id<MTLBuffer> sGateBuf, sUpBuf, sOutBuf, sScaleBuf;
     id<MTLBuffer> logitsBuf, tokOutBuf;
+    Qwen4Sampler sampler;
 }
 @end
 @implementation MetalStageCtx @end
@@ -643,7 +645,7 @@ void *qwen4_metal_stage_create(const char *shader_dir, const char *manifest_path
         ctx->sUpBuf = [dev newBufferWithLength:T * 512 * 4 options:pr];
         ctx->sOutBuf = [dev newBufferWithLength:T * 2048 * 4 options:pr];
         ctx->sScaleBuf = [dev newBufferWithLength:T * 4 options:pr];
-        ctx->logitsBuf = [dev newBufferWithLength:T * ctx->vocab * 4 options:pr];
+        ctx->logitsBuf = [dev newBufferWithLength:T * ctx->vocab * 4 options:sh];
         ctx->tokOutBuf = [dev newBufferWithLength:T * 4 options:sh];
 
         for (int i = 0; i < nfds; i++) close(fds[i]);
@@ -967,10 +969,29 @@ int qwen4_metal_stage_forward(
             ctx->verifyStartPos = startPos;
             ctx->verifyCount = count;
         }
-        if (out_tokens) memcpy(out_tokens, ctx->tokOutBuf.contents, count * sizeof(uint32_t));
+        if (out_tokens) {
+            if (ctx->last == ctx->totalLayers && ctx->sampler.temperature > 0.0f) {
+                const float *lp = (const float *)ctx->logitsBuf.contents;
+                if (count > 1 && !capture_snaps) {
+                    out_tokens[count - 1] = qwen4_sample_logits(lp, ctx->vocab, &ctx->sampler);
+                } else {
+                    for (uint32_t j = 0; j < count; j++) {
+                        out_tokens[j] = qwen4_sample_logits(lp + (size_t)j * ctx->vocab, ctx->vocab, &ctx->sampler);
+                    }
+                }
+            } else {
+                memcpy(out_tokens, ctx->tokOutBuf.contents, count * sizeof(uint32_t));
+            }
+        }
         if (out_hidden) memcpy(out_hidden, ctx->resBuf.contents, (size_t)count * 8192 * sizeof(float));
         return 0;
     }
+}
+
+void qwen4_metal_stage_set_sampling(void *handle, float temperature, float top_p, uint32_t top_k, uint64_t seed) {
+    if (!handle) return;
+    MetalStageCtx *ctx = (__bridge MetalStageCtx *)handle;
+    qwen4_sampler_configure(&ctx->sampler, temperature, top_p, top_k, seed);
 }
 
 int qwen4_metal_stage_commit_verify(void *handle, uint32_t accepted) {

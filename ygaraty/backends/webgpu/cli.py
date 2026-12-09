@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import secrets
+import sys
 import uuid
 from contextlib import suppress
 from pathlib import Path
@@ -381,12 +382,25 @@ def main(argv=None):
         dest="command", required=True, metavar="COMMAND"
     )
     model_parser(commands)
-    from . import bootstrap, catalog, contributors, launch, status_command
+    from . import (
+        bootstrap,
+        catalog,
+        contributors,
+        daemon,
+        diagnostics,
+        launch,
+        models_cache,
+        status_command,
+    )
 
     catalog.add_parser(commands)
     bootstrap.add_parser(commands)
     launch_parser = launch.add_parser(commands)
+    run_parser = launch.add_run_parser(commands)
     contributors.add_parser(commands)
+    daemon.add_parsers(commands)
+    diagnostics.add_parsers(commands)
+    models_cache.add_parsers(commands)
     init = commands.add_parser(
         "init", help="Create separate owner and contributor credentials"
     )
@@ -458,22 +472,49 @@ def main(argv=None):
     launch.add_common_arguments(run)
     status_command.add_parser(commands)
     args = parser.parse_args(argv)
-    if args.command in {"launch", "serve"}:
+    if args.command in {"launch", "run", "serve"}:
         from .config import config_defaults, find_config
 
         try:
             path = find_config(args)
             if path is not None:
-                sub = launch_parser if args.command == "launch" else run
+                sub = (
+                    launch_parser
+                    if args.command == "launch"
+                    else (run_parser if args.command == "run" else run)
+                )
                 sub.set_defaults(**config_defaults(path, sub))
                 args = parser.parse_args(argv)
         except ValueError as error:
             fail(args, error)
     try:
-        if args.command == "contribute":
+        if args.command in {"contribute", "join"}:
             return contributors.run(args)
-        if args.command == "launch":
+        if args.command in {"launch", "run"}:
+            if getattr(args, "bg", False):
+                raw_argv = list(sys.argv[1:] if argv is None else argv)
+                return daemon.start_background(raw_argv, args)
             return launch.run(args)
+        if args.command == "ps":
+            return daemon.run_ps(args)
+        if args.command == "stop":
+            return daemon.run_stop(args)
+        if args.command == "logs":
+            return daemon.run_logs(args)
+        if args.command == "open":
+            return daemon.run_open(args)
+        if args.command == "doctor":
+            return diagnostics.run_doctor(args)
+        if args.command == "bench":
+            return diagnostics.run_bench(args)
+        if args.command == "connect":
+            return diagnostics.run_connect(args)
+        if args.command == "pull":
+            return models_cache.run_pull(args)
+        if args.command == "ls":
+            return models_cache.run_ls(args)
+        if args.command == "rm":
+            return models_cache.run_rm(args)
         if args.command == "models":
             return catalog.run(args)
         if args.command == "status":

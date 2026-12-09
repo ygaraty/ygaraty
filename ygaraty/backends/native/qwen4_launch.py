@@ -5,9 +5,12 @@ import json
 import os
 import socket
 import ssl
+import subprocess
+import sys
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlencode
 
 from ygaraty.backend_contracts.models import SessionState
 
@@ -69,7 +72,52 @@ class LaunchStatus:
         }
 
 
-def run(args):
+def _resolve_qwen4_gguf(args, resolved=None):
+    """Resolve Qwen4 first GGUF shard from resolved layout, --checkpoint, --gguf, or HF/cache."""
+    from ..webgpu.checkpoints.source import discover_local_gguf, resolve_model_source
+
+    if resolved is not None:
+        return resolved.gguf, resolved
+    quant = getattr(args, "quant", None)
+    gguf = getattr(args, "checkpoint", None)
+    if gguf is not None:
+        if gguf.is_dir():
+            cand = gguf / args.gguf if args.gguf != "model.gguf" else None
+            if cand is not None and cand.is_file():
+                layout = discover_local_gguf(cand, quant=quant)
+                return layout.gguf, layout
+            layout = discover_local_gguf(gguf, quant=quant)
+            return layout.gguf, layout
+        layout = discover_local_gguf(gguf, quant=quant)
+        return layout.gguf, layout
+    if args.gguf != "model.gguf":
+        p = Path(args.gguf).expanduser()
+        if p.exists():
+            layout = discover_local_gguf(p, quant=quant)
+            return layout.gguf, layout
+        return p, None
+    # Check legacy local cache first before hitting HF
+    legacy = (
+        Path.home()
+        / ".cache/ygaraty/models/qwen4-35b-a3b"
+        / REVISION
+        / SHARD
+    )
+    if legacy.is_file():
+        return legacy, discover_local_gguf(legacy, quant=quant)
+    # Fall back to HF / local HF cache via models.toml
+    model_ref = getattr(args, "model", None) or "qwen4-35b-a3b"
+    layout = resolve_model_source(model_ref, quant=quant)
+    if layout is not None:
+        return layout.gguf, layout
+    raise ValueError(
+        f"Missing Qwen4 checkpoint {legacy}. "
+        "Pass a local folder/.gguf, HF repo (e.g. unsloth/Qwen4-35B-A3B-GGUF:IQ2_S), "
+        "or --checkpoint FIRST_SHARD.gguf"
+    )
+
+
+def run(args, resolved=None):
     from ..webgpu.cli import ensure_keys
     from ..webgpu.config import save_config
 
@@ -111,23 +159,14 @@ def run(args):
         raise ValueError(
             "Qwen4 --splits must span 0 to 40 with one interval per worker"
         )
-    gguf = args.checkpoint
-    if gguf and gguf.is_dir():
-        gguf = gguf / (SHARD if args.gguf == "model.gguf" else args.gguf)
-    if gguf is None:
-        gguf = (
-            Path(args.gguf)
-            if args.gguf != "model.gguf"
-            else Path.home()
-            / ".cache/ygaraty/models/qwen4-35b-a3b"
-            / REVISION
-            / SHARD
-        )
+    gguf, layout = _resolve_qwen4_gguf(args, resolved=resolved)
     if not gguf.is_file():
         raise ValueError(
             f"Missing Qwen4 checkpoint {gguf}. "
-            "Pass --checkpoint FIRST_SHARD.gguf"
+            "Pass --checkpoint FIRST_SHARD.gguf or a local HF folder"
         )
+    if layout and layout.ngram_gguf and not os.environ.get("YGARATY_QWEN4_NGRAM_GGUF"):
+        os.environ["YGARATY_QWEN4_NGRAM_GGUF"] = str(layout.ngram_gguf)
     args.workspace = (
         args.workspace
         or Path(os.environ.get("YGARATY_WORKSPACE_ROOT", "runs"))
@@ -136,6 +175,9 @@ def run(args):
     ).resolve()
     args.keys = args.workspace / "keys"
     args.native_qwen4 = True
+    raw_model = getattr(args, "model", None) or getattr(args, "model_pos", None) or ""
+    if "/" in raw_model and not Path(raw_model).expanduser().exists():
+        args.hf_spec = raw_model
     args.context = context
     args.model_id = "qwen4"
     args.share = args.public
@@ -153,21 +195,30 @@ def run(args):
                 "Qwen4 contributor invitations require an HTTPS origin"
             )
     elif not args.public:
-        address = (
-            (lan_address() if args.lan == "auto" else check_address(args.lan))
-            if args.lan
-            else "127.0.0.1"
-        )
         if args.lan:
+            address = (
+                lan_address() if args.lan == "auto" else check_address(args.lan)
+            )
             args.host = address
-        elif args.host not in ("127.0.0.1", "localhost"):
-            raise ValueError("Use --lan ADDRESS to serve Qwen4 on the network")
-        host = f"[{address}]" if ":" in address else address
-        args.public_url = f"https://{host}:{args.port}"
-        args.tls = lan_certificate(args.workspace / ".lan", address)
+            host = f"[{address}]" if ":" in address else address
+            args.public_url = f"https://{host}:{args.port}"
+            args.tls = lan_certificate(args.workspace / ".lan", address)
+        else:
+            if args.host not in ("127.0.0.1", "localhost", "::1"):
+                raise ValueError("Use --lan ADDRESS to serve Qwen4 on the network")
+            address = args.host
+            host = f"[{address}]" if ":" in address else address
+            args.public_url = f"http://{host}:{args.port}"
+            args.tls = None
     if args.share and args.host not in ("127.0.0.1", "localhost"):
         raise ValueError("Use a loopback --host for the public Qwen4 tunnel")
+    no_auth = getattr(args, "no_auth", False)
+    if no_auth and (args.lan or args.public or args.public_url or args.host not in ("127.0.0.1", "localhost", "::1")):
+        raise ValueError("--no-auth is only allowed on loopback (127.0.0.1 / localhost)")
     ensure_keys(args.keys)
+    mtp_drafts = getattr(args, "mtp_drafts", 1)
+    if getattr(args, "speculative", "auto") == "off":
+        mtp_drafts = 0
     session = load_session(
         gguf,
         args.workers,
@@ -177,7 +228,8 @@ def run(args):
         args.slots,
         context=context,
         warmup=getattr(args, "warmup", False),
-        mtp_drafts=getattr(args, "mtp_drafts", 1),
+        mtp_drafts=mtp_drafts,
+        no_auth=no_auth,
     )
     session.generation_defaults = dict(
         max_tokens=output_limit,
@@ -211,6 +263,7 @@ def run(args):
             socket.AF_INET6 if ":" in args.host else socket.AF_INET
         )
 
+    local_proc = None
     with HTTPServer((args.host, args.port), handler(session)) as http:
         if args.tls:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -221,8 +274,44 @@ def run(args):
         app = SimpleNamespace(
             state=SimpleNamespace(session=LaunchStatus(session))
         )
+        if getattr(args, "local_worker", False) and not args.prepare_only:
+            origin = public_origin(args.public_url, args.host, args.port)
+            contrib_key = (args.keys / "contributor.key").read_text().strip()
+            invite_url = (
+                origin
+                + "/qwen4#"
+                + urlencode(dict(family="qwen4", key=contrib_key))
+            )
+            env = dict(os.environ)
+            if args.tls:
+                env["YGARATY_LAN_CERT"] = str(args.tls[0])
+            worker_cmd = [
+                sys.executable,
+                "-m",
+                "ygaraty.backends.native.qwen4_contributor",
+                invite_url,
+                "--gguf",
+                str(gguf.resolve()),
+                "--backend",
+                getattr(args, "backend", "auto"),
+                "--slot",
+                "0",
+            ]
+            drafter = getattr(args, "drafter", None) or (
+                layout.dflash_dir if layout else None
+            )
+            if drafter and Path(drafter).is_dir():
+                worker_cmd += ["--dflash", str(Path(drafter).resolve())]
+            local_proc = subprocess.Popen(worker_cmd, env=env)
         try:
             asyncio.run(serve_launch(NativeServer(http), app, args))
         except KeyboardInterrupt:
             pass
+        finally:
+            if local_proc is not None and local_proc.poll() is None:
+                local_proc.terminate()
+                try:
+                    local_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    local_proc.kill()
     return 0

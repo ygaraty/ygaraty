@@ -63,6 +63,19 @@ function renderRich(markdown) {
 
   let src = markdown.replace(/\r\n?/g, '\n');
 
+  // 0. Collapsible <think>...</think> reasoning blocks (including unclosed while streaming)
+  src = src.replace(/<think>([\s\S]*?)(<\/think>|$)/g, (_, body, close) => {
+    const trimmed = body.trim();
+    if (!trimmed && close) return '';
+    const openAttr = close ? '' : ' open';
+    const label = close ? 'Thought' : 'Thinking…';
+    const inner = trimmed ? escapeHtml(trimmed).replace(/\n/g, '<br>') : '…';
+    return hold(
+      `<details class="think-block"${openAttr}><summary>${label}</summary>` +
+      `<div class="think-body">${inner}</div></details>`
+    );
+  });
+
   // 1. Fenced code blocks (including an unclosed block while streaming)
   src = src.replace(/```([a-zA-Z0-9_+#.-]*)\n([\s\S]*?)(?:```|$)/g, (_, lang, code) => {
     const clean = code.replace(/\n$/, '');
@@ -541,6 +554,14 @@ async function sendMessage(text) {
   if (sysPrompt) payload.messages = [{role: 'system', content: sysPrompt}, ...pending];
   const maxTokEl = $('max-tokens');
   if (maxTokEl && Number(maxTokEl.value) > 0) payload.max_tokens = Number(maxTokEl.value);
+  const tempEl = $('temperature');
+  if (tempEl && Number(tempEl.value) > 0) {
+    payload.temperature = Number(tempEl.value);
+    const topPEl = $('top-p');
+    if (topPEl && Number(topPEl.value) > 0 && Number(topPEl.value) <= 1) {
+      payload.top_p = Number(topPEl.value);
+    }
+  }
 
   let answer = '', completed = false, finishReason = null, chunks = 0, usage = null, first = null;
   const started = now();
@@ -608,6 +629,7 @@ async function sendMessage(text) {
     if (!usage) updateContextMeter();
     persistCurrent();
     setStatus('Ready', 'ready');
+    if (IS_BROWSER) refreshStatus();
   } catch (error) {
     controller.abort();
     const stopped = error.name === 'AbortError';
@@ -634,6 +656,23 @@ $('chat').onsubmit = async event => {
   $('message').oninput();
   await sendMessage(text);
 };
+
+if ($('toggle-theme') && IS_BROWSER) {
+  const applyTheme = mode => {
+    document.documentElement?.setAttribute?.('data-theme', mode);
+    $('toggle-theme').textContent = mode === 'dark' ? 'Light' : 'Dark';
+  };
+  const savedTheme = (() => { try { return localStorage.getItem('ygaraty.chat.theme'); } catch { return null; } })();
+  if (savedTheme === 'dark' || savedTheme === 'light') applyTheme(savedTheme);
+  $('toggle-theme').onclick = () => {
+    const cur = document.documentElement?.getAttribute?.('data-theme');
+    const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)')?.matches;
+    const isDark = cur ? cur === 'dark' : prefersDark;
+    const next = isDark ? 'light' : 'dark';
+    applyTheme(next);
+    try { localStorage.setItem('ygaraty.chat.theme', next); } catch {}
+  };
+}
 
 renderHistoryList();
 updateContextMeter(0);

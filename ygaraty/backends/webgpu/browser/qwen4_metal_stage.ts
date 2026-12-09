@@ -34,6 +34,10 @@ const SYMBOLS = {
     parameters: ["pointer"] as const,
     result: "void" as const,
   },
+  qwen4_metal_stage_set_sampling: {
+    parameters: ["pointer", "f32", "f32", "u32", "u64"] as const,
+    result: "void" as const,
+  },
   qwen4_metal_mtp_load: {
     parameters: ["pointer", "buffer"] as const,
     result: "i32" as const,
@@ -92,6 +96,10 @@ const VULKAN_SYMBOLS = {
   },
   qwen4_vulkan_stage_destroy: {
     parameters: ["pointer"] as const,
+    result: "void" as const,
+  },
+  qwen4_vulkan_stage_set_sampling: {
+    parameters: ["pointer", "f32", "f32", "u32", "u64"] as const,
     result: "void" as const,
   },
 };
@@ -389,6 +397,14 @@ export class Qwen4MetalStage {
     );
     if (rc !== 0) throw Error(`qwen4_metal_dflash_draft failed (${rc})`);
     return new Uint32Array(this.draftOut.subarray(0, K));
+  }
+
+  setSampling(temperature: number, topP: number, topK: number, seed: bigint): void {
+    if (this.vkLib) {
+      this.vkLib.symbols.qwen4_vulkan_stage_set_sampling(this.handle, temperature, topP, topK >>> 0, seed);
+    } else {
+      this.lib!.symbols.qwen4_metal_stage_set_sampling(this.handle, temperature, topP, topK >>> 0, seed);
+    }
   }
 
   reset(): void {

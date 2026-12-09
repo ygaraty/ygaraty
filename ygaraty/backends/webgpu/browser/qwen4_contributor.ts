@@ -169,6 +169,13 @@ try {
         metalStage.reset();
         pleBeforeVerify = null;
         verifyHeadTokens = null;
+      } else if (operation === "sampling") {
+        const view = new DataView(raw);
+        const temperature = view.getFloat32(0, true);
+        const topP = view.getFloat32(4, true);
+        const topK = view.getUint32(8, true);
+        const seed = view.getBigUint64(12, true);
+        metalStage.setSampling(temperature, topP, topK, seed);
       } else if (operation === "commit-verify") {
         const accepted = new DataView(raw).getUint32(0, true);
         metalStage.commitVerify(accepted);

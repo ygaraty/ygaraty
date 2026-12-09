@@ -84,10 +84,14 @@ export function statTiles(status) {
 // One line for the chat page's top bar.
 export function barText(status) {
   const s = status?.stats || {};
+  const speed = s.tokens_per_s?.last != null
+    ? `${rate(s.tokens_per_s.last)} (avg ${rate(s.tokens_per_s?.average)})`
+    : `avg ${rate(s.tokens_per_s?.average)}`;
+  const ttft = s.ttft_s?.last ?? s.ttft_s?.average;
   const parts = [
     `${number(s.total_tokens)} tokens`,
-    `avg ${rate(s.tokens_per_s?.average)}`,
-    `TTFT ${seconds(s.ttft_s?.average)}`,
+    speed,
+    `TTFT ${seconds(ttft)}`,
     `context ${number(status?.context_tokens)}`,
     `${number(s.active_requests)}/${number(status?.slots)} chats`,
   ];

@@ -57,8 +57,13 @@ def connection_details(args):
 
         invitation["tls-spki"] = certificate_pin(tls[0])
     if getattr(args, "native_qwen4", False):
+        q4_inv = {"family": "qwen4", "key": contributor}
+        if "tls-spki" in invitation:
+            q4_inv["tls-spki"] = invitation["tls-spki"]
+        if hf_spec := getattr(args, "hf_spec", None):
+            q4_inv["hf"] = hf_spec
         return {
-            "contribute": origin + "/qwen4#" + urlencode(dict(family="qwen4", key=contributor)),
+            "contribute": origin + "/qwen4#" + urlencode(q4_inv),
             "chat": origin + "/chat#" + urlencode({"key": owner}),
             "api": origin + "/v1",
         }
@@ -289,10 +294,7 @@ def add_common_arguments(parser):
     )
 
 
-def add_parser(commands):
-    parser = commands.add_parser(
-        "launch", help="Set up a server, share a link and chat"
-    )
+def _add_launch_arguments(parser):
     from .networking import add_network_arguments
 
     add_network_arguments(parser)
@@ -317,13 +319,22 @@ def add_parser(commands):
     parser.add_argument(
         "model_pos",
         nargs="?",
-        help="Optional positional model name, e.g. qwen4-35B-A3B",
+        help="Model: HF repo (org/repo[:QUANT]), local folder/.gguf, or registry alias",
     )
     parser.add_argument(
         "--model",
         "--model-id",
-        help="Model: a name from 'ygaraty models list' (downloads its public "
-        "bundle), or the API name for --bundle/--checkpoint/--bundle-url",
+        help="Model: HF repo, local path, or name from 'ygaraty models list'",
+    )
+    parser.add_argument(
+        "--quant",
+        help="Quantization selector for HF repos or multi-quant folders (e.g. IQ2_S, Q4_K_M)",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=("auto", "metal", "vulkan", "webgpu"),
+        default="auto",
+        help="Compute backend for local/native workers (default: auto)",
     )
     parser.add_argument(
         "--gguf",
@@ -337,16 +348,17 @@ def add_parser(commands):
         "--contributors",
         dest="contributors",
         type=int,
-        help="Required: GPU worker count (public presets support 1, 2, 3 "
-        "or 4)",
+        help="GPU worker count (default: 1 for 'run', 2 for Qwen4 'launch')",
     )
     parser.add_argument(
         "--context", type=int, help="Context tokens (checkpoint default: 4096)"
     )
     parser.add_argument(
+        "--max-tokens",
         "--generate",
+        dest="generate",
         type=int,
-        help="Maximum output tokens (checkpoint default: 128)",
+        help="Maximum output tokens per reply",
     )
     parser.add_argument(
         "--memory-gb",
@@ -365,11 +377,29 @@ def add_parser(commands):
         help="Run a short warmup pass after workers join so shaders and caches are hot before the first chat",
     )
     parser.add_argument(
+        "--speculative",
+        choices=("auto", "off", "mtp", "dflash"),
+        default="auto",
+        help="Speculative decoding mode (default: auto)",
+    )
+    parser.add_argument(
+        "--draft-tokens",
         "--mtp-drafts",
+        dest="mtp_drafts",
         type=int,
         choices=tuple(range(8)),
         default=1,
-        help="Qwen4 speculative draft tokens per step (MTP 1-2 or DFlash2 1-7; 0 disables, default 1)",
+        help="Speculative draft tokens per step (MTP 1-2 or DFlash2 1-7; 0 disables, default 1)",
+    )
+    parser.add_argument(
+        "--drafter",
+        type=Path,
+        help="Optional local drafter path (DFlash2 directory or MTP GGUF)",
+    )
+    parser.add_argument(
+        "--local-worker",
+        action="store_true",
+        help="Automatically start a local native GPU worker alongside the server",
     )
     parser.add_argument(
         "--host",
@@ -444,7 +474,37 @@ def add_parser(commands):
         help="Download public weights here and serve them to contributors "
         "(default: contributors download directly from public storage)",
     )
+    parser.add_argument(
+        "--no-auth",
+        action="store_true",
+        help="Allow unauthenticated local API/chat access on loopback (127.0.0.1/localhost only)",
+    )
+    parser.add_argument(
+        "--bg",
+        "--daemon",
+        dest="bg",
+        action="store_true",
+        help="Run in the background (detached; uses caffeinate on macOS; manage with ps/stop/logs/open)",
+    )
+
+
+def add_parser(commands):
+    parser = commands.add_parser(
+        "launch", help="Set up a server, share a link and chat"
+    )
+    _add_launch_arguments(parser)
     return parser
+
+
+def add_run_parser(commands):
+    """Single-command local run: 1 worker + auto-spawned native GPU worker."""
+    sub = commands.add_parser(
+        "run",
+        help="Run a model locally in one command (HF repo, local folder, or alias)",
+    )
+    _add_launch_arguments(sub)
+    sub.set_defaults(contributors=1, local_worker=True, warmup=True)
+    return sub
 
 
 def require_model_and_workers(args, workers_dest):
@@ -469,6 +529,8 @@ def require_model_and_workers(args, workers_dest):
 def run(args):
     if getattr(args, "model_pos", None) and not args.model:
         args.model = args.model_pos
+    if getattr(args, "speculative", "auto") == "off":
+        args.mtp_drafts = 0
     if (
         getattr(args, "model", None)
         and args.model.lower() in {"qwen4", "qwen4-35b-a3b"}
@@ -502,6 +564,24 @@ def _run(args, quiet_json=False):
     if args.model.lower() in {"qwen4", "qwen4-35b-a3b"} and not (args.bundle or args.bundle_url):
         from ..native.qwen4_launch import run
         return run(args)
+
+    if not (args.bundle or args.bundle_url) and args.checkpoint is None:
+        from .checkpoints.source import parse_model_ref, resolve_model_source
+
+        ref = parse_model_ref(args.model, quant=getattr(args, "quant", None))
+        if ref.kind in ("local_file", "local_dir", "hf_repo"):
+            layout = resolve_model_source(
+                args.model,
+                quant=getattr(args, "quant", None),
+                quiet=quiet_json,
+            )
+            if layout is not None:
+                if layout.family == "qwen4":
+                    from ..native.qwen4_launch import run as run_qwen4
+                    return run_qwen4(args, resolved=layout)
+                args.checkpoint = layout.root
+                args.gguf = layout.gguf.name
+                args.model = layout.gguf.stem
 
     route, turn_config = resolve_network(
         args,

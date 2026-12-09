@@ -77,3 +77,15 @@ splits = [0, 48]
 memory_gb = 32
 evidence = "research/DO-80.md"
 validation = "Partial: whole-model hidden-state gate; multi-worker/tool gates pending"
+
+[models."qwen4-35b-a3b"]
+family = "qwen4"
+layers = 40
+splits = [0, 16, 40]
+memory_gb = 14
+evidence = "research/qwen4-hybrid-moe-mtp-32k.md"
+validation = "Native Metal (38.6 tok/s plain, 44.9 tok/s MTP on M5) and Native Vulkan (14.8 tok/s on AMD 680M); 1-2 workers, 32K QSA"
+
+[models."qwen4-35b-a3b".hf]
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+quant = "IQ2_S"
