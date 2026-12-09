@@ -184,10 +184,16 @@ h1{font-family:var(--font-serif);font-size:1.05rem;font-weight:500;margin:0;lett
   padding:.85rem 1.15rem 1rem;
 }
 .settings-grid{
-  max-width:56rem;display:grid;
-  grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:.75rem;
+  max-width:56rem;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.75rem;
 }
-.field{display:flex;flex-direction:column;gap:.3rem}
+.field{display:flex;flex-direction:column;gap:.3rem;min-width:0}
+.key-field{grid-column:1/-1}
+.url-field{grid-column:span 2}
+@container (max-width:34rem){
+  .settings-grid{grid-template-columns:minmax(0,1fr)}
+  .url-field{grid-column:auto}
+}
+#settings-drawer{container-type:inline-size}
 .field label{
   font-family:var(--font-mono);font-size:.7rem;text-transform:uppercase;
   letter-spacing:.07em;color:var(--muted);font-weight:500;
@@ -198,14 +204,20 @@ h1{font-family:var(--font-serif);font-size:1.05rem;font-weight:500;margin:0;lett
 }
 .field textarea{font-family:var(--font-sans);resize:vertical}
 .field input:focus,.field select:focus,.field textarea:focus{outline:none;border-color:var(--accent)}
-.field-row{display:flex;gap:.35rem}
-.field-row input{flex:1;min-width:0}
+.field-row{position:relative}
+.field-row input{padding-right:2.35rem}
+.key-field input{padding-right:5.7rem}
 .field-row button{
-  font-family:var(--font-mono);font-size:.72rem;text-transform:uppercase;letter-spacing:.05em;
-  padding:.35rem .6rem;border-radius:4px;border:1px solid var(--line);
-  background:var(--panel);color:var(--text);cursor:pointer;
+  position:absolute;right:.15rem;top:50%;transform:translateY(-50%);
+  height:calc(100% - 4px);border:0;border-radius:3px;background:transparent;
+  color:var(--muted);cursor:pointer;
 }
-.field-row button:hover{border-color:var(--accent)}
+.field-row button:hover,.field-row button:focus-visible{color:var(--accent);background:var(--sidebar)}
+.field-row .copy-control{width:2rem;display:grid;place-items:center}
+.copy-control svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6}
+.copy-control .check,.copy-control.copied .sheets{display:none}
+.copy-control.copied .check{display:inline}
+#show-key{right:2.35rem;font: .72rem var(--font-mono);text-transform:uppercase}
 .settings-note{margin:.65rem 0 0;font-size:.76rem;color:var(--muted)}
 
 /* Thread */
@@ -420,26 +432,26 @@ textarea#message:focus{outline:none}
           <label for="top-p">Top-p</label>
           <input id="top-p" type="number" min="0.05" max="1" step="0.05" value="0.95">
         </div>
-        <div class="field">
+        <div class="field key-field">
           <label for="key">API key</label>
           <div class="field-row">
             <input id="key" type="password" autocomplete="off" placeholder="Owner key">
             <button type="button" id="show-key">Show</button>
-            <button type="button" id="copy-key">Copy</button>
+            <button type="button" id="copy-key" class="copy-control" aria-label="Copy API key" title="Copy API key"><svg aria-hidden="true" viewBox="0 0 24 24"><g class="sheets"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h3"/></g><path class="check" d="m4 12 5 5L20 6"/></svg></button>
           </div>
         </div>
-        <div class="field">
+        <div class="field url-field">
           <label for="api-url">Base URL (OpenAI-compatible)</label>
           <div class="field-row">
             <input id="api-url" readonly>
-            <button type="button" id="copy-url">Copy</button>
+            <button type="button" id="copy-url" class="copy-control" aria-label="Copy base URL" title="Copy base URL"><svg aria-hidden="true" viewBox="0 0 24 24"><g class="sheets"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h3"/></g><path class="check" d="m4 12 5 5L20 6"/></svg></button>
           </div>
         </div>
         <div class="field">
           <label for="model">Model ID</label>
           <div class="field-row">
             <input id="model" readonly>
-            <button type="button" id="copy-model">Copy</button>
+            <button type="button" id="copy-model" class="copy-control" aria-label="Copy model ID" title="Copy model ID"><svg aria-hidden="true" viewBox="0 0 24 24"><g class="sheets"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h3"/></g><path class="check" d="m4 12 5 5L20 6"/></svg></button>
           </div>
         </div>
       </div>

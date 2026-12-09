@@ -93,7 +93,7 @@ test('copy buttons copy the key, base URL and model; show reveals the key', asyn
   await b.elements['copy-url'].onclick();
   await b.elements['copy-model'].onclick();
   assert.deepEqual(b.copied, ['owner-key', 'https://ai.example.com/v1', 'test-model']);
-  assert.equal(b.elements['copy-key'].textContent, 'Copied');
+  assert.ok(b.elements['copy-key'].classList.contains('copied'));
   b.elements['show-key'].onclick();
   assert.equal(b.elements.key.type, 'text');
   b.elements['show-key'].onclick();
