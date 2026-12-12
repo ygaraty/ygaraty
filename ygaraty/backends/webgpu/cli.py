@@ -276,12 +276,20 @@ def serve(args):
                 # Close the session first: contributors' long polls then
                 # return at once instead of holding the graceful drain
                 # until its timeout.
+                local_proc = getattr(app.state, "local_worker", None)
+                if local_proc is not None and local_proc.poll() is None:
+                    local_proc.terminate()
+                    with suppress(Exception):
+                        local_proc.wait(timeout=5)
+                    if local_proc.poll() is None:
+                        local_proc.kill()
                 session = getattr(app.state, "session", None)
                 if session is not None:
                     with suppress(Exception):
                         await asyncio.wait_for(session.close(), 5)
                 await super().shutdown(sockets)
 
+        args._app = app
         try:
             asyncio.run(serve_launch(LaunchServer(config), app, args))
         except KeyboardInterrupt:  # uvicorn re-raises Ctrl-C after shutdown

@@ -544,3 +544,152 @@ def resolve_model_source(
             quiet=quiet,
         )
     return None
+
+
+def synthesize_gguf_metadata(gguf_path: Path, out_dir: Path) -> tuple[Path, Path]:
+    """Synthesize Hugging Face config.json and tokenizer.json from a standalone GGUF header."""
+    from .gguf_remote import read_header
+
+    hdr = read_header(gguf_path, include_tokenizer=True)
+    meta = hdr.metadata
+    arch = str(hdr.architecture())
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    def _get(suffix: str, default=None):
+        key = f"{arch}.{suffix}"
+        return meta.get(key, default)
+
+    vocab_tokens = list(meta.get("tokenizer.ggml.tokens") or ())
+    vocab_size = (
+        int(hdr.tensors["token_embd.weight"].shape[0])
+        if "token_embd.weight" in hdr.tensors
+        else len(vocab_tokens)
+    )
+    eos_id = meta.get("tokenizer.ggml.eos_token_id")
+    if isinstance(eos_id, int):
+        eos_ids = [eos_id]
+    elif isinstance(eos_id, (list, tuple)):
+        eos_ids = [int(x) for x in eos_id]
+    else:
+        eos_ids = []
+    if vocab_tokens:
+        tok_to_id = {tok: idx for idx, tok in enumerate(vocab_tokens)}
+        for special in ("<|im_end|>", "<|endoftext|>"):
+            sid = tok_to_id.get(special)
+            if sid is not None and sid not in eos_ids:
+                eos_ids.append(sid)
+
+    if arch in ("qwen3moe", "qwen3_moe"):
+        cfg: dict[str, Any] = {
+            "model_type": "qwen3_moe",
+            "architectures": ["Qwen3MoeForCausalLM"],
+            "num_hidden_layers": int(_get("block_count")),
+            "hidden_size": int(_get("embedding_length")),
+            "num_attention_heads": int(_get("attention.head_count")),
+            "num_key_value_heads": int(_get("attention.head_count_kv")),
+            "head_dim": int(_get("attention.key_length", 128)),
+            "vocab_size": vocab_size,
+            "num_experts": int(_get("expert_count")),
+            "num_experts_per_tok": int(_get("expert_used_count")),
+            "moe_intermediate_size": int(_get("expert_feed_forward_length")),
+            "norm_topk_prob": True,
+            "rope_theta": float(_get("rope.freq_base", 10000000.0)),
+            "rms_norm_eps": float(_get("attention.layer_norm_rms_epsilon", 1e-6)),
+            "max_position_embeddings": int(_get("context_length", 32768)),
+            "tie_word_embeddings": "output.weight" not in hdr.tensors,
+            "decoder_sparse_step": 1,
+            "mlp_only_layers": [],
+            "eos_token_id": eos_ids or [151645, 151643],
+        }
+    elif arch in ("qwen35", "qwen3_5"):
+        cfg = {
+            "model_type": "qwen3_5",
+            "num_hidden_layers": int(_get("block_count")),
+            "hidden_size": int(_get("embedding_length")),
+            "intermediate_size": int(_get("feed_forward_length")),
+            "num_attention_heads": int(_get("attention.head_count")),
+            "num_key_value_heads": int(_get("attention.head_count_kv")),
+            "head_dim": int(_get("attention.key_length", 256)),
+            "vocab_size": vocab_size,
+            "rope_theta": float(_get("rope.freq_base", 10000000.0)),
+            "rms_norm_eps": float(_get("attention.layer_norm_rms_epsilon", 1e-6)),
+            "max_position_embeddings": int(_get("context_length", 32768)),
+            "tie_word_embeddings": "output.weight" not in hdr.tensors,
+            "eos_token_id": eos_ids or [248046, 248044],
+        }
+    else:
+        raise ValueError(f"Cannot synthesize config.json for GGUF architecture {arch!r}")
+
+    cfg_path = out_dir / "config.json"
+    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
+
+    merges = list(meta.get("tokenizer.ggml.merges") or ())
+    token_types = list(meta.get("tokenizer.ggml.token_type") or ())
+    vocab = {tok: idx for idx, tok in enumerate(vocab_tokens)}
+    added = []
+    for idx, tok in enumerate(vocab_tokens):
+        ttype = token_types[idx] if idx < len(token_types) else 1
+        if ttype in (3, 4):  # control / user-defined special token
+            added.append({
+                "id": idx,
+                "content": tok,
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": True,
+            })
+    tok_doc = {
+        "version": "1.0",
+        "truncation": None,
+        "padding": None,
+        "added_tokens": added,
+        "normalizer": None,
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": {
+                        "Regex": r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+                    },
+                    "behavior": "Isolated",
+                    "invert": False,
+                },
+                {
+                    "type": "ByteLevel",
+                    "add_prefix_space": False,
+                    "trim_offsets": False,
+                    "use_regex": False,
+                },
+            ],
+        },
+        "post_processor": None,
+        "decoder": {
+            "type": "ByteLevel",
+            "add_prefix_space": False,
+            "trim_offsets": False,
+            "use_regex": False,
+        },
+        "model": {
+            "type": "BPE",
+            "dropout": None,
+            "unk_token": None,
+            "continuing_subword_prefix": "",
+            "end_of_word_suffix": "",
+            "fuse_unk": False,
+            "byte_fallback": False,
+            "ignore_merges": False,
+            "vocab": vocab,
+            "merges": merges,
+        },
+    }
+    tok_path = out_dir / "tokenizer.json"
+    tok_path.write_text(json.dumps(tok_doc))
+
+    tmpl = meta.get("tokenizer.chat_template")
+    if isinstance(tmpl, str) and tmpl.strip():
+        (out_dir / "tokenizer_config.json").write_text(
+            json.dumps({"chat_template": tmpl})
+        )
+    return cfg_path, tok_path

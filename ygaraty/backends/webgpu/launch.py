@@ -91,6 +91,25 @@ async def announce(session, args):
             await asyncio.to_thread(open_session, url, key, probe=False)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"  Desktop handoff unavailable: {error}", flush=True)
+    if getattr(args, "local_worker", False) and not getattr(args, "native_qwen4", False):
+        env = dict(os.environ)
+        if getattr(args, "local_gguf", None):
+            env["YGARATY_GGUF"] = str(args.local_gguf)
+        if getattr(args, "tls", None):
+            env["YGARATY_LAN_CERT"] = str(args.tls[0])
+        worker_cmd = [
+            sys.executable,
+            "-m",
+            "ygaraty",
+            "contribute",
+            "--runtime",
+            "native",
+            links["contribute"],
+        ]
+        app = getattr(args, "_app", None)
+        proc = subprocess.Popen(worker_cmd, env=env)
+        if app is not None:
+            app.state.local_worker = proc
     if args.open_chat:
         try:
             opened = await asyncio.to_thread(webbrowser.open, links["chat"])
@@ -583,7 +602,7 @@ def _run(args, quiet_json=False):
 
         ref = parse_model_ref(args.model, quant=getattr(args, "quant", None))
         is_hf_only_alias = (
-            ref.kind == "registry_alias"
+            ref.kind == "registry"
             and not any(m == ref.target for (m, _) in PUBLIC_PRESETS)
         )
         if ref.kind in ("local_file", "local_dir", "hf_repo") or is_hf_only_alias:
@@ -598,7 +617,8 @@ def _run(args, quiet_json=False):
                     return run_qwen4(args, resolved=layout)
                 args.checkpoint = layout.root
                 args.gguf = layout.gguf.name
-                args.model = layout.gguf.stem
+                if not is_hf_only_alias:
+                    args.model = layout.gguf.stem
 
     route, turn_config = resolve_network(
         args,
@@ -803,8 +823,16 @@ def _run(args, quiet_json=False):
         raise ValueError(
             "--no-auth is only allowed on loopback (127.0.0.1 / localhost)"
         )
+    launch.workspace = args.workspace
     launch.no_auth = no_auth
     launch.toba = getattr(args, "toba", False)
+    launch.local_worker = getattr(args, "local_worker", False)
+    launch.local_gguf = (
+        str((args.checkpoint / args.gguf).resolve())
+        if args.checkpoint and getattr(args, "gguf", None)
+        and (args.checkpoint / args.gguf).is_file()
+        else None
+    )
     launch.public_url = args.public_url
     launch.open_chat = args.open_chat
     launch.request_log = getattr(args, "request_log", False)

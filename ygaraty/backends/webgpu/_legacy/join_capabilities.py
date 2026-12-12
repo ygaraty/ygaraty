@@ -28,7 +28,7 @@ def matching_stages(stages, capabilities, delivery, files, *, reasons=None):
                     capabilities.get("metal_tape") is True or capabilities.get("native_tape") is True):
                 return "This image requires coordinator-hosted weights"
             if f["route"] == "webrtc":
-                if capabilities.get("webrtc") is not True:
+                if len(stages) > 1 and capabilities.get("webrtc") is not True:
                     return "This image requires libdatachannel for WebRTC routing"
             elif f["route"] != "relay":
                 return "This image requires coordinator relay routing"
