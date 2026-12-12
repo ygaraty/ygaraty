@@ -24,9 +24,13 @@ def matching_stages(stages, capabilities, delivery, files, *, reasons=None):
                 return f"This image supports {capabilities['capacity']} positions; the session requires {f['max_positions']}"
             if f["max_tokens"] != capabilities["chunk"]:
                 return f"This image uses a {capabilities['chunk']}-token chunk; the session requires {f['max_tokens']}"
-            if delivery != "local":
+            if delivery != "local" and not (
+                    capabilities.get("metal_tape") is True or capabilities.get("native_tape") is True):
                 return "This image requires coordinator-hosted weights"
-            if f["route"] != "relay":
+            if f["route"] == "webrtc":
+                if capabilities.get("webrtc") is not True:
+                    return "This image requires libdatachannel for WebRTC routing"
+            elif f["route"] != "relay":
                 return "This image requires coordinator relay routing"
             if f["conversations"] != 1:
                 return f"This image supports one chat slot; the session requires {f['conversations']}"
@@ -34,9 +38,11 @@ def matching_stages(stages, capabilities, delivery, files, *, reasons=None):
                 return "This image requires an FP16 KV cache"
             if len(stages) > 1 and f["wire"] != "f32":
                 return "Split images require FP32 activations between stages"
-            for option in ("batch", "draft", "digests"):
+            for option in ("batch", "digests"):
                 if f.get(option):
                     return f"This image cannot run the session option {option}"
+            if f.get("draft") and capabilities.get("draft") is not True:
+                return "This image cannot run the session option draft"
     elif profile == "webgpu":
         families = capabilities.get("families")
         if not isinstance(families, dict) or any(type(n) is not int or n < 1 for n in families.values()):
@@ -84,7 +90,11 @@ def matching_stages(stages, capabilities, delivery, files, *, reasons=None):
         raise ValueError("Unknown join capability profile")
     eligible = set()
     for i, stage in enumerate(stages):
-        reason = mismatch(stage)
+        if stage["fixture"].get("metal_tape_only") and (
+                profile != "image" or capabilities.get("metal_tape") is not True):
+            reason = "This context window requires one native Metal Tape contributor"
+        else:
+            reason = mismatch(stage)
         if reason is None:
             eligible.add(i)
         elif reasons is not None:

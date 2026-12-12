@@ -69,14 +69,83 @@ kernel void gemv_Q4_K(
     device float *y [[buffer(2)]],
     constant GemvParams &p [[buffer(3)]],
     uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
+    if (p.pad0 == 4u && p.tokens == 1u && p.cols <= 5120u && (p.cols & 255u) == 0u) {
+        (void)tid;
+        const device float4 *gx4 = reinterpret_cast<const device float4 *>(x);
+        uint row0 = tg.x * 16u + sg * 4u;
+        if (row0 >= p.rows) return;
+        uint k_blocks = p.cols >> 8u;
+        uint lane8 = lane & 7u;
+        float4 acc = float4(0.0f);
+        uint r1 = min(row0 + 1u, p.rows - 1u);
+        uint r2 = min(row0 + 2u, p.rows - 1u);
+        uint r3 = min(row0 + 3u, p.rows - 1u);
+        const device uchar *wr0 = W + uint64_t(row0 + p.rowOffset) * p.rowBytes;
+        const device uchar *wr1 = W + uint64_t(r1 + p.rowOffset) * p.rowBytes;
+        const device uchar *wr2 = W + uint64_t(r2 + p.rowOffset) * p.rowBytes;
+        const device uchar *wr3 = W + uint64_t(r3 + p.rowOffset) * p.rowBytes;
+        const device uchar *wrs[4] = {wr0, wr1, wr2, wr3};
+        for (uint k = lane >> 3u; k < k_blocks; k += 4u) {
+            #pragma clang loop unroll(full)
+            for (uint pr = 0; pr < 4u; ++pr) {
+                uint j0 = 2u * pr, j1 = j0 + 1u;
+                float4 v0 = gx4[64u * k + 8u * j0 + lane8], v1 = gx4[64u * k + 8u * j1 + lane8];
+                float xs0 = v0.x + v0.y + v0.z + v0.w, xs1 = v1.x + v1.y + v1.z + v1.w;
+                #pragma clang loop unroll(full)
+                for (uint r = 0; r < 4u; ++r) {
+                    const device uchar *b = wrs[r] + k * 144u;
+                    float d0 = float(load_half(b)), d1 = float(load_half(b + 2));
+                    const device uchar *s = b + 4;
+                    uint sc0 = j0 < 4u ? (s[j0] & 63u) : ((s[j0 + 4u] & 15u) | ((s[j0 - 4u] >> 6u) << 4u));
+                    uint mn0 = j0 < 4u ? (s[j0 + 4u] & 63u) : ((s[j0 + 4u] >> 4u) | ((s[j0] >> 6u) << 4u));
+                    uint sc1 = j1 < 4u ? (s[j1] & 63u) : ((s[j1 + 4u] & 15u) | ((s[j1 - 4u] >> 6u) << 4u));
+                    uint mn1 = j1 < 4u ? (s[j1 + 4u] & 63u) : ((s[j1 + 4u] >> 4u) | ((s[j1] >> 6u) << 4u));
+                    uchar4 q = *reinterpret_cast<const device packed_uchar4 *>(b + 16u + 32u * pr + 4u * lane8);
+                    acc[r] += (d0 * float(sc0)) * dot(float4(q & 15u), v0) - (d1 * float(mn0)) * xs0;
+                    acc[r] += (d0 * float(sc1)) * dot(float4(q >> 4u), v1) - (d1 * float(mn1)) * xs1;
+                }
+            }
+        }
+        float4 tot = simd_sum(acc);
+        if (lane == 0u) {
+            for (uint r = 0; r < 4u && row0 + r < p.rows; ++r) y[row0 + r] = tot[r];
+        }
+        return;
+    }
     uint row = tg.x * 4u + sg;
     if (row >= p.rows) return;
     uint t = tg.y;
     const device uchar *wr = W + uint64_t(row + p.rowOffset) * p.rowBytes;
     const device float *xt = x + uint64_t(t) * p.cols;
+    if (p.cols >= 4096u && (p.cols & 1023u) == 0u) {
+        uint k_blocks = p.cols >> 8u;
+        uint lane8 = lane & 7u;
+        const device float4 *x4 = reinterpret_cast<const device float4 *>(xt);
+        float acc = 0.0f;
+        for (uint k = lane >> 3u; k < k_blocks; k += 4u) {
+            const device uchar *b = wr + k * 144u;
+            float d0 = float(load_half(b)), d1 = float(load_half(b + 2));
+            const device uchar *s = b + 4;
+            for (uint pr = 0; pr < 4u; ++pr) {
+                uint j0 = 2u * pr, j1 = j0 + 1u;
+                uint sc0 = j0 < 4u ? (s[j0] & 63u) : ((s[j0 + 4u] & 15u) | ((s[j0 - 4u] >> 6u) << 4u));
+                uint mn0 = j0 < 4u ? (s[j0 + 4u] & 63u) : ((s[j0 + 4u] >> 4u) | ((s[j0] >> 6u) << 4u));
+                uint sc1 = j1 < 4u ? (s[j1] & 63u) : ((s[j1 + 4u] & 15u) | ((s[j1 - 4u] >> 6u) << 4u));
+                uint mn1 = j1 < 4u ? (s[j1 + 4u] & 63u) : ((s[j1 + 4u] >> 4u) | ((s[j1] >> 6u) << 4u));
+                uchar4 q = *reinterpret_cast<const device packed_uchar4 *>(b + 16u + 32u * pr + 4u * lane8);
+                float4 v0 = x4[64u * k + 8u * j0 + lane8], v1 = x4[64u * k + 8u * j1 + lane8];
+                acc += (d0 * float(sc0)) * dot(float4(q & 15u), v0) - (d1 * float(mn0)) * (v0.x + v0.y + v0.z + v0.w);
+                acc += (d0 * float(sc1)) * dot(float4(q >> 4u), v1) - (d1 * float(mn1)) * (v1.x + v1.y + v1.z + v1.w);
+            }
+        }
+        float sum = simd_sum(acc);
+        if (lane == 0u) GEMV_Y_OUT(t, row) = sum;
+        return;
+    }
     uint nSub = p.cols >> 5u;
     float acc = 0.0f;
     for (uint it = lane; it < nSub; it += 32u) {
@@ -148,14 +217,87 @@ kernel void gemv_Q6_K(
     device float *y [[buffer(2)]],
     constant GemvParams &p [[buffer(3)]],
     uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
+    if (p.pad0 == 4u && p.tokens == 1u && p.cols <= 5120u && (p.cols & 255u) == 0u) {
+        (void)tid;
+        const device float4 *gx4 = reinterpret_cast<const device float4 *>(x);
+        uint row0 = tg.x * 16u + sg * 4u;
+        if (row0 >= p.rows) return;
+        uint k_blocks = p.cols >> 8u;
+        uint lane8 = lane & 7u;
+        float4 acc = float4(0.0f);
+        uint r1 = min(row0 + 1u, p.rows - 1u);
+        uint r2 = min(row0 + 2u, p.rows - 1u);
+        uint r3 = min(row0 + 3u, p.rows - 1u);
+        const device uchar *wrs[4] = {
+            W + uint64_t(row0 + p.rowOffset) * p.rowBytes,
+            W + uint64_t(r1 + p.rowOffset) * p.rowBytes,
+            W + uint64_t(r2 + p.rowOffset) * p.rowBytes,
+            W + uint64_t(r3 + p.rowOffset) * p.rowBytes
+        };
+        for (uint k = lane >> 3u; k < k_blocks; k += 4u) {
+            #pragma clang loop unroll(full)
+            for (uint h = 0; h < 2u; ++h) {
+                #pragma clang loop unroll(full)
+                for (uint c = 0; c < 2u; ++c) {
+                    float4 vx0 = gx4[64u * k + 32u * h + 8u * c + lane8];
+                    float4 vx1 = gx4[64u * k + 32u * h + 8u * c + 16u + lane8];
+                    uint g = 8u * h + 2u * c + (lane8 >> 2u);
+                    #pragma clang loop unroll(full)
+                    for (uint r = 0; r < 4u; ++r) {
+                        const device uchar *b = wrs[r] + k * 210u;
+                        float scale = float(load_half(b + 208));
+                        const device int8_t *s = reinterpret_cast<const device int8_t *>(b + 192);
+                        uchar4 hi = *reinterpret_cast<const device packed_uchar4 *>(b + 128u + 32u * h + 4u * lane8);
+                        uchar4 lo = *reinterpret_cast<const device packed_uchar4 *>(b + 64u * h + 32u * c + 4u * lane8);
+                        float4 a = float4((lo & 15u) | (((hi >> (2u * c)) & 3u) << 4u)) - 32.0f;
+                        float4 z = float4((lo >> 4u) | (((hi >> (2u * c + 4u)) & 3u) << 4u)) - 32.0f;
+                        acc[r] += scale * (float(s[g]) * dot(a, vx0) + float(s[g + 4u]) * dot(z, vx1));
+                    }
+                }
+            }
+        }
+        float4 tot = simd_sum(acc);
+        if (lane == 0u) {
+            for (uint r = 0; r < 4u && row0 + r < p.rows; ++r) y[row0 + r] = tot[r];
+        }
+        return;
+    }
     uint row = tg.x * 4u + sg;
     if (row >= p.rows) return;
     uint t = tg.y;
     const device uchar *wr = W + uint64_t(row + p.rowOffset) * p.rowBytes;
     const device float *xt = x + uint64_t(t) * p.cols;
+    if (p.cols >= 4096u && (p.cols & 1023u) == 0u) {
+        uint k_blocks = p.cols >> 8u;
+        uint lane8 = lane & 7u;
+        const device float4 *x4 = reinterpret_cast<const device float4 *>(xt);
+        float acc = 0.0f;
+        for (uint k = lane >> 3u; k < k_blocks; k += 4u) {
+            const device uchar *b = wr + k * 210u;
+            float scale = float(load_half(b + 208));
+            const device int8_t *s = reinterpret_cast<const device int8_t *>(b + 192);
+            float sum = 0.0f;
+            for (uint h = 0; h < 2u; ++h) {
+                uchar4 hi = *reinterpret_cast<const device packed_uchar4 *>(b + 128u + 32u * h + 4u * lane8);
+                for (uint c = 0; c < 2u; ++c) {
+                    uchar4 lo = *reinterpret_cast<const device packed_uchar4 *>(b + 64u * h + 32u * c + 4u * lane8);
+                    float4 a = float4((lo & 15u) | (((hi >> (2u * c)) & 3u) << 4u)) - 32.0f;
+                    float4 z = float4((lo >> 4u) | (((hi >> (2u * c + 4u)) & 3u) << 4u)) - 32.0f;
+                    uint g = 8u * h + 2u * c + (lane8 >> 2u);
+                    sum += float(s[g]) * dot(a, x4[64u * k + 32u * h + 8u * c + lane8])
+                         + float(s[g + 4u]) * dot(z, x4[64u * k + 32u * h + 8u * c + 16u + lane8]);
+                }
+            }
+            acc += scale * sum;
+        }
+        float total = simd_sum(acc);
+        if (lane == 0u) GEMV_Y_OUT(t, row) = total;
+        return;
+    }
     uint nSub = p.cols >> 5u;
     float acc = 0.0f;
     for (uint it = lane; it < nSub; it += 32u) {
@@ -645,8 +787,9 @@ kernel void rms_norm(
 {
     uint t = tg / p.groups;
     uint g = tg % p.groups;
-    const device float *xr = x + t * p.inStride + g * p.inGroup;
-    device float *yr = y + t * p.outStride + g * p.outGroup;
+    uint row_off = (p.groups == 1u && p.wGroupStride > 0u) ? (p.wGroupStride - 1u) : 0u;
+    const device float *xr = x + ulong(t + row_off) * p.inStride + g * p.inGroup;
+    device float *yr = y + ulong(t) * p.outStride + g * p.outGroup;
     const device float *wr = w + g * p.wGroupStride;
     float s = 0.0f;
     for (uint i = tid; i < p.size; i += 256u) {

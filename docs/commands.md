@@ -74,6 +74,8 @@ if published, its bundle versions, worker counts, context and output limit. To
 add a model or change a limit, change that file in a pull request. It is
 Ygaraty's own list; hosted services such as Kaa keep separate registries.
 
+For the verified single-worker 32K Metal configuration, see [32K chat on Apple Metal](advanced.md#32k-chat-on-apple-metal). `ygaraty models info MODEL --context 32768` reports its estimated GPU memory.
+
 `launch` and `serve` need `--model`; without it they list the supported models
 and stop. With `--bundle`, `--bundle-url` or `--checkpoint`, `--model` is the
 name apps use in API requests.
@@ -135,7 +137,7 @@ file's directory.
 
 ## Output limit
 
-Public models answer with up to 4,096 tokens, in a 16,384-token context.
+Public models default to a 16,384-token context and answers of up to 4,096 tokens.
 `ygaraty models info NAME` shows both. A request's `max_tokens` can ask for
 fewer tokens, not more. Long answers take time: 4,096 tokens took about
 5 minutes at 14 tokens per second on a laptop GPU.

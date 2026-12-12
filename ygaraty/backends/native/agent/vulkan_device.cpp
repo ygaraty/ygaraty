@@ -1,5 +1,9 @@
 // Direct Vulkan implementation of the packed stage's synchronous command batches.
+#if __has_include(<vulkan/vulkan.h>)
 #include <vulkan/vulkan.h>
+#else
+#include "vulkan_min.h"
+#endif
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -213,12 +217,22 @@ extern "C" uint32_t yg_bind(Stage *s, uint32_t pid, const uint32_t *triples, uin
     s->bindings.push_back(binding); return s->bindings.size()-1;
 }
 
+static void compute_barrier(VkCommandBuffer cmd) {
+    VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &b, 0, nullptr, 0, nullptr);
+}
+
 static void barrier(VkCommandBuffer cmd, bool host) {
     VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     b.dstAccessMask = host ? VK_ACCESS_HOST_READ_BIT : VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                         host ? VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         host ? VK_PIPELINE_STAGE_HOST_BIT
+                              : (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT),
                          0, 1, &b, 0, nullptr, 0, nullptr);
 }
 extern "C" int yg_execute(Stage *s, const uint32_t *ops, uint32_t count, int timed, double *ms) {
@@ -231,6 +245,8 @@ extern "C" int yg_execute(Stage *s, const uint32_t *ops, uint32_t count, int tim
     check(vkBeginCommandBuffer(cmd, &begin), "begin command buffer");
     uint32_t push_buf[16] = {0};
     uint32_t push_words = 0;
+    bool prev_compute = false;
+    bool any_emitted = false;
     for (uint32_t i = 0; i < count; i++) {
         auto w = ops + 6*i;
         if (w[0] == YG_CMD_PUSH_4) {
@@ -240,7 +256,13 @@ extern "C" int yg_execute(Stage *s, const uint32_t *ops, uint32_t count, int tim
             if (off + 4 > push_words) push_words = off + 4;
             continue;
         }
-        barrier(cmd, false);
+        bool is_direct_compute = (w[0] == YG_CMD_DISPATCH);
+        if (any_emitted) {
+            if (prev_compute && is_direct_compute) compute_barrier(cmd);
+            else barrier(cmd, false);
+        }
+        any_emitted = true;
+        prev_compute = is_direct_compute;
         if (w[0] == YG_CMD_DISPATCH || w[0] == YG_CMD_DISPATCH_INDIRECT) {
             auto b = s->bindings.at(w[1]); auto &p = s->pipelines.at(b.pipeline);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);

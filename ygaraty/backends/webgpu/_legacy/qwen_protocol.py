@@ -626,6 +626,9 @@ class SessionProtocol:
             if self.state != "waiting":
                 return decline("Session is not accepting contributors")
             eligible = None
+            if "capabilities" not in body and any(
+                    stage["fixture"].get("metal_tape_only") for stage in self.stages):
+                return decline("This context window requires one native Metal Tape contributor")
             if "capabilities" in body:
                 from .join_capabilities import matching_stages
 
@@ -1809,10 +1812,13 @@ class SessionProtocol:
         return True
 
     def note_progress(self, cid, data):
-        """A heartbeat may carry the browser's loading progress ({"progress": {phase, loaded, total,
-        cached}}), shown on the coordinator page."""
+        """Record load progress and forward active native prefill progress to its request."""
         try:
-            p = json.loads(data or b"{}").get("progress")
+            message = json.loads(data or b"{}")
+            p = message.get("progress")
+            if ("prefill" in message and self.owner[0] == cid
+                    and getattr(self, "concurrent_chat", None)):
+                self.concurrent_chat.prefill_progress(message["prefill"])
         except (ValueError, AttributeError):
             return
         if not isinstance(p, dict):

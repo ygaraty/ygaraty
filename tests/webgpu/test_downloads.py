@@ -234,6 +234,42 @@ class DownloadTests(unittest.TestCase):
             local["artifact_digests"]["tokenizer.json"], digest(b"{}")
         )
 
+    def test_truncated_weight_is_retried_and_verified(self):
+        attempts = 0
+
+        def opener(url):
+            nonlocal attempts
+            if url.endswith("/pieces/weight.bin"):
+                attempts += 1
+                if attempts == 1:
+                    return io.BytesIO(b"short")
+            return self.opener(url)
+
+        fetch_bundle(URL, self.output, opener=opener)
+        self.assertEqual(attempts, 2)
+        self.assertEqual((self.output / "pieces/weight.bin").read_bytes(), b"weights")
+
+    def test_public_download_validates_resume_range(self):
+        def opener(url, *, byte_range=None):
+            if not url.endswith("/pieces/weight.bin"):
+                return self.opener(url)
+            if byte_range is None:
+                return io.BytesIO(b"wei")
+            self.assertEqual(byte_range, (3, 6))
+            response = io.BytesIO(b"ghts")
+            response.status = 206
+            response.headers = {"Content-Range": content_range}
+            return response
+
+        with patch("ygaraty.backends.webgpu.downloads.open_public", opener):
+            content_range = "bytes 0-3/7"
+            with self.assertRaisesRegex(ValueError, "Unexpected byte range"):
+                fetch_bundle(URL, self.output)
+            self.assertFalse(self.output.exists())
+            content_range = "bytes 3-6/7"
+            fetch_bundle(URL, self.output)
+        self.assertEqual((self.output / "pieces/weight.bin").read_bytes(), b"weights")
+
     def test_corrupt_truncated_or_oversize_download_never_publishes(self):
         for content in (b"changed", b"short", b"too long"):
             with self.subTest(content=content):

@@ -318,8 +318,8 @@ class PreparedSession(SessionProtocol):
             draft = os.environ.get("YGARATY_DRAFT")
             if draft:
                 n, k = (int(v) for v in draft.split(","))
-                if len(self.stages) != 1 or chat_slots != 1 or self.args.batch:
-                    raise ValueError("YGARATY_DRAFT needs one stage, one chat slot and no batching")
+                if chat_slots != 1 or self.args.batch:
+                    raise ValueError("YGARATY_DRAFT needs one chat slot and no batching")
                 fixture["draft"] = dict(n=n, k=k)
             if (
                 route != "relay"

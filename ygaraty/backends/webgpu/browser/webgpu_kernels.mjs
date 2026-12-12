@@ -876,7 +876,7 @@ fn main(@builtin(local_invocation_id) li: vec3<u32>) {
 // (same loop, decoder and reduction), so every output is matvecC's bit for bit. `glu`: two products (gate, up) of
 // equal rows and format: each thread computes both rows' sums (each in matvecC's order), and the up output becomes
 // silu(gate) * up as silu_mul would write it (the gate output is still written).
-const SEG_FNS = /\b(byte_at|word_at|half_at|sbyte_at|scale_min|bytes4)\b/g;
+const SEG_FNS = /\b(byte_at|word_at|half_at|sbyte_at|scale_min|bytes4|IQ4_NL_T)\b/g;
 const segment = (code, s) => code.replace(SEG_FNS, `$1_${s}`).replace(/\bw\[/g, `w${s}[`);
 // WS-49 `norm`: the input is RMSNorm(src) * nw computed here: each workgroup repeats the norm kernel's sum of squares
 // with its exact order (256 lanes striding the row, then the same tree), normalizes each input element as the norm

@@ -36,7 +36,7 @@ def reject(code, message):
 
 
 class WebGPUSession:
-    request_timeout = IDLE_TIMEOUT_S  # without new text
+    request_timeout = IDLE_TIMEOUT_S
     revalidate_interval = 1
     close_timeout = 2
 

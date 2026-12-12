@@ -810,6 +810,40 @@ void main() {
 }
 #endif
 
+#if defined(SHADER_embed_q6k) || defined(SHADER_embed_q4k)
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Tokens { uint token[]; };
+layout(std430, binding = 1) readonly buffer Table { uint8_t bytes[]; };
+layout(std430, binding = 2) writeonly buffer Embedding { float output_row[]; };
+layout(push_constant) uniform PC { uint cols, row_bytes, pad0, pad1; } pc;
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    if (col >= pc.cols) return;
+#ifdef SHADER_embed_q4k
+    uint b = token[0] * pc.row_bytes + (col / 256u) * 144u;
+    uint g = (col / 32u) % 8u, s = b + 4u;
+    uint scale = g < 4u ? uint(bytes[s+g]) & 63u :
+        (uint(bytes[s+g+4u]) & 15u) | ((uint(bytes[s+g-4u]) >> 6u) << 4u);
+    uint minimum = g < 4u ? uint(bytes[s+g+4u]) & 63u :
+        (uint(bytes[s+g+4u]) >> 4u) | ((uint(bytes[s+g]) >> 6u) << 4u);
+    uint q = (uint(bytes[b+16u+(g/2u)*32u+col%32u]) >> (4u*(g%2u))) & 15u;
+    float d = unpackHalf2x16(uint(bytes[b]) | (uint(bytes[b+1u]) << 8u)).x;
+    float dm = unpackHalf2x16(uint(bytes[b+2u]) | (uint(bytes[b+3u]) << 8u)).x;
+    output_row[col] = d * float(scale*q) - dm * float(minimum);
+#else
+    uint b = token[0] * pc.row_bytes + (col / 256u) * 210u;
+    uint i = col % 256u, half_block = i / 128u, quadrant = (i / 32u) % 4u;
+    uint lo = uint(bytes[b + half_block * 64u + (quadrant % 2u) * 32u + i % 32u]);
+    uint hi = uint(bytes[b + 128u + half_block * 32u + i % 32u]);
+    int q = int(((lo >> (4u * (quadrant / 2u))) & 15u) |
+                (((hi >> (2u * quadrant)) & 3u) << 4u)) - 32;
+    int scale = int(int8_t(bytes[b + 192u + i / 16u]));
+    float d = unpackHalf2x16(uint(bytes[b + 208u]) | (uint(bytes[b + 209u]) << 8u)).x;
+    output_row[col] = d * float(scale * q);
+#endif
+}
+#endif
+
 #ifdef SHADER_embed_bf16_broadcast
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC { uint64_t embTable, tokens, residual; } pc;

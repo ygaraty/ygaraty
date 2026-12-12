@@ -19,8 +19,9 @@ ygaraty launch --model qwen3.5-9b --num-workers 4 --open-chat
 
 ## Context and output limit
 
-Each conversation holds up to 16,384 tokens, and one answer can be up to 4,096
+By default, each conversation holds up to 16,384 tokens, and one answer can be up to 4,096
 tokens long. A 12,000-token prompt still leaves room for the longest answer.
+Qwen3.5-0.8B, S5-nano and Qwen3.5-9B also support a [32K window with one native Metal worker](advanced.md#32k-chat-on-apple-metal).
 
 To use less GPU memory, lower the context:
 

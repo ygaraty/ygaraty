@@ -73,8 +73,12 @@ def public_url(url):
     return url
 
 
-def open_public(url):
-    request = Request(public_url(url), headers={"Accept-Encoding": "identity"})
+def open_public(url, *, byte_range=None):
+    headers = {"Accept-Encoding": "identity"}
+    if byte_range is not None:
+        start, end = byte_range
+        headers["Range"] = f"bytes={start}-{end}"
+    request = Request(public_url(url), headers=headers)
     try:
         return build_opener(NoRedirect).open(request, timeout=60)
     except HTTPError as error:
@@ -188,21 +192,51 @@ def inventory(data):
     return records
 
 
+def _copy_artifact(response, output, digest, limit):
+    total = 0
+    while block := response.read(min(1 << 20, limit - total + 1)):
+        total += len(block)
+        if total > limit:
+            raise ValueError("Downloaded artifact exceeds declared size or limit")
+        digest.update(block)
+        output.write(block)
+    return total
+
+
+def _resume_artifact(url, output, digest, offset, size, opener):
+    # A slow full GET can end early on large GGUF pieces. Validate the range
+    # before appending, and keep the original end-to-end digest.
+    while offset < size:
+        end = min(offset + (8 << 20), size) - 1
+        with opener(url, byte_range=(offset, end)) as response:
+            if response.status == 200:
+                break  # Range ignored; retry the full object on a fresh output.
+            expected = f"bytes {offset}-{end}/{size}"
+            if response.status != 206 or response.headers.get("Content-Range") != expected:
+                raise ValueError("Unexpected byte range in prepared artifact")
+            length = end - offset + 1
+            received = _copy_artifact(response, output, digest, length)
+            offset += received
+            if received < length:
+                break
+    return offset
+
+
 def download_file(url, target, size, expected, opener):
     limit = size if size is not None else METADATA_LIMIT
-    total, digest = 0, hashlib.sha256()
     target.parent.mkdir(parents=True, exist_ok=True)
-    with opener(url) as response, target.open("xb") as output:
-        while block := response.read(min(1 << 20, limit - total + 1)):
-            total += len(block)
-            if total > limit:
-                raise ValueError(
-                    "Downloaded artifact exceeds declared size or limit"
-                )
-            digest.update(block)
-            output.write(block)
-    if size is not None and total != size:
-        raise ValueError("Truncated prepared artifact")
+    for attempt in range(3):
+        digest = hashlib.sha256()
+        with target.open("xb") as output:
+            with opener(url) as response:
+                total = _copy_artifact(response, output, digest, limit)
+            if size is not None and 0 < total < size and opener is open_public:
+                total = _resume_artifact(url, output, digest, total, size, opener)
+        if size is None or total == size:
+            break
+        if attempt == 2:
+            raise ValueError(f"Truncated prepared artifact {target.name}: received {total} of {size} bytes")
+        target.unlink()
     actual = digest.hexdigest()
     if expected is not None and actual != expected:
         raise ValueError("Downloaded artifact SHA-256 mismatch")

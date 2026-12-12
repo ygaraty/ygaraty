@@ -10,21 +10,28 @@ import sys
 
 from .bootstrap import PROFILES
 from .downloads import PUBLIC_PRESETS
+from .model_registry import load as load_registry
 
 
 def catalog(include_experimental=False):
+    reg = load_registry()
     rows = []
     for name, profile in PROFILES.items():
         workers = sorted(w for (model, w) in PUBLIC_PRESETS if model == name)
-        if not workers and not include_experimental:
+        rec = reg.models.get(name)
+        hf = rec.hf if rec else None
+        supported = bool(workers or hf is not None)
+        if not supported and not include_experimental:
             continue
         rows.append(
             dict(
                 model=name,
                 family=profile.family,
                 layers=profile.layers,
-                support="supported" if workers else "experimental",
+                support="supported" if supported else "experimental",
                 public_bundle_workers=workers,
+                hf_repo=hf.repo if hf else None,
+                hf_quant=hf.quant if hf else None,
                 default_splits=list(profile.splits),
                 context_tokens=PUBLIC_PRESETS[(name, workers[0])].context
                 if workers
@@ -39,12 +46,15 @@ def catalog(include_experimental=False):
     return rows
 
 
-def _workers(values):
+def _workers(values, hf_repo=None, hf_quant=None):
+    hf_tag = f"HF ({hf_quant})" if hf_quant else ("HF" if hf_repo else None)
     if not values:
-        return "local checkpoint only"
+        return hf_tag or "local checkpoint only"
     if values == list(range(values[0], values[-1] + 1)) and len(values) > 1:
-        return f"{values[0]}–{values[-1]} workers"
-    return ", ".join(map(str, values)) + " workers"
+        base = f"{values[0]}–{values[-1]} workers"
+    else:
+        base = ", ".join(map(str, values)) + " workers"
+    return f"{base} · {hf_tag}" if hf_tag else base
 
 
 def show(include_experimental=False, as_json=False, out=None):
@@ -53,13 +63,13 @@ def show(include_experimental=False, as_json=False, out=None):
     if as_json:
         print(json.dumps(rows, indent=2), file=out)
         return 0
-    header = ("MODEL", "FAMILY", "LAYERS", "PUBLIC BUNDLE", "STATUS")
+    header = ("MODEL", "FAMILY", "LAYERS", "SOURCE / BUNDLE", "STATUS")
     table = [
         (
             r["model"],
             r["family"],
             str(r["layers"]),
-            _workers(r["public_bundle_workers"]),
+            _workers(r["public_bundle_workers"], r.get("hf_repo"), r.get("hf_quant")),
             r["support"],
         )
         for r in rows
@@ -95,17 +105,82 @@ def show(include_experimental=False, as_json=False, out=None):
 def model_info(name, context=None, slots=1, opener=None):
     """Per worker count: GPU memory and download per worker, from the public
     manifests (metadata only; no weights are downloaded)."""
+    from ..native.qwen35_context import VERIFIED, WINDOW, extended_manifest
     from .configuration import json_object
     from .downloads import MANIFEST_LIMIT, open_public
     from .memory import estimate_memory
 
+    reg = load_registry()
+    rec = reg.models.get(name)
+    hf = rec.hf if rec else None
     profile = PROFILES.get(name)
     workers = sorted(w for (model, w) in PUBLIC_PRESETS if model == name)
-    if profile is None or not workers:
+    if profile is None or (not workers and hf is None):
         names = ", ".join(row["model"] for row in catalog())
         raise ValueError(
-            f"No public bundle for {name!r}. Supported models: {names}"
+            f"Unknown or unsupported model {name!r}. Supported models: {names}"
         )
+    if not workers and hf is not None:
+        ctx = context or 32768
+        mem_bytes = int(rec.memory_gb * 1_000_000_000)
+        splits = list(profile.splits)
+        configs = [
+            dict(
+                workers=1,
+                context_tokens=ctx,
+                slots=slots,
+                max_output_tokens=4096,
+                download_bytes=mem_bytes,
+                per_worker=[
+                    dict(
+                        worker=1,
+                        layers=[0, profile.layers],
+                        weights_bytes=mem_bytes,
+                        recommended_gpu_bytes=mem_bytes,
+                    )
+                ],
+            )
+        ]
+        if len(splits) > 2:
+            n_split = len(splits) - 1
+            per_w = []
+            for idx in range(n_split):
+                first_l, last_l = splits[idx], splits[idx + 1]
+                frac = (last_l - first_l) / max(profile.layers, 1)
+                w_bytes = int(mem_bytes * frac)
+                per_w.append(
+                    dict(
+                        worker=idx + 1,
+                        layers=[first_l, last_l],
+                        weights_bytes=w_bytes,
+                        recommended_gpu_bytes=int(w_bytes * 1.15),
+                    )
+                )
+            configs.append(
+                dict(
+                    workers=n_split,
+                    context_tokens=ctx,
+                    slots=slots,
+                    max_output_tokens=4096,
+                    download_bytes=mem_bytes,
+                    per_worker=per_w,
+                )
+            )
+        return dict(
+            model=name,
+            family=profile.family,
+            layers=profile.layers,
+            hf_repo=hf.repo,
+            hf_quant=hf.quant,
+            validation=profile.validation,
+            evidence=profile.evidence,
+            configurations=configs,
+        )
+    extended = name in VERIFIED and context is not None and context > PUBLIC_PRESETS[(name, 1)].context
+    if extended:
+        if slots != 1 or context > WINDOW:
+            raise ValueError(f"{name} supports up to {WINDOW} tokens on one Metal worker with one chat slot")
+        workers = [1]
     opener = opener or open_public
     rows = []
     for count in workers:
@@ -115,6 +190,8 @@ def model_info(name, context=None, slots=1, opener=None):
         if len(raw) > MANIFEST_LIMIT:
             raise ValueError("Bundle manifest exceeds 16 MiB")
         data = json_object(raw)
+        if extended:
+            data = extended_manifest(data, name)
         reports = estimate_memory(data, context or preset.context, slots)
         pieces = {}
         for tensor, item in data["files"].items():
@@ -142,8 +219,8 @@ def model_info(name, context=None, slots=1, opener=None):
         model=name,
         family=profile.family,
         layers=profile.layers,
-        validation=profile.validation,
-        evidence=profile.evidence,
+        validation="32K retrieval and logit parity on one Apple M5 Metal contributor" if extended else profile.validation,
+        evidence="research/qwen35-32k-metal.md" if extended else profile.evidence,
         configurations=rows,
     )
 
@@ -162,6 +239,9 @@ def show_info(args, out=None, opener=None):
         f"{info['model']}  ({info['family']}, {info['layers']} layers)",
         file=out,
     )
+    if info.get("hf_repo"):
+        q = f":{info['hf_quant']}" if info.get("hf_quant") else ""
+        print(f"  Hugging Face GGUF: {info['hf_repo']}{q}", file=out)
     print(f"  {info['validation']}", file=out)
     for row in info["configurations"]:
         print("", file=out)
@@ -184,10 +264,16 @@ def show_info(args, out=None, opener=None):
                 file=out,
             )
     print("", file=out)
-    print(
-        f"Start: ygaraty launch --model {info['model']} --num-workers N",
-        file=out,
-    )
+    if info.get("hf_repo"):
+        print(
+            f"Start locally: ygaraty run {info['model']} --open-chat",
+            file=out,
+        )
+    else:
+        print(
+            f"Start: ygaraty launch --model {info['model']} --num-workers N",
+            file=out,
+        )
     return 0
 
 

@@ -22,6 +22,17 @@ class Conversations:
         t = self.active.get(meta.get("conv", 0))
         return t if t and meta.get("generation") == t["generation"] else None
 
+    def prefill_progress(self, meta):
+        if not isinstance(meta, dict) or any(type(meta.get(key)) is not int
+                for key in ("conv", "generation", "epoch", "processed")):
+            return
+        with self.lock:
+            turn = self.current(meta)
+            if (turn and meta["epoch"] == self.engine.epoch and not turn["tokens"]
+                    and turn["processed"] < meta["processed"] <= turn["prompt_size"]):
+                turn["processed"] = meta["processed"]
+                turn["events"].put({"prefill_tokens": meta["processed"]})
+
     def abort(self, reason, *, disconnected_stage=None):
         with self.lock:
             for t in self.active.values():
@@ -173,6 +184,8 @@ class Conversations:
                         times=[],
                         fed=[],
                         events=TokenMailbox(),
+                        prompt_size=len(tokens),
+                        processed=0,
                         complete=False,
                     )
                     self.active[slot] = t
@@ -247,6 +260,9 @@ class Conversations:
                 last = time.monotonic()
                 if event is None:
                     break
+                if "prefill_tokens" in event:
+                    yield event
+                    continue
                 if "error" in event:
                     yield event
                     return

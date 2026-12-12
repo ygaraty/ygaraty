@@ -34,8 +34,7 @@ class WebGPUHandle:
         self._failure = None
         self.metrics = None
         self._consumed = self._closed = False
-        # The deadline counts from the last text, not the request's start:
-        # a 4,096-token answer took 287 s on a Radeon 680M, 357 s for the 27B.
+        # An advancing prompt or an answer token renews the request deadline.
         self._progress = session.services.clock.monotonic_seconds()
         self._task = asyncio.create_task(self._drive())
         self._watcher = asyncio.create_task(self._watch())
@@ -86,10 +85,11 @@ class WebGPUHandle:
                         ),
                     )
                     break
-                if event.get("text"):
+                if event.get("text") or event.get("prefill_tokens"):
                     self._progress = (
                         self.session.services.clock.monotonic_seconds()
                     )
+                if event.get("text"):
                     self.session.stats.first_text(self.request_id)
                     self._put(event["text"])
                 if event.get("done"):

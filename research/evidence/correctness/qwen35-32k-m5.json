@@ -1,0 +1,261 @@
+{
+  "date": "2026-12-10",
+  "branch": "model_review",
+  "base_commit": "831bd4d03d3e7d9a2d4986398e272a29f2d3b2c3",
+  "hardware": "Apple M5, 24 GiB unified memory",
+  "os": "macOS 27.0.1",
+  "context": 32768,
+  "prompt_tokens": 32640,
+  "answer_tokens": 8,
+  "needle_fact_index": 13513,
+  "needle_color_index": 13522,
+  "reference_library_sha256": "089b866024504369f48d9f24bd1b049e4ec4aa113eb1f4c0a53509cf2e14d3ea",
+  "instrumented_agent_sha256": "d2eda94da6cc0cd1fa696bf3c45196535cd500e04fb9673392a168aa790f209e",
+  "original_oracle_sha256": "5131ff77467a5a28cfc5b919e2661c71ad81527c60860eec9abc2b3928029235",
+  "models": {
+    "qwen3.5-0.8b": {
+      "n_input": 32640,
+      "request_sha256": "f7ab87d457ce1c1a1515f15266377044251944ded7af32c45d03b6398c2b2517",
+      "image_sha256": "08606b50aedc68bcc5954e8a500691e91f7a2e7016123306f0f63c843134b764",
+      "llama_cpp": {
+        "ttft_s": 11.3962,
+        "process_wall_s": 12.1,
+        "peak_footprint_bytes": 671614632,
+        "max_rss_bytes": 1203552256
+      },
+      "tape": {
+        "ttft_s": 265.0442765,
+        "process_wall_s": 265.44,
+        "peak_footprint_bytes": 1231046048,
+        "max_rss_bytes": 780271616
+      },
+      "vocabulary": 248320,
+      "cosine": 0.9998380740287404,
+      "rms": 0.049305386353236315,
+      "max_abs": 0.23532390594482422,
+      "reference_ids": [
+        54613,
+        248046,
+        198,
+        248044,
+        248045,
+        10382,
+        21134,
+        25
+      ],
+      "tape_ids": [
+        54613,
+        248046,
+        198,
+        248044,
+        248045,
+        10382,
+        21134,
+        25
+      ],
+      "top1_matches": true,
+      "retrieves": true,
+      "all_ids_match": true,
+      "passes": true,
+      "weights": {
+        "repository": "unsloth/Qwen3.5-0.8B-GGUF",
+        "revision": "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
+        "sha256": "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
+        "quantization": "Q4_K_M"
+      }
+    },
+    "s5-nano": {
+      "n_input": 32640,
+      "request_sha256": "f7ab87d457ce1c1a1515f15266377044251944ded7af32c45d03b6398c2b2517",
+      "image_sha256": "7de9caa4abdbbf3860335efb91ffcb4cd1c9772617b56bc3d00ebd802e1688f3",
+      "llama_cpp": {
+        "ttft_s": 63.9196,
+        "process_wall_s": 65.13,
+        "peak_footprint_bytes": 1383976680,
+        "max_rss_bytes": 4056121344
+      },
+      "tape": {
+        "ttft_s": 956.746006,
+        "process_wall_s": 957.38,
+        "peak_footprint_bytes": 4430023848,
+        "max_rss_bytes": 3272425472
+      },
+      "vocabulary": 248320,
+      "cosine": 0.9998050346163587,
+      "rms": 0.04240818282026877,
+      "max_abs": 0.22570419311523438,
+      "reference_ids": [
+        54613,
+        248046,
+        198,
+        248068,
+        198,
+        1596,
+        1144,
+        4087
+      ],
+      "tape_ids": [
+        54613,
+        248046,
+        198,
+        248068,
+        198,
+        1596,
+        1144,
+        4087
+      ],
+      "top1_matches": true,
+      "retrieves": true,
+      "all_ids_match": true,
+      "passes": true,
+      "weights": {
+        "repository": "maritaca-ai/S5-nano-GGUF",
+        "revision": "75b83a53e0e6d6e2617434ea0a31d153904c72ee",
+        "sha256": "c7040c0770c427d06eb22643e41f061a1bc30e267f07dbcad5a9861b4564003b",
+        "quantization": "Q4_K_M"
+      }
+    },
+    "qwen3.5-9b": {
+      "n_input": 32640,
+      "request_sha256": "f7ab87d457ce1c1a1515f15266377044251944ded7af32c45d03b6398c2b2517",
+      "image_sha256": "1d28c4d73c4969fdc57cb9c92a604f55e84d02cdb54a6a4036b459dce368b076",
+      "llama_cpp": {
+        "ttft_s": 68.4059,
+        "process_wall_s": 70.06,
+        "peak_footprint_bytes": 1394136872,
+        "max_rss_bytes": 6996410368
+      },
+      "tape": {
+        "ttft_s": 1665.780643,
+        "process_wall_s": 1667.1,
+        "peak_footprint_bytes": 6879105872,
+        "max_rss_bytes": 4830183424
+      },
+      "vocabulary": 248320,
+      "cosine": 0.9998761057690346,
+      "rms": 0.03361758028482977,
+      "max_abs": 0.20907831192016602,
+      "reference_ids": [
+        54613,
+        248046,
+        198,
+        248044,
+        248045,
+        846,
+        198,
+        41089
+      ],
+      "tape_ids": [
+        54613,
+        248046,
+        198,
+        248044,
+        248045,
+        846,
+        198,
+        41089
+      ],
+      "top1_matches": true,
+      "retrieves": true,
+      "all_ids_match": true,
+      "passes": true,
+      "weights": {
+        "repository": "unsloth/Qwen3.5-9B-GGUF",
+        "revision": "3885219b6810b007914f3a7950a8d1b469d598a5",
+        "sha256": "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8",
+        "quantization": "Q4_K_M"
+      }
+    }
+  },
+  "diagnostic_08b_with_host_sleep": {
+    "n_input": 32640,
+    "request_sha256": "f7ab87d457ce1c1a1515f15266377044251944ded7af32c45d03b6398c2b2517",
+    "image_sha256": "08606b50aedc68bcc5954e8a500691e91f7a2e7016123306f0f63c843134b764",
+    "llama_cpp": {
+      "ttft_s": 26.5731,
+      "process_wall_s": 26.83,
+      "peak_footprint_bytes": 671991512,
+      "max_rss_bytes": 1211580416
+    },
+    "tape": {
+      "ttft_s": 267.960204,
+      "process_wall_s": 955.19,
+      "peak_footprint_bytes": 1230292312,
+      "max_rss_bytes": 779436032
+    },
+    "vocabulary": 248320,
+    "cosine": 0.9998380740287404,
+    "rms": 0.049305386353236315,
+    "max_abs": 0.23532390594482422,
+    "reference_ids": [
+      54613,
+      248046,
+      198,
+      248044,
+      248045,
+      10382,
+      21134,
+      25
+    ],
+    "tape_ids": [
+      54613,
+      248046,
+      198,
+      248044,
+      248045,
+      10382,
+      21134,
+      25
+    ],
+    "top1_matches": true,
+    "retrieves": true,
+    "all_ids_match": true,
+    "passes": true
+  },
+  "launch": {
+    "08": {
+      "reply": "purple",
+      "usage": {
+        "prompt_tokens": 32639,
+        "completion_tokens": 2,
+        "total_tokens": 32641
+      },
+      "ttft_s": 261.32779002189636,
+      "elapsed_s": 261.33438205718994,
+      "model": "qwen3.5-0.8b",
+      "ready": 1
+    },
+    "s5": {
+      "reply": "purple",
+      "usage": {
+        "prompt_tokens": 32639,
+        "completion_tokens": 2,
+        "total_tokens": 32641
+      },
+      "ttft_s": 960.8252348899841,
+      "elapsed_s": 960.8300931453705,
+      "model": "s5-nano",
+      "ready": 1
+    },
+    "9b": {
+      "reply": "4",
+      "usage": {
+        "prompt_tokens": 23,
+        "completion_tokens": 2,
+        "total_tokens": 25
+      },
+      "ttft_s": 1.611726999282837,
+      "elapsed_s": 1.6213738918304443,
+      "model": "qwen3.5-9b",
+      "ready": 1
+    }
+  },
+  "awake_repeat_oracle_sha256": "239f882f545c357860252bc08a206433291bc2c570fb1de3c3773a46d2c3514a",
+  "product_agent_sha256": "6ec2bd0daae7564202e6f900f4162a1533427c4f0d0382273dac648c835fa68b",
+  "compiler_native_source_sha256": "e7b3508ff902cf33c62a327b784e58840c5006766f393fd17501e1c4b0d9a1fa",
+  "published_bundle_sha256": {
+    "qwen3.5-0.8b": "d321425a7d28621a2714e2f75ee0d865a616fbb863befacdbdba61656f193913",
+    "qwen3.5-9b": "f46041ce8eabc4eb1e203cf702415f26c93d08024ae667380336123f40e89763",
+    "s5-nano": "f4ea0e0613fe3b174c4686e56d7f04b96927f1f45de6383a3d5624654e463858"
+  }
+}

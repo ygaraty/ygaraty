@@ -450,12 +450,16 @@ def plan_distributed_stages(
     headroom_bytes: int = 256 * MIB,
     drafter_on_last: bool = True,
     stage_hop_ms: float = DEFAULT_STAGE_HOP_MS,
+    serial_decode: bool | None = None,
 ) -> DistributedPlan:
     """Compute optimal heterogeneous contiguous layer splits via exact DP.
 
-    Minimizes the bottleneck stage decode time while prioritizing plans where
-    every worker fits mandatory memory and keeps MoE experts + PLE resident.
+    When ``serial_decode`` is True (default for ``requested_slots == 1``),
+    minimizes single-stream autoregressive step time (weighted with pipelined
+    prefill balance) while respecting each worker's safe memory headroom. When
+    False (``requested_slots > 1``), minimizes bottleneck stage decode time.
     """
+    use_serial = (requested_slots <= 1) if serial_decode is None else bool(serial_decode)
     n_workers = len(workers)
     n_layers = profile.num_layers
     if n_workers < 1:
@@ -487,14 +491,17 @@ def plan_distributed_stages(
             fits_all=stage.fits_memory,
         )
 
-    # DP state: dp[w][end] = (score_tuple, stages_tuple)
-    # score_tuple lexicographically optimizes:
-    #   1. fewest stages failing mandatory memory fit (0 is best)
-    #   2. bottleneck max(stage.estimated_decode_ms)
-    #   3. total sum(stage.estimated_decode_ms) as tie-breaker
-    dp: list[dict[int, tuple[tuple[int, float, float], tuple[StageAssignment, ...]]]] = [
-        {} for _ in range(n_workers)
-    ]
+    # DP state: dp[w][end] = ((fail, primary, secondary), bottleneck, total, stages_tuple)
+    dp: list[
+        dict[int, tuple[tuple[int, float, float], float, float, tuple[StageAssignment, ...]]]
+    ] = [{} for _ in range(n_workers)]
+
+    def _score(fail: int, bottleneck: float, total: float) -> tuple[int, float, float]:
+        if use_serial:
+            # 85% serial decode step latency + 15% pipelined prefill balance
+            primary = 0.85 * total + 0.15 * n_workers * bottleneck
+            return (fail, primary, bottleneck)
+        return (fail, bottleneck, total)
 
     # Base case: worker 0 owns [0, end)
     max_first_end = n_layers - (n_workers - 1)
@@ -511,7 +518,8 @@ def plan_distributed_stages(
             drafter_on_last=drafter_on_last,
         )
         fail = 0 if st.fits_memory else 1
-        dp[0][end] = ((fail, st.estimated_decode_ms, st.estimated_decode_ms), (st,))
+        ms = st.estimated_decode_ms
+        dp[0][end] = (_score(fail, ms, ms), ms, ms, (st,))
 
     # Transitions: worker w owns [start, end)
     for w in range(1, n_workers):
@@ -520,7 +528,7 @@ def plan_distributed_stages(
         ends = [n_layers] if w == n_workers - 1 else range(min_end, max_end + 1)
         for end in ends:
             best = None
-            for start, (prev_score, prev_stages) in dp[w - 1].items():
+            for start, (prev_sc, prev_bn, prev_tot, prev_stages) in dp[w - 1].items():
                 if start >= end:
                     continue
                 st = evaluate_stage(
@@ -534,16 +542,16 @@ def plan_distributed_stages(
                     headroom_bytes=headroom_bytes,
                     drafter_on_last=drafter_on_last,
                 )
-                fail = prev_score[0] + (0 if st.fits_memory else 1)
-                bottleneck = max(prev_score[1], st.estimated_decode_ms)
-                total = prev_score[2] + st.estimated_decode_ms
-                cand = ((fail, bottleneck, total), prev_stages + (st,))
+                fail = prev_sc[0] + (0 if st.fits_memory else 1)
+                bottleneck = max(prev_bn, st.estimated_decode_ms)
+                total = prev_tot + st.estimated_decode_ms
+                cand = (_score(fail, bottleneck, total), bottleneck, total, prev_stages + (st,))
                 if best is None or cand[0] < best[0]:
                     best = cand
             if best is not None:
                 dp[w][end] = best
 
-    best_score, stages = dp[n_workers - 1][n_layers]
+    best_sc, best_bn, _, stages = dp[n_workers - 1][n_layers]
     bounds = tuple([0] + [s.last for s in stages])
     hop_ms = (n_workers - 1) * stage_hop_ms
     # Single-stream autoregressive decode is sum of stage latencies + hops.
@@ -552,14 +560,15 @@ def plan_distributed_stages(
     return DistributedPlan(
         bounds=bounds,
         stages=stages,
-        bottleneck_decode_ms=best_score[1],
+        bottleneck_decode_ms=best_bn,
         pipeline_hop_ms=hop_ms,
         estimated_tok_s=tok_s,
-        fits_all=(best_score[0] == 0),
+        fits_all=(best_sc[0] == 0),
         metadata={
             "family": profile.family,
             "context": profile.context,
             "requested_slots": requested_slots,
+            "serial_decode": use_serial,
             "total_step_ms": round(total_step_ms, 3),
         },
     )
