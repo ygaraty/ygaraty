@@ -16,7 +16,7 @@
 Ygaraty turns a MacBook, a Linux laptop, or a group of everyday devices into a fast local chat and OpenAI-compatible API server. You don't need a cloud GPU, CUDA, ROCm, or pre-packed model bundles: point Ygaraty at a Hugging Face GGUF repo or a local folder, and it automatically compiles and caches a native **Apple Metal** or **Linux Vulkan** compute engine for your GPU.
 
 - **One command to chat & API:** Built-in web chat (Markdown, code blocks, LaTeX math, collapsible `<think>` blocks) plus an OpenAI-compatible `/v1` API with streaming, temperature/top-p sampling, and tool calling.
-- **Native speed on consumer hardware:** Up to **44.9 tok/s** on Apple M5 (Native Metal + MTP) and **14.8 tok/s** on an AMD Radeon 680M laptop iGPU (Native Vulkan) running **Qwen4-35B-A3B** (35B MoE, 32K context).
+- **Native speed on consumer hardware:** Both 3B-active sparse MoE models run at interactive speeds on a single 24 GB Apple M5 — **Qwen3-Coder-30B-A3B (`Q4_K_M`)** at **47.4–48.4 tok/s** decode (**429 tok/s** 1K prefill, `32/32` parity) and **Qwen4-35B-A3B (`IQ2_S`)** at **38.6 tok/s** plain / **44.9 tok/s** with MTP `K=1` (**14.8 tok/s** on an AMD Radeon 680M laptop iGPU via Native Vulkan, **22.9 tok/s** across 2 laptops over Wi-Fi).
 - **Pool multiple devices when a model is too big for one:** Split a model across laptops over Wi-Fi (`--lan`) or the internet (`--public`), or invite browser WebGPU contributors with a single link.
 - **Open distributed compute & training research:** Built on an open compiler, Tape IR, and execution engine, with ongoing [DiLoCo distributed training](docs/distributed-training.md) research.
 
@@ -116,18 +116,25 @@ Open the printed contributor link in Chrome or Edge and click **Accept and contr
 
 ## Measured Performance
 
-Real measurements on consumer laptops (full details in [TESTED.md](TESTED.md) and [docs/qwen4.md](docs/qwen4.md)):
+Real measurements on consumer laptops (full details in [TESTED.md](TESTED.md), [docs/model-review.md](docs/model-review.md), and [docs/qwen4.md](docs/qwen4.md)).
+
+### Sparse MoE (~3B Active Parameters): Qwen3-Coder-30B & Qwen4-35B
+
+| Model | Active / Total | Hardware | Backend | Context | Measured Speed |
+| --- | :---: | --- | --- | ---: | --- |
+| **Qwen3-Coder-30B-A3B (`Q4_K_M`)** | 3.3B / 30.5B | Apple M5 (24 GB, 1 worker) | Native Metal Tape (48/48 MoE, `17.5 GiB`) | 2,048 | **47.4–48.4 tok/s** decode · **167 tok/s** short / **429 tok/s** 1K prefill (`32/32` parity; `471 tok/s` at `tile=512`) |
+| **Qwen4-35B-A3B (`IQ2_S`)** | 3B / 35B | Apple M5 (24 GB, 1 worker) | Native Metal (40/40 resident MoE) | 32,768 | **38.6 tok/s** plain · **44.9 tok/s** with MTP `K=1` |
+| **Qwen4-35B-A3B (`IQ2_S`)** | 3B / 35B | AMD Radeon 680M (28 GB RAM, 1 worker) | Native Vulkan (40/40 resident MoE) | 32,768 | **13.7–14.8 tok/s** (`0.00` memory pressure) |
+| **Qwen4-35B-A3B (`IQ2_S`)** | 3B / 35B | AMD Linux + Apple M5 (2 workers, Wi-Fi) | Native Vulkan + Native Metal (DFlash2 `K=3` / MTP) | 32,768 | **22.9 tok/s** single-chat (DFlash2 `K=3`) · **31.95 tok/s** aggregate multi-chat |
+
+### Dense & Hybrid Models (Qwen3.5 / S5-Nano / Qwen3.8-27B)
 
 | Model | Hardware | Backend | Context | Measured Speed |
 | --- | --- | --- | ---: | --- |
-| **Qwen4-35B-A3B (`IQ2_S`)** | Apple M5 (24 GB, 1 worker) | Native Metal (40/40 resident MoE) | 32,768 | **38.6 tok/s** plain · **44.9 tok/s** with MTP `K=1` |
-| **Qwen4-35B-A3B (`IQ2_S`)** | AMD Radeon 680M (28 GB RAM, 1 worker) | Native Vulkan (40/40 resident MoE) | 32,768 | **13.7–14.8 tok/s** (`0.00` memory pressure) |
-| **Qwen4-35B-A3B (`IQ2_S`)** | AMD Linux + Apple M5 (2 workers, Wi-Fi) | Native Metal DFlash2 `K=3` | 32,768 | **22.9 tok/s** over Wi-Fi |
-| **Qwen3-Coder-30B-A3B (`Q4_K_M`)** | Apple M5 (24 GB, 1 worker) | Native Metal Tape (48/48 MoE, `17.5 GiB`) | 2,048 | **47.4–48.4 tok/s** decode · **429 tok/s** prefill (`32/32` parity) |
-| **Qwen3.5-0.8B (`Q4_K_M`)** | Apple M5 (24 GB, 1 worker) | Native Metal Tape (tensor prefill) | 32,768 | **165.9 tok/s** decode · **4,277 tok/s** prefill |
-| **S5-Nano (`Q4_K_M`)** | Apple M5 (24 GB, 1 worker) | Native Metal Tape (tensor prefill) | 32,768 | **41.5 tok/s** decode · **790 tok/s** prefill |
-| **Qwen3.5-9B (`Q4_K_M`)** | Apple M5 (24 GB, 1 worker) | Native Metal Tape (tensor prefill) | 32,768 | **22.0 tok/s** decode · **527 tok/s** prefill |
-| **Qwen3.8-27B (`Q4_K_M`)** | Apple M5 (24 GB, 1 worker) | Native Metal Tape (`0.8B` draft + 5-tok verify) | 2,048 | **8.83–8.99 tok/s** decode (vs `llama.cpp` `7.69`) · **138 tok/s** prefill |
+| **Qwen3.5-0.8B (`Q4_K_M`)** | Apple M5 (24 GB, 1 worker) | Native Metal Tape (tensor prefill) | 32,768 | **165.9 tok/s** decode · **4,277 tok/s** prefill (`16/16` parity) |
+| **S5-Nano (`Q4_K_M`)** | Apple M5 (24 GB, 1 worker) | Native Metal Tape (tensor prefill) | 32,768 | **41.5 tok/s** decode · **790 tok/s** prefill (`16/16` parity) |
+| **Qwen3.5-9B (`Q4_K_M`)** | Apple M5 (24 GB, 1 worker) | Native Metal Tape (tensor prefill) | 32,768 | **22.0 tok/s** decode · **527 tok/s** prefill (`16/16` parity) |
+| **Qwen3.8-27B (`Q4_K_M`)** | Apple M5 (24 GB, 1 worker) | Native Metal Tape (`0.8B` draft + 5-tok verify) | 2,048 | **8.83–8.99 tok/s** decode (vs `llama.cpp` `7.69`) · **138 tok/s** prefill (`48/48` parity) |
 | **Qwen3.8-27B (`Q4_K_M`)** | AMD Radeon 680M + Apple M5 (2 workers) | Native Vulkan + Native Metal Tape | 2,048 | **6.26 tok/s** decode · **136 tok/s** prefill |
 
 ---

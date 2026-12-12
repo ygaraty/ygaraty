@@ -32,6 +32,29 @@ Every number below comes from a run, its log or its report. A dash (—) means
 - **Workers on one GPU** share it, so those speeds are lower than the same
   split on separate GPUs, and no network is involved.
 
+## Native Metal & Vulkan MoE + Tape Runs (2026-12)
+
+Measured runs on the unified Native Metal & Vulkan `StageImageV2` Tape pipeline (`qwen35`, `qwen3moe`) and Native Metal/Vulkan Qwen4-35B-A3B MoE stages. Full per-prompt parity and `llama.cpp` comparisons live in [docs/model-review.md](docs/model-review.md), [docs/qwen4.md](docs/qwen4.md), and [research/qwen4-hybrid-moe-mtp-32k.md](research/qwen4-hybrid-moe-mtp-32k.md).
+
+### Sparse MoE (~3B Active Parameters)
+
+| Model | Hardware | Workers, backend | Context | TTFT / Prefill | Decode (tok/s) | Check |
+| --- | --- | --- | ---: | --- | --- | --- |
+| Qwen3-Coder-30B-A3B (`Q4_K_M`) | Apple M5 (24 GB) | 1, Native Metal Tape (`17.51 GiB`) | 2,048 | 0.173 s (29 tok, 167 tok/s) / 2.304 s (989 tok, 429 tok/s; 471 tok/s at `tile=512`) | **47.4–48.4** (short) · **43.7** (1K) | 32/32 `primes` & `coding`, 26/32 `archive` vs `llama.cpp` |
+| Qwen4-35B-A3B (`IQ2_S`) | Apple M5 (24 GB) | 1, Native Metal (40/40 resident) | 32,768 | — | **38.6** plain · **44.9** MTP `K=1` | 32K QSA verified ([report](research/qwen4-hybrid-moe-mtp-32k.md)) |
+| Qwen4-35B-A3B (`IQ2_S`) | AMD Radeon 680M (28 GB RAM) | 1, Native Vulkan (40/40 resident) | 32,768 | — | **13.7–14.8** (`0.00` memory pressure) | verified ([docs/qwen4.md](docs/qwen4.md)) |
+| Qwen4-35B-A3B (`IQ2_S`) | AMD Linux + Apple M5 | 2, Vulkan + Metal over Wi-Fi | 32,768 | — | **22.9** single-chat (DFlash2 `K=3`) · **13.03** single / **31.95** aggregate (MTP) | verified ([report](research/qwen4-hybrid-moe-mtp-32k.md)) |
+
+### Dense & Hybrid Native Metal/Vulkan Tape (`Q4_K_M`)
+
+| Model | Hardware | Workers, backend | Context | 1K-Token Prefill | Decode (tok/s) | Check |
+| --- | --- | --- | ---: | --- | --- | --- |
+| Qwen3.5-0.8B | Apple M5 (24 GB) | 1, Native Metal Tape | 32,768 | 0.247 s (**4,277 tok/s**) | **165.9** (short) · **163.3** (1K) | 16/16 vs `llama.cpp`; 32K retrieval |
+| S5-Nano | Apple M5 (24 GB) | 1, Native Metal Tape | 32,768 | 1.340 s (**790 tok/s**) | **41.5** (short) · **40.8** (1K) | 16/16 vs `llama.cpp`; 32K retrieval |
+| Qwen3.5-9B | Apple M5 (24 GB) | 1, Native Metal Tape | 32,768 | 2.007 s (**527 tok/s**) | **22.0** (short) · **21.9** (1K) | 16/16 vs `llama.cpp`; 32K retrieval |
+| Qwen3.8-27B | Apple M5 (24 GB) | 1, Native Metal Tape (`0.8B` draft + 5-tok verify) | 2,048 | 7.665 s (**138 tok/s**) | **8.83–8.99** (1.15–1.18× vs `llama.cpp` 7.69) | 48/48 bit-exact vs 1-tok; 16/16 short vs `llama.cpp` |
+| Qwen3.8-27B | AMD Radeon 680M + Apple M5 | 2, Native Vulkan + Native Metal Tape | 2,048 | **136 tok/s** | **6.26** | verified |
+
 ## Native contributors (2026-11-30)
 
 The standalone C contributor ran dense Qwen3.5-0.8B on Apple M1 and M5, and pruned Qwen3.5-9B and S5-nano on Apple M5 Metal and Radeon 680M Vulkan. Cold join and reconnect matched the reference token IDs for each model tested. During a mixed Chrome/Metal S5-nano request, the M5 disconnected and rejoined with the same link. The next request matched all 128 reference tokens. [Contributor setup](docs/contributing-gpu.md#native-contributor)
