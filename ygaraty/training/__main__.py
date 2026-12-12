@@ -21,16 +21,7 @@ from ygaraty.training import (
 )
 
 
-def main(argv=None):
-    argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] == "lan":
-        from .lan import main as lan
-
-        return lan(argv[1:])
-    if argv and argv[0] == "serve":
-        from .launch import main as serve
-
-        return serve(argv[1:])
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--workers", type=int, default=2)
@@ -76,6 +67,20 @@ def main(argv=None):
         type=Path,
         help="Save worker 0’s first portable round for browser/Node execution",
     )
+    return parser
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "lan":
+        from .lan import main as lan
+
+        return lan(argv[1:])
+    if argv and argv[0] == "serve":
+        from .launch import main as serve
+
+        return serve(argv[1:])
+    parser = build_parser()
     args = parser.parse_args(argv)
     if args.rounds < 1 or args.workers < 1:
         parser.error("rounds and workers must be positive")

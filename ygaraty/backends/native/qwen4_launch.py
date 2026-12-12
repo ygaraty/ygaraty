@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 
 from ygaraty.backend_contracts.models import SessionState
 
+from ..progress import stage
 from ..webgpu.lan import check_address, lan_address, lan_certificate
 from ..webgpu.launch import public_origin
 from ..webgpu.sharing import serve_launch
@@ -110,7 +111,7 @@ def _resolve_qwen4_gguf(args, resolved=None):
         return legacy, discover_local_gguf(legacy, quant=quant)
     # Fall back to HF / local HF cache via models.toml
     model_ref = getattr(args, "model", None) or "qwen4-35b-a3b"
-    layout = resolve_model_source(model_ref, quant=quant)
+    layout = resolve_model_source(model_ref, quant=quant, quiet=getattr(args, "json", False))
     if layout is not None:
         return layout.gguf, layout
     raise ValueError(
@@ -226,6 +227,7 @@ def run(args, resolved=None):
     mtp_drafts = getattr(args, "mtp_drafts", 1)
     if getattr(args, "speculative", "auto") == "off":
         mtp_drafts = 0
+    stage("Workspace", "Loading Qwen4 session", quiet=args.json)
     session = load_session(
         gguf,
         args.workers,
@@ -291,6 +293,7 @@ def run(args, resolved=None):
             socket.AF_INET6 if ":" in args.host else socket.AF_INET
         )
 
+    stage("Server", f"Starting on port {args.port} · waiting for {args.workers} worker(s)")
     local_proc = None
     with HTTPServer((args.host, args.port), handler(session)) as http:
         if args.tls:
@@ -330,7 +333,8 @@ def run(args, resolved=None):
             )
             if drafter and Path(drafter).is_dir():
                 worker_cmd += ["--dflash", str(Path(drafter).resolve())]
-            local_proc = subprocess.Popen(worker_cmd, env=env)
+            stage("Worker", f"Starting local GPU worker · {args.backend}")
+            local_proc = subprocess.Popen(worker_cmd, env=env, start_new_session=True)
         try:
             asyncio.run(serve_launch(NativeServer(http, local_proc), app, args))
         except KeyboardInterrupt:

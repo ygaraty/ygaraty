@@ -14,7 +14,7 @@ ygaraty launch --num-workers 2 --model qwen3.5-9b \
   --context 4096 --slots 1 --open-chat
 ```
 
-The command downloads the prepared public Spaces bundle and creates scoped keys,
+The command downloads the Hugging Face GGUF checkpoint and prepares it for your workers and creates scoped keys,
 starts the coordinator and an automatic HTTPS tunnel, prints
 links and app settings, and reports when contributors make the session ready.
 While it waits, chat remains available but sending is disabled; API completion
@@ -25,7 +25,7 @@ until the backend reports readiness again.
 
 | Flag | Meaning and default |
 | --- | --- |
-| `--checkpoint PATH` | Optional local preparation from GGUF/config/tokenizer; otherwise use a public preset. |
+| `--checkpoint PATH` | Optional local preparation from GGUF/config/tokenizer; otherwise download from Hugging Face. |
 | `--bundle-url URL` | Override the preset with a public HTTPS prepared bundle. |
 | `--num-workers N` | **Required** (flag or config file). Number of GPU workers, 1–26. Public presets support 1, 2, 3 or 4. Prepared bundles must have exactly this stage count; local splits must match it. `--workers` and `--contributors` are aliases. |
 | `--bundle PATH` | Already-prepared `bundle.json`; skips checkpoint preparation. |
@@ -48,7 +48,7 @@ until the backend reports readiness again.
 | `--public-url URL` | Use an existing HTTPS endpoint instead of an automatic tunnel. No path, query, fragment or embedded credentials. HTTP is allowed for localhost. Cannot be combined with `--local`. |
 | `--open-chat` | Open private chat in the server machine's default browser. Omit on headless hosts. |
 | `--prepare-only` | Prepare and validate the model and keys, then exit. Computes numerical references. |
-| `--no-terminal-chat` | Do not open the `>` chat prompt in the launch terminal when the model becomes ready. It is skipped automatically when input is not a terminal. After each answer a line shows time to first token, tokens and decode rate (tokens/s after the first token), and the route with WebRTC link state. `/stats` shows the session's tokens, speeds, chats and each worker's state, heartbeat and links, `/net` shows each link's details, `/reset` starts a new conversation, `/quit` stops the server like Ctrl-C, and Ctrl-D closes only the prompt while the server keeps running. |
+| `--no-terminal-chat` | Do not open the `>` chat prompt in the launch terminal when the model becomes ready. It is skipped automatically when input is not a terminal. After each answer a line shows time to first token, tokens and decode rate (tokens/s after the first token), and the route with WebRTC link state. `/stats` shows the session's tokens, speeds, chats and each worker's state, heartbeat and links, `/net` shows each link's details, `/new` starts a new conversation and `/quit` stops the server. Ctrl-C interrupts an active reply or stops the server at the prompt. Ctrl-D closes only the prompt. See [terminal commands](commands.md#startup-and-terminal-chat). |
 | `--open-status` | Show the session page's status, workers and statistics (`/` and `GET /v1/status`) without a key. By default they need the owner or contributor key, which the printed links carry. |
 | `--config FILE` | Read defaults from a TOML file; default `WORKSPACE/ygaraty.toml` when `--workspace` is given, else `./ygaraty.toml`. Flags override it. See [saved settings](commands.md#save-settings-and-restart). |
 | `--save-config` | Write these settings to `WORKSPACE/ygaraty.toml`, so `ygaraty launch --workspace WORKSPACE` repeats them. |
@@ -57,13 +57,11 @@ until the backend reports readiness again.
 | `--request-log` | Also print HTTP requests and contributor session events. By default the terminal shows the contributor link and one live row per worker until the model is ready; events always go to `state/<session>/session.log`. |
 | `--serve-weights` | Public bundles only. Download all weights to this machine and serve them to contributors. By default the server fetches only metadata (about 26 MB) and each contributor's browser downloads its weights directly from public storage, verifying every piece's SHA-256. |
 
-Public models run on 1–4 workers. The default is 16,384 context tokens and answers of
-up to 4,096 tokens. See [memory per worker](public-bundles.md).
-
-Optional `--checkpoint` preparation has separate profiles: S5-Nano uses two
-16-layer stages, Qwen uses four eight-layer stages, and Qwen3-Coder-30B uses one
-48-layer stage. Custom names inspect checkpoint geometry. Use explicit `--splits`
-and `--memory-gb` when preparing a different layout.
+Model aliases download their GGUF weights from Hugging Face. Preparation uses
+the requested worker count and context, with memory estimates calculated from
+the selected weights. Use explicit `--splits` for a custom layer placement.
+The default preparation uses a 4,096-token context and a 128-token reply budget;
+set `--context` and `--generate` to configure them.
 
 Generation is currently greedy (`temperature=0`, one completion). Sampling,
 tools, images, embeddings and the Responses API are not implemented. Per-request

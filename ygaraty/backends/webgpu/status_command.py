@@ -83,7 +83,10 @@ def fetch_status(url, key=None, insecure=False, opener=urlopen):
             ) from None
         raise ValueError(f"HTTP {error.code} from {url}") from None
     except URLError as error:
-        raise ValueError(f"Server not reachable: {error.reason}") from None
+        raise ValueError(
+            f"Server not reachable: {error.reason}. Check the URL and port, "
+            "or run 'ygaraty ps' to find background sessions."
+        ) from None
 
 
 def run(args, opener=urlopen):

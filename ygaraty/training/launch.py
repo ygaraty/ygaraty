@@ -78,7 +78,7 @@ async def serve(session, host, port, share, open_browser):
             await serving
 
 
-def main(argv=None):
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--dataset", choices=tuple(SOURCES), default="fashion-mnist"
@@ -124,6 +124,11 @@ def main(argv=None):
         help="Generate a public HTTPS link using cloudflared",
     )
     parser.add_argument("--open-browser", action="store_true")
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
     args = parser.parse_args(argv)
     try:
         if not 1 <= args.port <= 65535:

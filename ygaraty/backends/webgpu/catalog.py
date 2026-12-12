@@ -1,228 +1,132 @@
-"""`ygaraty models list`: the models this release supports, from models.toml.
-
-Supported means a published prepared bundle (launch downloads it with
---model NAME --num-workers N) plus a model profile with its validation
-evidence. Experimental profiles run only from a local checkpoint.
-"""
+"""Model aliases and their Hugging Face sources, from models.toml."""
 
 import json
 import sys
 
-from .bootstrap import PROFILES
-from .downloads import PUBLIC_PRESETS
 from .model_registry import load as load_registry
 
 
 def catalog(include_experimental=False):
-    reg = load_registry()
     rows = []
-    for name, profile in PROFILES.items():
-        workers = sorted(w for (model, w) in PUBLIC_PRESETS if model == name)
-        rec = reg.models.get(name)
-        hf = rec.hf if rec else None
-        supported = bool(workers or hf is not None)
-        if not supported and not include_experimental:
+    for name, record in load_registry().models.items():
+        hf = record.hf
+        if hf is None and not include_experimental:
             continue
-        rows.append(
-            dict(
-                model=name,
-                family=profile.family,
-                layers=profile.layers,
-                support="supported" if supported else "experimental",
-                public_bundle_workers=workers,
-                hf_repo=hf.repo if hf else None,
-                hf_quant=hf.quant if hf else None,
-                default_splits=list(profile.splits),
-                context_tokens=PUBLIC_PRESETS[(name, workers[0])].context
-                if workers
-                else None,
-                output_tokens=PUBLIC_PRESETS[(name, workers[0])].output
-                if workers
-                else None,
-                validation=profile.validation,
-                evidence=profile.evidence,
-            )
-        )
+        rows.append(dict(
+            model=name, family=record.family, layers=record.layers,
+            support="supported" if hf else "experimental",
+            hf_repo=hf.repo if hf else None,
+            hf_quant=hf.quant if hf else None,
+            default_splits=list(record.splits),
+            validation=record.validation, evidence=record.evidence,
+        ))
     return rows
 
 
-def _workers(values, hf_repo=None, hf_quant=None):
-    hf_tag = f"HF ({hf_quant})" if hf_quant else ("HF" if hf_repo else None)
-    if not values:
-        return hf_tag or "local checkpoint only"
-    if values == list(range(values[0], values[-1] + 1)) and len(values) > 1:
-        base = f"{values[0]}–{values[-1]} workers"
-    else:
-        base = ", ".join(map(str, values)) + " workers"
-    return f"{base} · {hf_tag}" if hf_tag else base
+def estimate(record, ram, context=None, slots=1):
+    """Single worker planning estimate, independent of free GPU memory."""
+    hf = record.hf
+    context = context or (32768 if record.family == "qwen4" else 4096)
+    size = hf.download_bytes if hf else None
+    state = required = None
+    fit = "unknown"
+    if size and hf.state_16k_kib:
+        # Linear approximation. Recurrent state and scratch vary by backend.
+        state = (hf.state_16k_kib * 1024 * context * slots + 16383) // 16384
+        reserve = max(512 << 20, size // 10)
+        required = max(record.memory_gb << 30, size + reserve) + state
+        if ram:
+            fraction = required / (ram * (1 << 30))
+            fit = "fits" if fraction <= 0.75 else "tight" if fraction <= 1 else "over"
+    return dict(download_bytes=size, context=context, slots=slots,
+                state_bytes=state, estimated_ram_bytes=required,
+                system_ram_gib=ram, ram_fit=fit)
+
+
+def recommendations(rows, ram):
+    """Prefer the largest supported default that leaves 25% of RAM free."""
+    records = load_registry().models
+    for row in rows:
+        row.update(estimate(records[row["model"]], ram))
+    candidates = [row for row in rows if row["ram_fit"] == "fits"]
+    best = max(candidates, key=lambda row: row["download_bytes"], default=None)
+    for row in rows:
+        row["recommended_by_ram"] = row is best
+    return best
+
+
+def _size(value, unit):
+    if value is None:
+        return "?"
+    return f"{value / (1e9 if unit == 'GB' else 2**30):.2f} {unit}"
 
 
 def show(include_experimental=False, as_json=False, out=None):
+    from .diagnostics import _system_ram_gib
+    from ..native.native_build import detect_backend
+
     out = out or sys.stdout
     rows = catalog(include_experimental)
+    ram = _system_ram_gib()
+    best = recommendations(rows, ram)
     if as_json:
         print(json.dumps(rows, indent=2), file=out)
         return 0
-    header = ("MODEL", "FAMILY", "LAYERS", "SOURCE / BUNDLE", "STATUS")
-    table = [
-        (
-            r["model"],
-            r["family"],
-            str(r["layers"]),
-            _workers(r["public_bundle_workers"], r.get("hf_repo"), r.get("hf_quant")),
-            r["support"],
-        )
-        for r in rows
-    ]
-    widths = [max(len(row[i]) for row in [header, *table]) for i in range(5)]
-
-    def line(cells):
-        return (
-            "  "
-            + "  ".join(c.ljust(w) for c, w in zip(cells, widths)).rstrip()
-        )
-
-    print("Supported models", file=out)
-    print("", file=out)
-    print(line(header), file=out)
-    for row, data in zip(table, rows):
-        print(line(row), file=out)
-        print("    " + data["validation"], file=out)
-    print("", file=out)
-    print(
-        "Start one: ygaraty launch --model MODEL --num-workers N",
-        file=out,
-    )
-    if not include_experimental:
-        print(
-            "Experimental models (local checkpoints only): "
-            "ygaraty models list --all",
-            file=out,
-        )
+    memory = f"{ram:.1f} GiB RAM" if ram else "RAM unknown"
+    print(f"Models from Hugging Face · {detect_backend()} · {memory}\n", file=out)
+    table = [("MODEL", "QUANT", "DOWNLOAD", "EST. RAM", "RAM FIT")]
+    for row in rows:
+        name = row["model"]
+        if row["support"] == "experimental":
+            name += " (experimental)"
+        table.append((name, row["hf_quant"] or "local",
+                      _size(row["download_bytes"], "GB"),
+                      _size(row["estimated_ram_bytes"], "GiB"), row["ram_fit"]))
+    widths = [max(map(len, col)) for col in zip(*table)]
+    for name, quant, size, memory, fit in table:
+        print(f"  {name:<{widths[0]}}  {quant:<{widths[1]}}  "
+              f"{size:>{widths[2]}}  {memory:>{widths[3]}}  {fit}", file=out)
+    print("\nOne worker at default context. GPU memory and free RAM may vary.", file=out)
+    if best:
+        print(f"Suggested by RAM: ygaraty run {best['model']}", file=out)
+    elif ram:
+        print("No model leaves 25% RAM free. Consider sharing across workers.", file=out)
+    else:
+        print("Check memory and GPU support with ygaraty doctor.", file=out)
+    print("\nDetails: ygaraty models info MODEL   Cached: ygaraty ls", file=out)
+    print("Share:   ygaraty launch --model qwen3.5-0.8b --workers 2 --lan", file=out)
     return 0
 
 
-def model_info(name, context=None, slots=1, opener=None):
-    """Per worker count: GPU memory and download per worker, from the public
-    manifests (metadata only; no weights are downloaded)."""
-    from ..native.qwen35_context import VERIFIED, WINDOW, extended_manifest
-    from .configuration import json_object
-    from .downloads import MANIFEST_LIMIT, open_public
-    from .memory import estimate_memory
+def unknown_model(name):
+    from ygaraty.cli import suggestion
 
-    reg = load_registry()
-    rec = reg.models.get(name)
-    hf = rec.hf if rec else None
-    profile = PROFILES.get(name)
-    workers = sorted(w for (model, w) in PUBLIC_PRESETS if model == name)
-    if profile is None or (not workers and hf is None):
-        names = ", ".join(row["model"] for row in catalog())
-        raise ValueError(
-            f"Unknown or unsupported model {name!r}. Supported models: {names}"
-        )
-    if not workers and hf is not None:
-        ctx = context or 32768
-        mem_bytes = int(rec.memory_gb * 1_000_000_000)
-        splits = list(profile.splits)
-        configs = [
-            dict(
-                workers=1,
-                context_tokens=ctx,
-                slots=slots,
-                max_output_tokens=4096,
-                download_bytes=mem_bytes,
-                per_worker=[
-                    dict(
-                        worker=1,
-                        layers=[0, profile.layers],
-                        weights_bytes=mem_bytes,
-                        recommended_gpu_bytes=mem_bytes,
-                    )
-                ],
-            )
-        ]
-        if len(splits) > 2:
-            n_split = len(splits) - 1
-            per_w = []
-            for idx in range(n_split):
-                first_l, last_l = splits[idx], splits[idx + 1]
-                frac = (last_l - first_l) / max(profile.layers, 1)
-                w_bytes = int(mem_bytes * frac)
-                per_w.append(
-                    dict(
-                        worker=idx + 1,
-                        layers=[first_l, last_l],
-                        weights_bytes=w_bytes,
-                        recommended_gpu_bytes=int(w_bytes * 1.15),
-                    )
-                )
-            configs.append(
-                dict(
-                    workers=n_split,
-                    context_tokens=ctx,
-                    slots=slots,
-                    max_output_tokens=4096,
-                    download_bytes=mem_bytes,
-                    per_worker=per_w,
-                )
-            )
-        return dict(
-            model=name,
-            family=profile.family,
-            layers=profile.layers,
-            hf_repo=hf.repo,
-            hf_quant=hf.quant,
-            validation=profile.validation,
-            evidence=profile.evidence,
-            configurations=configs,
-        )
-    extended = name in VERIFIED and context is not None and context > PUBLIC_PRESETS[(name, 1)].context
-    if extended:
-        if slots != 1 or context > WINDOW:
-            raise ValueError(f"{name} supports up to {WINDOW} tokens on one Metal worker with one chat slot")
-        workers = [1]
-    opener = opener or open_public
-    rows = []
-    for count in workers:
-        preset = PUBLIC_PRESETS[(name, count)]
-        with opener(preset.url) as response:
-            raw = response.read(MANIFEST_LIMIT + 1)
-        if len(raw) > MANIFEST_LIMIT:
-            raise ValueError("Bundle manifest exceeds 16 MiB")
-        data = json_object(raw)
-        if extended:
-            data = extended_manifest(data, name)
-        reports = estimate_memory(data, context or preset.context, slots)
-        pieces = {}
-        for tensor, item in data["files"].items():
-            # A piece shared by several tensors counts once.
-            pieces[item.get("path", tensor)] = item["length"]
-        rows.append(
-            dict(
-                workers=count,
-                context_tokens=reports[0]["context"],
-                slots=slots,
-                max_output_tokens=(data.get("options") or {}).get("generate"),
-                download_bytes=sum(pieces.values()),
-                per_worker=[
-                    dict(
-                        worker=r["worker"],
-                        layers=r["layers"],
-                        weights_bytes=r["weights"],
-                        recommended_gpu_bytes=r["recommended"],
-                    )
-                    for r in reports
-                ],
-            )
-        )
-    return dict(
-        model=name,
-        family=profile.family,
-        layers=profile.layers,
-        validation="32K retrieval and logit parity on one Apple M5 Metal contributor" if extended else profile.validation,
-        evidence="research/qwen35-32k-metal.md" if extended else profile.evidence,
-        configurations=rows,
+    hint = suggestion(name, [row["model"] for row in catalog()])
+    return ValueError(
+        f"Unknown or unsupported model {name!r}.{hint} Run 'ygaraty models' to list names."
     )
+
+
+def model_info(name, context=None, slots=1, opener=None):
+    """Describe the HF source without downloading model weights."""
+    record = load_registry().models.get(name)
+    if record is None or record.hf is None:
+        raise unknown_model(name)
+    if context is not None and context < 1:
+        raise ValueError("Context must be positive")
+    if not 1 <= slots <= 16:
+        raise ValueError("Slots must be between 1 and 16")
+    if record.family == "qwen4" and (
+        slots not in (1, 2, 4) or context is not None and not 2048 <= context <= 131072
+    ):
+        raise ValueError("Qwen4 needs 2048–131072 context tokens and 1, 2 or 4 slots")
+    from .diagnostics import _system_ram_gib
+
+    return dict(model=name, family=record.family, layers=record.layers,
+                **estimate(record, _system_ram_gib(), context, slots),
+                hf_repo=record.hf.repo, hf_quant=record.hf.quant,
+                validation=record.validation, evidence=record.evidence,
+                configurations=[])
 
 
 def show_info(args, out=None, opener=None):
@@ -231,82 +135,37 @@ def show_info(args, out=None, opener=None):
     if args.json:
         print(json.dumps(info, indent=2), file=out)
         return 0
-
-    def gb(value):
-        return f"{value / 1e9:.2f} GB"
-
-    print(
-        f"{info['model']}  ({info['family']}, {info['layers']} layers)",
-        file=out,
-    )
-    if info.get("hf_repo"):
-        q = f":{info['hf_quant']}" if info.get("hf_quant") else ""
-        print(f"  Hugging Face GGUF: {info['hf_repo']}{q}", file=out)
+    print(f"{info['model']} ({info['family']}, {info['layers']} layers)", file=out)
+    quant = f":{info['hf_quant']}" if info['hf_quant'] else ""
+    print(f"  Hugging Face GGUF: {info['hf_repo']}{quant}", file=out)
     print(f"  {info['validation']}", file=out)
-    for row in info["configurations"]:
-        print("", file=out)
-        print(
-            f"  {row['workers']} worker"
-            + ("s" if row["workers"] != 1 else "")
-            + f" · {row['context_tokens']:,}-token context · "
-            f"{row['slots']} chat"
-            + ("s" if row["slots"] != 1 else "")
-            + f" · up to {row['max_output_tokens']} output tokens · "
-            f"{gb(row['download_bytes'])} of weights in all",
-            file=out,
-        )
-        for worker in row["per_worker"]:
-            first, last = worker["layers"]
-            print(
-                f"    worker {worker['worker']}: layers {first}–{last - 1}, "
-                f"{gb(worker['weights_bytes'])} download, "
-                f"{gb(worker['recommended_gpu_bytes'])} free GPU memory",
-                file=out,
-            )
-    print("", file=out)
-    if info.get("hf_repo"):
-        print(
-            f"Start locally: ygaraty run {info['model']} --open-chat",
-            file=out,
-        )
+    print(f"  GGUF download: {_size(info['download_bytes'], 'GB')}", file=out)
+    print(f"  One worker · {info['context']:,} tokens · {info['slots']} slot(s)", file=out)
+    print(f"  Estimated RAM: {_size(info['estimated_ram_bytes'], 'GiB')} "
+          f"({info['ram_fit']}) · includes {_size(info['state_bytes'], 'GiB')} state", file=out)
+    print("  RAM estimate only. Check available GPU memory before launching.", file=out)
+    flags = f" --context {args.context}" if args.context else ""
+    if args.slots != 1:
+        flags += f" --slots {args.slots}"
+    if info["ram_fit"] == "over":
+        print("\nAbove system RAM. Consider a smaller model or multiple workers.", file=out)
     else:
-        print(
-            f"Start: ygaraty launch --model {info['model']} --num-workers N",
-            file=out,
-        )
+        print(f"\nStart locally: ygaraty run {info['model']}{flags} --open-chat", file=out)
     return 0
 
 
 def add_parser(commands):
-    models = commands.add_parser(
-        "models", help="List supported models; show one model's needs"
-    )
+    models = commands.add_parser("models", help="Show download sizes and estimated RAM for one worker")
     operations = models.add_subparsers(dest="operation")
     listing = operations.add_parser("list", help="List supported models")
-    info = operations.add_parser(
-        "info",
-        help="GPU memory and download per worker for 1–4 workers "
-        "(reads the public manifests)",
-    )
-    info.add_argument("name", help="A model from 'ygaraty models list'")
-    info.add_argument(
-        "--context", type=int, help="Context tokens (default: the preset's)"
-    )
-    info.add_argument(
-        "--slots", type=int, default=1, help="Chats at a time, 1–16"
-    )
-    info.add_argument(
-        "--json", action="store_true", help="Machine-readable output"
-    )
+    info = operations.add_parser("info", help="Show model source, validation and estimated RAM for a context and slot count")
+    info.add_argument("name", help="A model from 'ygaraty models'")
+    info.add_argument("--context", type=int, help="Requested context tokens")
+    info.add_argument("--slots", type=int, default=1, help="Chats at a time, 1–16")
+    info.add_argument("--json", action="store_true", help="Machine-readable output")
     for parser in (models, listing):
-        parser.add_argument(
-            "--all",
-            action="store_true",
-            help="Include experimental models (local checkpoints only)",
-        )
-        parser.add_argument(
-            "--json", action="store_true", help="Machine-readable output"
-        )
+        parser.add_argument("--all", action="store_true", help="Include experimental models")
+        parser.add_argument("--json", action="store_true", help="Machine-readable output")
 
 
 def run(args):

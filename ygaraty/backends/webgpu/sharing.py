@@ -115,6 +115,7 @@ class PublicTunnel:
         try:
             self.process = await asyncio.create_subprocess_exec(
                 *command,
+                start_new_session=True,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,

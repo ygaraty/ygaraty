@@ -257,81 +257,22 @@ class LaunchTests(unittest.TestCase):
             ):
                 self.command(*conflict)
 
-    def test_spaces_presets_select_two_workers_and_conservative_defaults(self):
-        from ygaraty.backends.webgpu.downloads import PUBLIC_PRESETS
+    def test_hf_aliases_prepare_the_requested_worker_count(self):
+        for model in ("qwen3.5-0.8b", "s5-nano", "qwen3.5-9b", "qwen3.8-27b"):
+            for workers in range(1, 5):
+                self.prepared_bundle.write_text(json.dumps(bundle(workers)))
+                with self.subTest(model=model, workers=workers), patch(
+                    "ygaraty.backends.webgpu.checkpoints.source.resolve_model_source",
+                    return_value=SimpleNamespace(root=self.root / "input", gguf=self.root / "input/model.gguf", family="qwen35"),
+                ) as resolve:
+                    main(["launch", "--model", model, "--num-workers", str(workers),
+                          "--workspace", str(self.workspace), "--local"])
+                    self.assertEqual(resolve.call_args.args[0], model)
+                    self.assertEqual(self.serve.call_args.args[0].workers, workers)
 
-        for model, workers in (
-            (model, workers)
-            for model in (
-                "qwen3.5-0.8b",
-                "s5-nano",
-                "qwen3.5-9b",
-                "qwen3.8-27b",
-            )
-            for workers in range(1, 5)
-        ):
-            with (
-                self.subTest(model=model, workers=workers),
-                patch(
-                    "ygaraty.backends.webgpu.downloads.fetch_workspace_bundle",
-                    side_effect=lambda url, output, **kw: (
-                        kw["on_manifest"](
-                            bundle(workers, max_positions=16384)
-                        ),
-                        self.prepared_bundle,
-                    )[1],
-                ) as fetch,
-                patch("ygaraty.backends.webgpu.bundles.validate_bundle"),
-                patch.dict(
-                    "os.environ", {"YGARATY_WORKSPACE_ROOT": str(self.root)}
-                ),
-            ):
-                main(
-                    [
-                        "launch",
-                        "--num-workers",
-                        str(workers),
-                        "--model",
-                        model,
-                        "--contributors",
-                        str(workers),
-                        "--local",
-                    ]
-                )
-                self.assertEqual(
-                    fetch.call_args.args[0], PUBLIC_PRESETS[model, workers].url
-                )
-                self.assertIn(
-                    f"/{workers}-workers/bundle.json", fetch.call_args.args[0]
-                )
-                self.assertEqual(
-                    fetch.call_args.kwargs["contributors"], workers
-                )
-                # Contributors fetch weights from Spaces by default.
-                self.assertFalse(fetch.call_args.kwargs["weights"])
-                self.assertEqual(fetch.call_args.args[1].name, "remote-model")
-                served = self.serve.call_args.args[0]
-                from ygaraty.backends.webgpu.memory import estimate_memory
-
-                largest = max(
-                    report["recommended"]
-                    for report in estimate_memory(
-                        bundle(workers, max_positions=16384), 16384, 1
-                    )
-                )
-                self.assertEqual(
-                    (served.memory_gb, served.context, served.slots),
-                    (math.ceil(largest / 1024**3), 16384, 1),
-                )
-                self.assertEqual(
-                    served.keys,
-                    self.root / model / f"{workers}-workers" / "keys",
-                )
-        self.prepare.assert_not_called()
-
-    def test_preset_cannot_silently_select_the_wrong_worker_count(self):
+    def test_invalid_worker_count_fails_before_download(self):
         with (
-            patch("ygaraty.backends.webgpu.downloads.fetch_workspace_bundle") as fetch,
+            patch("ygaraty.backends.webgpu.checkpoints.source.resolve_model_source") as fetch,
             contextlib.redirect_stderr(io.StringIO()),
             self.assertRaises(SystemExit),
         ):
@@ -343,7 +284,7 @@ class LaunchTests(unittest.TestCase):
                     "--model",
                     "s5-nano",
                     "--contributors",
-                    "5",
+                    "27",
                     "--local",
                 ]
             )

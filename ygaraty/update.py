@@ -97,10 +97,15 @@ def update(root, ref="main", run=subprocess.run):
     print("Restart your server with the same workspace, then reconnect contributors.")
 
 
-def main(argv=None):
+def build_parser():
     parser = argparse.ArgumentParser(description="Update Ygaraty; preserve model and session files. Stop running servers first.")
     parser.add_argument("--ref", default="main", help="Public Git branch, tag or commit (default: main)")
     parser.add_argument("--install-dir", type=Path, help="Installer directory (normally detected automatically)")
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
     args = parser.parse_args(argv)
     try:
         update(args.install_dir or installation_root(), args.ref)

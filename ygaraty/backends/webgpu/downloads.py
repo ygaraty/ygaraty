@@ -6,7 +6,6 @@ import json
 import re
 import shutil
 import tempfile
-from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
@@ -17,34 +16,6 @@ from .bundle_validation import remote_base, validate_bundle
 from .configuration import json_object
 
 
-@dataclass(frozen=True, slots=True)
-class PublicPreset:
-    url: str
-    contributors: int
-    context: int
-    output: int
-
-
-def _presets():
-    from .model_registry import load
-
-    registry = load()
-    return {
-        (name, workers): PublicPreset(
-            registry.bundle_url(name, workers),
-            workers,
-            record.public.context,
-            record.public.output,
-        )
-        for name, record in registry.models.items()
-        if record.public is not None
-        for workers in record.public.workers
-    }
-
-
-# Read from the committed models.toml (see model_registry).
-PUBLIC_PRESETS = _presets()
-PUBLIC_BUNDLES = {key: preset.url for key, preset in PUBLIC_PRESETS.items()}
 MANIFEST_LIMIT = 16 << 20
 METADATA_LIMIT = 64 << 20
 TOTAL_LIMIT = 64 << 30

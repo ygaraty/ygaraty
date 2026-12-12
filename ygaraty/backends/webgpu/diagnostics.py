@@ -20,7 +20,7 @@ def _system_ram_gib() -> float | None:
     sysname = platform.system()
     if sysname == "Darwin":
         try:
-            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True).strip()
+            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, stderr=subprocess.DEVNULL).strip()
             return int(out) / (1024**3)
         except Exception:
             return None
@@ -78,19 +78,9 @@ def collect_doctor_report() -> dict:
         if cache_root.is_dir()
         else []
     )
-    if ram_gib is None:
-        rec_quant = "IQ2_S"
-        rec_workers = 1
-    elif ram_gib >= 32:
-        rec_quant = "Q4_K_M"
-        rec_workers = 1
-    elif ram_gib >= 16:
-        rec_quant = "IQ2_S"
-        rec_workers = 1
-    else:
-        rec_quant = "IQ2_S"
-        rec_workers = 2
+    from .catalog import catalog, recommendations
 
+    best = recommendations(catalog(), ram_gib)
     return dict(
         os=sysname,
         arch=arch,
@@ -100,8 +90,9 @@ def collect_doctor_report() -> dict:
         metal_toolchain=metal_ok,
         vulkan_toolchain=vulkan_ok,
         recommended_backend=backend,
-        recommended_quant=rec_quant,
-        recommended_workers=rec_workers,
+        recommended_model=best["model"] if best else None,
+        recommended_quant=best["hf_quant"] if best else None,
+        recommended_workers=1 if best else None,
         native_cache=str(cache_root),
         cached_stages=cached_libs,
     )
@@ -122,10 +113,10 @@ def run_doctor(args) -> int:
     elif report["os"] == "Linux":
         print(f"  Vulkan:   {'ready (glslc + gcc + libvulkan)' if report['vulkan_toolchain'] else 'incomplete (need glslc, gcc, libvulkan)'}")
     print(f"  Backend:  {report['recommended_backend']} (cached: {', '.join(report['cached_stages']) or 'none yet'})")
-    print(
-        f"  Suggest:  ygaraty run unsloth/Qwen4-35B-A3B-GGUF:{report['recommended_quant']}"
-        + (f" --workers {report['recommended_workers']}" if report["recommended_workers"] > 1 else "")
-    )
+    if report["recommended_model"]:
+        print(f"  By RAM:   ygaraty run {report['recommended_model']}")
+    else:
+        print("  Check RAM requirements with ygaraty models before choosing workers.")
     return 0
 
 
@@ -135,7 +126,9 @@ def run_bench(args) -> int:
 
     layout = resolve_model_source(args.model, quant=getattr(args, "quant", None))
     if layout is None:
-        raise ValueError(f"Could not resolve local or HF GGUF for {args.model!r}")
+        from .catalog import unknown_model
+
+        raise unknown_model(args.model)
     artifact = native_build.ensure_native_stage(getattr(args, "backend", "auto"))
     if artifact is None:
         raise ValueError("ygaraty bench requires Native Metal (macOS arm64) or Native Vulkan (Linux)")
