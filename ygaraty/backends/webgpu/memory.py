@@ -167,7 +167,8 @@ def report_memory(
     if memory_gb is not None and memory_gb < required:
         raise ValueError(
             "--memory-gb is below the calculated recommendation "
-            f"({required} GiB)"
+            f"({required} GiB). Reduce --context or --slots, or use "
+            f"--memory-gb {required} if the worker has enough memory."
         )
     if reports_out is not None:
         reports_out[:] = reports

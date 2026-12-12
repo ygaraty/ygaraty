@@ -146,13 +146,18 @@ def open_session(url, key=None, app=None, probe=True):
     return Path(name)
 
 
-def main(argv=None):
+def build_parser():
     parser = argparse.ArgumentParser(prog="ygaraty toba", description="Open Tobá attached to a running Ygaraty session.")
     parser.add_argument("--workspace", type=Path, help="Workspace from launch/serve; otherwise current directory, then latest announced session")
     parser.add_argument("--url", help="Explicit server or /v1 URL (requires --key-file, --workspace, or --no-auth)")
     parser.add_argument("--key-file", type=Path, help="Owner key file; never pass the key itself")
     parser.add_argument("--no-auth", action="store_true", help="Connect to a loopback --no-auth session without an owner key")
     parser.add_argument("--app", type=Path, help="Path to Toba.app")
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
     args = parser.parse_args(argv)
     try:
         url, key = resolve_session(args.workspace, args.url, args.key_file, no_auth=args.no_auth)

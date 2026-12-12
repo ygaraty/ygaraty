@@ -12,6 +12,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..progress import stage
+
 NATIVE_DIR = Path(__file__).resolve().parent
 
 METAL_SOURCES = (
@@ -148,14 +150,11 @@ def ensure_native_stage(
         root = (cache_root or default_cache_root()) / f"metal-{digest}"
         lib = root / "libqwen4_metal_stage.dylib"
         if lib.is_file():
+            stage("Engine", "Reusing cached Metal library", quiet=quiet)
             return NativeStageArtifact("metal", lib, NATIVE_DIR)
         root.parent.mkdir(parents=True, exist_ok=True)
         if not quiet:
-            print(
-                f"Building native Metal stage ({digest}) -> {root} ...",
-                file=sys.stderr,
-                flush=True,
-            )
+            stage("Engine", "Compiling native Metal library")
         tmp = Path(tempfile.mkdtemp(prefix="yg-metal-build-", dir=root.parent))
         try:
             subprocess.run(
@@ -194,14 +193,11 @@ def ensure_native_stage(
         lib = root / "libqwen4_vulkan_stage.so"
         spv = root / "spv"
         if lib.is_file() and spv.is_dir():
+            stage("Engine", "Reusing cached Vulkan library", quiet=quiet)
             return NativeStageArtifact("vulkan", lib, spv)
         root.parent.mkdir(parents=True, exist_ok=True)
         if not quiet:
-            print(
-                f"Building native Vulkan stage ({digest}) -> {root} ...",
-                file=sys.stderr,
-                flush=True,
-            )
+            stage("Engine", "Compiling native Vulkan library")
         tmp = Path(tempfile.mkdtemp(prefix="yg-vulkan-build-", dir=root.parent))
         try:
             subprocess.run(
@@ -241,6 +237,7 @@ def ensure_qwen4_worker_binary(
     out_dir = base / f"qwen4-worker-{platform.system().lower()}-{platform.machine()}-{digest}"
     binary = out_dir / "ygaraty-qwen4-worker"
     if binary.is_file():
+        stage("Worker", "Reusing cached contributor", quiet=quiet)
         return binary
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     if not quiet:

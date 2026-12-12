@@ -1,5 +1,6 @@
 """User-facing setup, links and readiness for a single public model server."""
 
+import argparse
 import asyncio
 import os
 import re
@@ -11,6 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
+from ..progress import stage
 from .bootstrap import PROFILES, Bootstrap, ModelProfile
 
 
@@ -130,7 +132,7 @@ async def announce(session, args):
     workers = Workers(required)
     if not live:
         workers.style.tty = False
-    started = time.monotonic()
+    started = getattr(args, "startup_started", time.monotonic())
     previous, chat, quitting = None, None, False
     try:
         while True:
@@ -301,6 +303,11 @@ def configure_prepared_memory(
 
 def add_common_arguments(parser):
     """Options launch and serve share beyond the network ones."""
+    parser = parser.add_argument_group("Status and configuration")
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help="Preview memory, storage, downloads and workers offline without starting",
+    )
     parser.add_argument(
         "--open-status",
         action="store_true",
@@ -326,8 +333,13 @@ def _add_launch_arguments(parser):
     parser.add_argument("--toba", action="store_true", help="Open the macOS Tobá app attached to this session")
     from .networking import add_network_arguments
 
-    add_network_arguments(parser)
-    source = parser.add_mutually_exclusive_group()
+    model = parser.add_argument_group("Model and weights")
+    workers = parser.add_argument_group("Workers and memory")
+    generation = parser.add_argument_group("Generation")
+    network = parser.add_argument_group("Network and sharing")
+    session = parser.add_argument_group("Chat and session")
+    add_network_arguments(network)
+    source = model.add_mutually_exclusive_group()
     source.add_argument(
         "--checkpoint",
         type=Path,
@@ -338,40 +350,41 @@ def _add_launch_arguments(parser):
     )
     source.add_argument(
         "--bundle-url",
-        help="Public HTTPS prepared bundle; model preset used by default",
+        help="Explicit HTTPS prepared bundle; model aliases use Hugging Face",
     )
-    parser.add_argument(
+    session.add_argument(
         "--workspace",
         type=Path,
         help="Cache and keys (default: runs/MODEL/N-workers)",
     )
-    parser.add_argument(
+    model.add_argument(
         "model_pos",
+        metavar="MODEL",
         nargs="?",
         help="Model: HF repo (org/repo[:QUANT]), local folder/.gguf, or registry alias",
     )
-    parser.add_argument(
+    model.add_argument(
         "--model",
         "--model-id",
         help="Model: HF repo, local path, or name from 'ygaraty models list'",
     )
-    parser.add_argument(
+    model.add_argument(
         "--quant",
         help="Quantization selector for HF repos or multi-quant folders (e.g. IQ2_S, Q4_K_M)",
     )
-    parser.add_argument(
+    workers.add_argument(
         "--backend",
         choices=("auto", "metal", "vulkan", "webgpu"),
         default="auto",
         help="Compute backend for local/native workers (default: auto)",
     )
-    parser.add_argument(
+    model.add_argument(
         "--gguf",
         default="model.gguf",
         help="Checkpoint filename (first shard for split GGUF)",
     )
-    parser.add_argument("--splits", help="Layer boundaries, e.g. 0,8,16,24,32")
-    parser.add_argument(
+    workers.add_argument("--splits", help="Layer boundaries, e.g. 0,8,16,24,32")
+    workers.add_argument(
         "--num-workers",
         "--workers",
         "--contributors",
@@ -379,41 +392,41 @@ def _add_launch_arguments(parser):
         type=int,
         help="GPU worker count (default: 1 for 'run', 2 for Qwen4 'launch')",
     )
-    parser.add_argument(
+    workers.add_argument(
         "--context", type=int,
         help="Total prompt and reply tokens. Checkpoint default: 4096. "
              "Verified one-worker Metal presets support 32768."
     )
-    parser.add_argument(
+    generation.add_argument(
         "--max-tokens",
         "--generate",
         dest="generate",
         type=int,
         help="Maximum output tokens per reply",
     )
-    parser.add_argument(
+    workers.add_argument(
         "--memory-gb",
         type=int,
         help="Optional GPU memory cap in GiB; must cover the recommendation",
     )
-    parser.add_argument(
+    workers.add_argument(
         "--slots",
         type=int,
         default=1,
         help="Concurrent conversation slots, 1–16",
     )
-    parser.add_argument(
+    generation.add_argument(
         "--warmup",
         action="store_true",
         help="Run a short warmup pass after workers join so shaders and caches are hot before the first chat",
     )
-    parser.add_argument(
+    generation.add_argument(
         "--speculative",
         choices=("auto", "off", "mtp", "dflash"),
         default="auto",
         help="Speculative decoding mode (default: auto)",
     )
-    parser.add_argument(
+    generation.add_argument(
         "--draft-tokens",
         "--mtp-drafts",
         dest="mtp_drafts",
@@ -422,24 +435,24 @@ def _add_launch_arguments(parser):
         default=1,
         help="Speculative draft tokens per step (MTP 1-2 or DFlash2 1-7; 0 disables, default 1)",
     )
-    parser.add_argument(
+    generation.add_argument(
         "--drafter",
         type=Path,
         help="Optional local drafter path (DFlash2 directory or MTP GGUF)",
     )
-    parser.add_argument(
+    workers.add_argument(
         "--local-worker",
         action="store_true",
         help="Automatically start a local native GPU worker alongside the server",
     )
-    parser.add_argument(
+    network.add_argument(
         "--host",
         default="127.0.0.1",
         help="Local bind address (public sharing works on loopback)",
     )
-    parser.add_argument("--port", type=int, default=8765)
+    network.add_argument("--port", type=int, default=8765)
     # Local by default; --lan for this network, --public for the internet.
-    sharing = parser.add_mutually_exclusive_group()
+    sharing = network.add_mutually_exclusive_group()
     sharing.add_argument(
         "--lan",
         nargs="?",
@@ -464,53 +477,52 @@ def _add_launch_arguments(parser):
         "--public-url",
         help="Use your own HTTPS origin instead of an automatic tunnel",
     )
-    parser.add_argument(
+    session.add_argument(
         "--open-chat",
         action="store_true",
         help="Open private chat in this machine's browser",
     )
-    parser.add_argument(
+    session.add_argument(
         "--prepare-only",
         action="store_true",
         help="Prepare model and keys without starting",
     )
-    parser.add_argument(
+    session.add_argument(
         "--no-terminal-chat",
         action="store_true",
         help="Do not open a chat prompt in this terminal once the model "
         "is ready",
     )
     add_common_arguments(parser)
-    parser.add_argument(
+    session.add_argument(
         "--json",
         action="store_true",
-        help="With --prepare-only: print the prepared workspace, bundle, "
-        "keys and links as JSON",
+        help="Print --dry-run or --prepare-only results as JSON",
     )
-    parser.add_argument(
+    session.add_argument(
         "--no-status-bar",
         action="store_true",
         help="Do not pin a session status line to the top of the terminal "
         "chat (also YGARATY_NO_STATUS_BAR=1)",
     )
-    parser.add_argument(
+    session.add_argument(
         "--request-log",
         action="store_true",
         help="Print HTTP requests and contributor session events "
         "(default: only links and worker loading progress)",
     )
-    parser.add_argument(
+    network.add_argument(
         "--serve-weights",
         action="store_true",
         help="Download public weights here and serve them to contributors "
         "(default: contributors download directly from public storage)",
     )
-    parser.add_argument(
+    network.add_argument(
         "--no-auth",
         action="store_true",
         help="Allow unauthenticated local API/chat access on loopback (127.0.0.1/localhost only)",
     )
-    parser.add_argument(
+    session.add_argument(
         "--bg",
         "--daemon",
         dest="bg",
@@ -521,7 +533,9 @@ def _add_launch_arguments(parser):
 
 def add_parser(commands):
     parser = commands.add_parser(
-        "launch", help="Set up a server, share a link and chat"
+        "launch", help="Set up a server, share a link and chat",
+        usage="%(prog)s [MODEL] [--num-workers N] [options]",
+        description="Example: ygaraty launch s5-nano --num-workers 2 --lan",
     )
     _add_launch_arguments(parser)
     return parser
@@ -531,6 +545,12 @@ def add_run_parser(commands):
     """Single-command local run: 1 worker + auto-spawned native GPU worker."""
     sub = commands.add_parser(
         "run",
+        usage="%(prog)s [MODEL] [options]",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Omit MODEL to choose interactively. Use --dry-run to preview resources.\n\n"
+                    "Examples\n  ygaraty run s5-nano\n"
+                    "  ygaraty run s5-nano --open-chat\n"
+                    "  ygaraty run ./model.gguf --bg",
         help="Run a model locally in one command (HF repo, local folder, or alias)",
     )
     _add_launch_arguments(sub)
@@ -544,6 +564,8 @@ def require_model_and_workers(args, workers_dest):
     if not (args.model or "").strip():
         from .catalog import catalog
 
+        if getattr(args, "command", None) == "run":
+            raise ValueError("Choose a model with 'ygaraty models' or try 'ygaraty run s5-nano'.")
         names = ", ".join(row["model"] for row in catalog())
         raise ValueError(
             "--model is required. Supported models: "
@@ -553,7 +575,7 @@ def require_model_and_workers(args, workers_dest):
     if getattr(args, workers_dest) is None:
         raise ValueError(
             "--num-workers is required: how many GPU workers share the model "
-            "(public models: 1–4)"
+            "(for example, --num-workers 1)."
         )
 
 
@@ -572,9 +594,13 @@ def run(args):
     # and defaults: what --save-config writes.
     args.given = dict(vars(args))
     require_model_and_workers(args, "contributors")
+    if getattr(args, "dry_run", False):
+        from .preview import preview
+
+        return preview(args)
     if getattr(args, "json", False):
         if not args.prepare_only:
-            raise ValueError("--json needs --prepare-only")
+            raise ValueError("--json needs --prepare-only or --dry-run")
         # Progress lines go to stderr so stdout holds only the JSON.
         import contextlib
 
@@ -592,33 +618,47 @@ def _run(args, quiet_json=False):
     from .cli import ensure_keys, serve
     from .networking import resolve_network
 
+    args.startup_started = time.monotonic()
+    stage("Model", "Resolving weights", quiet=quiet_json)
+    if type(args.contributors) is not int or not 1 <= args.contributors <= 26:
+        raise ValueError("--num-workers must be between 1 and 26")
+
     if args.model.lower() in {"qwen4", "qwen4-35b-a3b"} and not (args.bundle or args.bundle_url):
         from ..native.qwen4_launch import run
         return run(args)
 
+    metadata_repo = None
     if not (args.bundle or args.bundle_url) and args.checkpoint is None:
         from .checkpoints.source import parse_model_ref, resolve_model_source
-        from .downloads import PUBLIC_PRESETS
-
         ref = parse_model_ref(args.model, quant=getattr(args, "quant", None))
-        is_hf_only_alias = (
-            ref.kind == "registry"
-            and not any(m == ref.target for (m, _) in PUBLIC_PRESETS)
+        layout = resolve_model_source(
+            args.model, quant=getattr(args, "quant", None), quiet=quiet_json
         )
-        if ref.kind in ("local_file", "local_dir", "hf_repo") or is_hf_only_alias:
-            layout = resolve_model_source(
-                args.model,
-                quant=getattr(args, "quant", None),
-                quiet=quiet_json,
+        if layout is None:
+            from .catalog import unknown_model
+
+            raise unknown_model(args.model)
+        if layout.family == "qwen4":
+            from ..native.qwen4_launch import run as run_qwen4
+
+            return run_qwen4(args, resolved=layout)
+
+        from .model_registry import load
+
+        records = load().models
+        record = None
+        if ref.kind == "registry":
+            record = records.get(ref.target.lower())
+        elif ref.kind == "hf_repo":
+            record = next(
+                (r for r in records.values() if r.hf and r.hf.repo == ref.target),
+                None,
             )
-            if layout is not None:
-                if layout.family == "qwen4":
-                    from ..native.qwen4_launch import run as run_qwen4
-                    return run_qwen4(args, resolved=layout)
-                args.checkpoint = layout.root
-                args.gguf = layout.gguf.name
-                if not is_hf_only_alias:
-                    args.model = layout.gguf.stem
+        if record and record.hf:
+            metadata_repo = record.hf.metadata_repo
+        args.checkpoint = layout.gguf.parent
+        args.gguf = layout.gguf.name
+        args.model = record.model_id if record else layout.gguf.stem
 
     route, turn_config = resolve_network(
         args,
@@ -634,8 +674,6 @@ def _run(args, quiet_json=False):
         raise ValueError("--context must be positive")
     contributors = args.contributors
     memory_reports = []  # the estimate per worker, for the launch screen
-    if type(contributors) is not int or not 1 <= contributors <= 26:
-        raise ValueError("--num-workers must be between 1 and 26")
     if args.workspace is None:
         name = (
             re.sub(r"[^A-Za-z0-9_.-]", "_", args.model).strip(".") or "model"
@@ -671,7 +709,7 @@ def _run(args, quiet_json=False):
         PublicTunnel(
             args.host, args.port, args.workspace / ".tunnel"
         ).command()
-    downloaded = args.bundle_url or (not args.bundle and not args.checkpoint)
+    downloaded = bool(args.bundle_url)
     if downloaded:
         args.bundle = fetch_public_bundle(args, contributors, memory_reports)
     if args.bundle:
@@ -680,6 +718,7 @@ def _run(args, quiet_json=False):
                 "--splits and --generate are preparation settings; "
                 "use --checkpoint"
             )
+        stage("Workspace", "Validating prepared bundle", quiet=quiet_json)
         validate_bundle(args.bundle)
         if not downloaded:
             from .configuration import json_object
@@ -781,13 +820,15 @@ def _run(args, quiet_json=False):
             args.generate if args.generate is not None else 128,
             args.host,
             args.port,
+            metadata_repo=metadata_repo,
+            quiet=quiet_json,
         )
-        print(
-            "Preparing model and credentials; "
-            "completed workspaces are reused.",
-            flush=True,
-        )
+        reuse = (args.workspace / "bootstrap.json").is_file()
+        stage("Workspace", "Checking cached bundle" if reuse else "Preparing model and keys",
+              quiet=quiet_json)
         launch = setup.prepare()
+        stage("Workspace", "Reused validated bundle" if reuse else "Bundle ready",
+              quiet=quiet_json)
         launch.slots = args.slots
         if profile.family == "qwen35":
             configure_prepared_memory(
@@ -876,79 +917,30 @@ def _run(args, quiet_json=False):
             f"Workspace: {args.workspace}"
         )
         return 0
+    launch.startup_started = args.startup_started
+    stage("Server", f"Starting on port {args.port} · waiting for {contributors} worker(s)")
     serve(launch)
     return 0
 
 
 def fetch_public_bundle(args, contributors, memory_reports):
-    """A public preset (--model NAME) or --bundle-url, checked and cached in
-    the workspace; sets the context and memory budget. Shared by launch and
-    serve. Returns the local bundle.json path."""
-    from .downloads import PUBLIC_PRESETS, fetch_workspace_bundle
+    """Fetch an explicitly supplied HTTPS bundle into the workspace."""
+    from .downloads import fetch_workspace_bundle
     from .memory import report_memory
 
-    bundle_url = getattr(args, "bundle_url", None)
-    preset = (
-        PUBLIC_PRESETS.get((args.model, contributors))
-        if not bundle_url
-        else None
-    )
-    url = bundle_url or (preset.url if preset else None)
-    if preset and args.context is None:
-        args.context = preset.context
-    if not url:
-        raise ValueError(
-            f"No public bundle for {args.model!r} with {contributors} "
-            "worker(s). Run 'ygaraty models list' for the supported models "
-            "(1–4 workers each), or supply --bundle-url, --bundle or "
-            "--checkpoint"
-        )
-    if (
-        getattr(args, "splits", None) is not None
-        or getattr(args, "generate", None) is not None
-    ):
-        raise ValueError(
-            "Published bundle splits/generation are fixed; "
-            "use --checkpoint to rebuild"
-        )
-
-    from ..native.qwen35_context import VERIFIED, WINDOW, extended_manifest, write_extended_manifest
-
-    extended = (preset is not None and args.model in VERIFIED and contributors == 1
-                and args.context > preset.context)
-    if extended and args.context > WINDOW:
-        raise ValueError(f"{args.model} has a verified one-worker Metal window of {WINDOW} tokens")
-    if extended:
-        if args.slots != 1 or getattr(args, "route", "auto") not in ("auto", "relay"):
-            raise ValueError("The extended Metal window requires one chat slot and coordinator relay")
-        args.route = "relay"
-        args.metal_tape_only = True
+    if not args.bundle_url:
+        raise ValueError("Use ygaraty launch --model NAME --num-workers N to download from Hugging Face")
+    if getattr(args, "splits", None) is not None or getattr(args, "generate", None) is not None:
+        raise ValueError("Bundle splits/generation are fixed; use --checkpoint to rebuild")
 
     def configure_memory(data):
-        if extended:
-            data = extended_manifest(data, args.model)
         args.memory_gb = report_memory(
-            data,
-            contributors,
-            args.context,
-            args.slots,
-            args.memory_gb,
-            verbose=False,
-            reports_out=memory_reports,
+            data, contributors, args.context, args.slots, args.memory_gb,
+            verbose=False, reports_out=memory_reports,
         )
 
-    serve_weights = extended or getattr(args, "serve_weights", False)
-    print(
-        f"Checking the {args.model} bundle"
-        + (" and downloading its weights" if serve_weights else "")
-        + "…",
-        flush=True,
+    serve_weights = getattr(args, "serve_weights", False)
+    return fetch_workspace_bundle(
+        args.bundle_url, args.workspace / ("model" if serve_weights else "remote-model"),
+        contributors=contributors, on_manifest=configure_memory, weights=serve_weights,
     )
-    bundle = fetch_workspace_bundle(
-        url,
-        args.workspace / ("model" if serve_weights else "remote-model"),
-        contributors=contributors,
-        on_manifest=configure_memory,
-        weights=serve_weights,
-    )
-    return write_extended_manifest(bundle, args.model) if extended else bundle

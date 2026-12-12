@@ -83,11 +83,16 @@ def export_plan(
     return plan.summary
 
 
-def main(argv: Sequence[str] | None = None) -> None:
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plan", type=Path)
     parser.add_argument("--text", type=Path, required=True)
     parser.add_argument("--jsonl", type=Path, required=True)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = build_parser()
     args = parser.parse_args(argv)
     print(json.dumps(export_plan(args.plan, args.text, args.jsonl), indent=2))
 

@@ -334,13 +334,13 @@ class CliAdditionTests(unittest.TestCase):
             main(["models", "list", "--json"])
         rows = json.loads(out.getvalue())
         by_name = {r["model"]: r for r in rows}
-        self.assertEqual(by_name["qwen3.5-0.8b"]["public_bundle_workers"], [1, 2, 3, 4])
+        self.assertEqual(by_name["qwen3.5-0.8b"]["hf_repo"], "unsloth/Qwen3.5-0.8B-GGUF")
         self.assertEqual(by_name["qwen3-coder-30b"]["hf_repo"], "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF")
         self.assertEqual(by_name["qwen4-35b-a3b"]["hf_quant"], "IQ2_S")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             main(["models"])
-        self.assertIn("ygaraty launch --model MODEL", out.getvalue())
+        self.assertIn("ygaraty launch --model qwen3.5-0.8b", out.getvalue())
 
     def write_bundle(self, path):
         data = bundle()

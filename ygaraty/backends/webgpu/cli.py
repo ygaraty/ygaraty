@@ -1,6 +1,7 @@
 """Public coordinator commands; help never imports serving dependencies."""
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -81,7 +82,24 @@ def prepare_serve(args):
         if args.workspace is None:
             args.workspace = default_workspace(args.model_id, args.workers)
         args.workspace = Path(args.workspace).resolve()
-        args.bundle = fetch_public_bundle(args, args.workers, [])
+        if args.bundle_url:
+            args.bundle = fetch_public_bundle(args, args.workers, [])
+        else:
+            from .launch import _add_launch_arguments, _run
+            import contextlib
+
+            preparation = argparse.ArgumentParser()
+            _add_launch_arguments(preparation)
+            prepared = preparation.parse_args([
+                "--model", args.model_id, "--num-workers", str(args.workers),
+                "--workspace", str(args.workspace), "--prepare-only", "--json",
+            ])
+            prepared.context = args.context
+            prepared.slots = args.slots
+            prepared.memory_gb = args.memory_gb
+            with contextlib.redirect_stdout(sys.stderr):
+                result = json.loads(_run(prepared, quiet_json=True))
+            args.bundle = Path(result["bundle"])
     elif not args.model_id:
         from .launch import require_model_and_workers
 
@@ -387,10 +405,10 @@ def model_parser(commands):
     validate.add_argument("bundle", type=Path)
 
 
-def main(argv=None):
+def build_parser():
     parser = argparse.ArgumentParser(
         prog="ygaraty",
-        description="Public WebGPU coordinator: local bundles and relay",
+        description="Run AI models locally or share work across devices.",
     )
     commands = parser.add_subparsers(
         dest="command", required=True, metavar="COMMAND"
@@ -409,8 +427,8 @@ def main(argv=None):
 
     catalog.add_parser(commands)
     bootstrap.add_parser(commands)
-    launch_parser = launch.add_parser(commands)
-    run_parser = launch.add_run_parser(commands)
+    launch.add_parser(commands)
+    launch.add_run_parser(commands)
     contributors.add_parser(commands)
     daemon.add_parsers(commands)
     diagnostics.add_parsers(commands)
@@ -421,29 +439,34 @@ def main(argv=None):
     init.add_argument("--directory", type=Path, required=True)
     run = commands.add_parser(
         "serve",
+        usage="%(prog)s --model MODEL --num-workers N [options]",
+        description="Example: ygaraty serve --model s5-nano --num-workers 1",
         help="Run only the server for a model (no console, sharing or chat)",
     )
-    add_network_arguments(run)
-    source = run.add_mutually_exclusive_group()
+    model = run.add_argument_group("Model and workers")
+    network = run.add_argument_group("Network and sharing")
+    storage = run.add_argument_group("Workspace and keys")
+    add_network_arguments(network)
+    source = model.add_mutually_exclusive_group()
     source.add_argument(
         "--bundle", type=Path, help="Prepared bundle.json on this machine"
     )
     source.add_argument(
         "--bundle-url", help="Public HTTPS prepared bundle (needs --model)"
     )
-    run.add_argument(
+    model.add_argument(
         "--model",
         "--model-id",
         dest="model_id",
-        help="Model: a name from 'ygaraty models list' (downloads its public "
-        "bundle), or the API name for --bundle/--bundle-url",
+        help="Model: a name from 'ygaraty models list' (downloads from Hugging Face), "
+        "or the API name for --bundle/--bundle-url",
     )
-    run.add_argument(
+    storage.add_argument(
         "--workspace",
         type=Path,
         help="Keys and state (default: runs/MODEL/N-workers, as launch)",
     )
-    run.add_argument(
+    model.add_argument(
         "--num-workers",
         "--workers",
         "--contributors",
@@ -452,62 +475,123 @@ def main(argv=None):
         help="GPU worker count: required with a model name or --bundle-url; "
         "with --bundle, must equal its stage count",
     )
-    run.add_argument(
+    model.add_argument(
         "--context", type=int, help="Context tokens (default: the bundle's)"
     )
-    run.add_argument(
+    model.add_argument(
         "--memory-gb",
         type=int,
         help="GPU memory cap in GiB (default: the bundle's recommendation)",
     )
-    run.add_argument(
+    model.add_argument(
         "--slots",
         type=int,
         default=1,
         help="Concurrent conversation slots, 1–16",
     )
-    run.add_argument("--host", default="127.0.0.1", help="Bind address")
-    run.add_argument("--port", type=int, default=8765)
-    run.add_argument(
+    network.add_argument("--host", default="127.0.0.1", help="Bind address")
+    network.add_argument("--port", type=int, default=8765)
+    network.add_argument(
         "--public-url",
         help="HTTPS origin that contributors reach this server at (for the "
         "printed links; also keeps --route auto off local-only WebRTC)",
     )
-    run.add_argument(
+    storage.add_argument(
         "--keys",
         type=Path,
         help="Credential directory (default: WORKSPACE/keys, created once)",
     )
-    run.add_argument(
+    storage.add_argument(
         "--state-dir",
         type=Path,
         help="Session state (default: WORKSPACE/state)",
     )
+    run.add_argument(
+        "--json", action="store_true", help="Print the --dry-run preview as JSON"
+    )
     launch.add_common_arguments(run)
     status_command.add_parser(commands)
-    args = parser.parse_args(argv)
+    completion = commands.add_parser(
+        "completion", help="Print shell completion setup"
+    )
+    completion.add_argument("shell", choices=("bash", "zsh", "fish"))
+    return parser, commands
+
+
+def main(argv=None):
+    from ygaraty.cli import suggestion
+
+    from . import (
+        bootstrap, catalog, contributors, daemon, diagnostics, launch,
+        models_cache, status_command,
+    )
+
+    parser, commands = build_parser()
+
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and not argv[0].startswith("-") and argv[0] not in commands.choices:
+        hint = suggestion(argv[0], [*commands.choices, "update", "compile", "train", "toba"])
+        parser.error(f"Unknown command {argv[0]!r}.{hint} Run 'ygaraty --help'.")
+    args, extra = parser.parse_known_args(argv)
+    if extra:
+        selected = commands.choices[args.command]
+        option = extra[0].split("=", 1)[0]
+        hint = ""
+        if option.startswith("--"):
+            hint = suggestion(option, selected._option_string_actions)
+        parser.error(
+            f"unrecognized arguments: {' '.join(extra)}.{hint} "
+            f"Run 'ygaraty {args.command} --help'."
+        )
     if args.command in {"launch", "run", "serve"}:
         from .config import config_defaults, find_config
 
         try:
             path = find_config(args)
             if path is not None:
-                sub = (
-                    launch_parser
-                    if args.command == "launch"
-                    else (run_parser if args.command == "run" else run)
-                )
+                sub = commands.choices[args.command]
                 sub.set_defaults(**config_defaults(path, sub))
                 args = parser.parse_args(argv)
         except ValueError as error:
             fail(args, error)
     try:
+        if args.command == "completion":
+            from .completion import SCRIPTS
+
+            print(SCRIPTS[args.shell])
+            return 0
+        if args.command == "serve":
+            if args.dry_run:
+                from .preview import preview
+
+                return preview(args)
+            if args.json:
+                raise ValueError("--json needs --dry-run for serve")
         if args.command in {"contribute", "join"}:
             return contributors.run(args)
         if args.command in {"launch", "run"}:
-            if getattr(args, "bg", False):
-                raw_argv = list(sys.argv[1:] if argv is None else argv)
-                return daemon.start_background(raw_argv, args)
+            if args.model_pos and not any(
+                a.split("=")[0] in {"--model", "--model-id"} for a in argv
+            ):
+                args.model = args.model_pos
+            if (
+                args.command == "run"
+                and not args.model
+                and not args.json
+                and not (args.bundle or args.bundle_url or args.checkpoint)
+                and sys.stdin.isatty()
+                and sys.stdout.isatty()
+            ):
+                from .preview import pick_model
+
+                args.model = pick_model(args)
+                if not args.model:
+                    return 0
+                argv = [*argv, "--model", args.model]
+            if args.bg and not args.dry_run:
+                if not args.model:
+                    launch.require_model_and_workers(args, "contributors")
+                return daemon.start_background(argv, args)
             return launch.run(args)
         if args.command == "ps":
             return daemon.run_ps(args)
@@ -541,6 +625,12 @@ def main(argv=None):
             initialize(args.directory)
         else:
             serve(args)
+    except SystemExit as exit_error:
+        # Uvicorn exits from its bind error handler.
+        cause = exit_error.__context__
+        if not isinstance(cause, OSError) or cause.errno != errno.EADDRINUSE:
+            raise
+        fail(args, cause)
     except (ValueError, OSError, KeyError) as error:
         fail(args, error)
     return 0
@@ -554,6 +644,12 @@ def fail(args, error):
     message = (
         str(error).strip("'\"") if isinstance(error, KeyError) else str(error)
     )
+    from urllib.error import URLError
+
+    if isinstance(error, URLError) and args.command in {"run", "pull", "launch", "bench", "serve"}:
+        message += ". Check the source URL and network connection. Run 'ygaraty ls' for cached models."
+    if isinstance(error, OSError) and error.errno == errno.EADDRINUSE:
+        message += ". Check 'ygaraty ps' or choose another port with --port."
     if getattr(args, "json", False):
         print(json.dumps({"error": message}))
     print(f"ygaraty {args.command}: error: {message}", file=sys.stderr)

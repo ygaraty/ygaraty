@@ -116,8 +116,7 @@ The server returns 503 for
 completion requests while contributors are unavailable, 429 when full, and 401
 for a missing or incorrect owner key. Invalid or unsupported inputs return 400.
 
-Answers stop at the bundle's output limit, `max_output_tokens` (4,096 for the
-public bundles). `max_tokens` can ask for fewer, not more.
+Answers stop at the session's configured output limit, `max_output_tokens`. `max_tokens` can ask for fewer, not more.
 
 Streaming responses include `X-Request-ID`. Cancel a request with
 `POST /v1/requests/{request_id}/cancel`, using the same owner key. Disconnecting

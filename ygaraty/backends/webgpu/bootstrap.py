@@ -43,6 +43,8 @@ class Bootstrap:
     generate: int = 128
     host: str = "127.0.0.1"
     port: int = 8765
+    metadata_repo: str | None = None
+    quiet: bool = False
 
     def __post_init__(self):
         if Path(self.gguf_name).name != self.gguf_name:
@@ -118,6 +120,7 @@ class Bootstrap:
             inspect_checkpoint,
             validate_bundle,
         )
+        from .checkpoints.source import checkpoint_metadata
         from .cli import initialize
 
         args = self.serve_arguments()
@@ -150,8 +153,9 @@ class Bootstrap:
                 )
             return args
         gguf = self.checkpoint / self.gguf_name
-        config = self.checkpoint / "config.json"
-        tokenizer = self.checkpoint / "tokenizer.json"
+        config, tokenizer = checkpoint_metadata(
+            self.checkpoint, self.metadata_repo, quiet=self.quiet
+        )
         if gguf.is_file() and (not config.is_file() or not tokenizer.is_file()):
             from .checkpoints.source import synthesize_gguf_metadata
 
@@ -260,17 +264,12 @@ def run(args):
     if not 1 <= args.contributors <= 26:
         raise ValueError("--num-workers must be between 1 and 26")
     if args.checkpoint is None:
-        from .downloads import PUBLIC_BUNDLES, public_url
+        from .downloads import public_url
         from .launch import run as launch
 
-        url = args.bundle_url or PUBLIC_BUNDLES.get(
-            (args.model, args.contributors)
-        )
-        if not url:
-            raise ValueError(
-                "No public bundle URL for this model; supply --bundle-url"
-            )
-        public_url(url)
+        url = args.bundle_url
+        if url:
+            public_url(url)
         if args.dry_run:
             print(
                 json.dumps(
@@ -278,10 +277,10 @@ def run(args):
                         "model": args.model,
                         "bundle_url": url,
                         "contributors": args.contributors,
-                        "memory": "calculated from bundle at launch",
+                        "memory": "calculated from model at launch",
                         "workspace": str(args.workspace.resolve()),
                         "actions": [
-                            "download and verify prepared bundle",
+                            "resolve Hugging Face model or supplied bundle",
                             "initialize keys",
                             "serve",
                         ],

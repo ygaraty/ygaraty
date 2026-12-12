@@ -267,21 +267,13 @@ class CommandTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "origin"):
             fetch_status("h:1")
 
-    def test_models_info_from_the_manifests(self):
-        data = qwen_bundle(2, max_positions=16384)  # the v2 bundles
-
+    def test_models_info_is_available_without_network(self):
         def opener(url):
-            self.assertTrue(url.endswith("bundle.json"))
-            return Response(json.dumps(data).encode())
-
+            raise AssertionError("Model info must not fetch retired manifests")
         info = model_info("s5-nano", opener=opener)
-        self.assertEqual(
-            [row["workers"] for row in info["configurations"]], [1, 2, 3, 4]
-        )
-        row = info["configurations"][0]
-        self.assertEqual(len(row["per_worker"]), 2)
-        self.assertGreater(row["per_worker"][0]["recommended_gpu_bytes"], 0)
-        with self.assertRaisesRegex(ValueError, "Supported models"):
+        self.assertEqual(info["hf_repo"], "maritaca-ai/S5-nano-GGUF")
+        self.assertEqual(info["configurations"], [])
+        with self.assertRaisesRegex(ValueError, "unsupported model"):
             model_info("nonexistent", opener=opener)
 
     def test_serve_downloads_a_supported_model_by_name(self):
@@ -295,8 +287,8 @@ class CommandTests(unittest.TestCase):
             with (
                 patch.dict("os.environ", {"YGARATY_WORKSPACE_ROOT": tmp}),
                 patch(
-                    "ygaraty.backends.webgpu.downloads.fetch_workspace_bundle",
-                    return_value=path / "bundle.json",
+                    "ygaraty.backends.webgpu.launch._run",
+                    return_value=json.dumps({"bundle": str(path / "bundle.json")}),
                 ) as fetch,
                 patch("uvicorn.run"),
             ):
@@ -311,11 +303,85 @@ class CommandTests(unittest.TestCase):
                     "--save-config",
                 )
             self.assertEqual(code, 0, err)
-            self.assertIn("s5-nano/prepared/v2/", fetch.call_args.args[0])
+            self.assertEqual(fetch.call_args.args[0].model, "s5-nano")
             saved = path / "s5-nano" / f"{len(data['stages'])}-workers"
             text = (saved / "ygaraty.toml").read_text()
             self.assertIn('model = "s5-nano"', text)
             self.assertNotIn("bundle =", text)  # the preset, not the cache
+
+
+class PublicCommandTests(unittest.TestCase):
+    def invoke(self, *args):
+        from ygaraty.cli import main as public_main
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = public_main(list(args))
+            except SystemExit as exit_error:
+                code = exit_error.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_welcome_help_and_version(self):
+        from ygaraty.cli import package_version
+
+        code, welcome, err = self.invoke()
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("ygaraty run s5-nano", welcome)
+        self.assertIn("ygaraty --help", welcome)
+        self.assertEqual(self.invoke("--version"), (0, f"ygaraty {package_version()}\n", ""))
+        for flag in ("-h", "--help"):
+            code, help_text, err = self.invoke(flag)
+            self.assertEqual((code, err), (0, ""))
+            for command in ("doctor", "connect", "logs", "train", "update", "compile"):
+                self.assertIn(command, help_text)
+            self.assertNotIn("bootstrap", help_text)
+
+    def test_examples_precede_options(self):
+        for command in ("run", "launch", "serve"):
+            code, output, err = self.invoke(command, "--help")
+            self.assertEqual((code, err), (0, ""))
+            self.assertLess(output.index("Example"), output.index("Network and sharing"))
+            self.assertIn("--num-workers", output)
+
+    def test_command_and_option_hints(self):
+        for args, expected in [
+            (["launc"], "launch"),
+            (["--verison"], "--version"),
+            (["run", "--opne-chat"], "--open-chat"),
+        ]:
+            code, out, err = self.invoke(*args)
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn(f"Did you mean '{expected}'?", err)
+
+    def test_alias_hints_and_json(self):
+        for args in (["run"], ["pull"], ["bench"], ["launch", "--workers", "1"]):
+            code, out, err = self.invoke(*args, "s5-nan")
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("Did you mean 's5-nano'?", err)
+        code, out, err = self.invoke("models", "info", "s5-nan", "--json")
+        self.assertEqual(code, 1)
+        self.assertIn("Did you mean 's5-nano'?", json.loads(out)["error"])
+        self.assertIn(json.loads(out)["error"], err)
+
+    def test_recovery_hints(self):
+        import errno
+        from urllib.error import URLError
+
+        def bind_failure(*args):
+            try:
+                raise OSError(errno.EADDRINUSE, "Address already in use")
+            except OSError:
+                raise SystemExit(1)
+
+        with patch("ygaraty.backends.webgpu.cli.serve", side_effect=bind_failure):
+            code, _, err = self.invoke("serve")
+            self.assertEqual(code, 1)
+            self.assertIn("--port", err)
+        with patch("ygaraty.backends.webgpu.models_cache.run_pull", side_effect=URLError("offline")):
+            code, _, err = self.invoke("pull", "s5-nano")
+            self.assertEqual(code, 1)
+            self.assertIn("ygaraty ls", err)
 
 
 if __name__ == "__main__":

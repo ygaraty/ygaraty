@@ -1,15 +1,92 @@
 """One CLI for the public compiler, training library and WebGPU server."""
 
 import sys
+from difflib import get_close_matches
+
+
+WELCOME = """Ygaraty · Run AI models on your own hardware
+
+Get started with ygaraty COMMAND
+  doctor               Check your hardware and get a recommendation
+  models               Browse available models
+  run [MODEL]          Choose a model or start a one-worker session
+
+Try it
+  ygaraty run s5-nano
+  ygaraty run s5-nano --dry-run
+  ygaraty run s5-nano --open-chat
+
+Share compute
+  launch MODEL         Add --workers N to coordinate N workers
+  join [URL]           Contribute your GPU to a session"""
+
+HELP = """Manage models
+  models info NAME     Show the source, quantization and validation
+  pull MODEL           Download GGUF weights
+  ls                   List cached models
+  rm TARGET            Remove a model from Ygaraty's cache
+
+Manage sessions
+  ps                   List background sessions
+  open [TARGET]        Open a background session in your browser
+  logs [TARGET]        Show background session logs
+  stop [TARGET]        Stop a background session
+  status [URL]         Check server readiness and worker statistics
+  toba                 Open the macOS Tobá client for a session
+  connect [TARGET]     Print client setup examples
+
+Serve and develop
+  serve                Start a server without terminal chat
+  contribute [URL]     Same as join
+  init --directory DIR  Create owner and contributor keys
+  model                Inspect, prepare or validate a local bundle
+  bench MODEL          Benchmark local decoding
+  compile              Export a saved Tape plan
+  train                Run DiLoCo training
+  update               Update Ygaraty and keep your workspaces
+  completion SHELL     Print Bash, Zsh or Fish completions
+
+Use ygaraty COMMAND --help for options or ygaraty --version for the version."""
+
+
+def suggestion(value, choices):
+    matches = get_close_matches(value, choices, n=1, cutoff=0.72)
+    return f" Did you mean '{matches[0]}'?" if matches else ""
+
+
+def package_version():
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("ygaraty")
+    except PackageNotFoundError:
+        # A source checkout can run directly without an installed distribution.
+        import tomllib
+        from pathlib import Path
+
+        project = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        return tomllib.loads(project.read_text())["project"]["version"]
 
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
-    if args and args[0] == "toba":
+    if not args or args in (["-h"], ["--help"]):
+        print(WELCOME)
+        print()
+        print(HELP if args else "Run ygaraty --help for all commands.")
+        return 0
+    if args == ["--version"]:
+        print(f"ygaraty {package_version()}")
+        return 0
+    if len(args) == 1 and args[0].startswith("--"):
+        hint = suggestion(args[0], ["--version", "--help"])
+        print(f"ygaraty: unknown option {args[0]!r}.{hint} Run 'ygaraty --help'.", file=sys.stderr)
+        return 2
+    if args[0] == "toba":
         from ygaraty.desktop import main as desktop
-        return desktop(args[1:])
 
-    if args and args[0] == "update":
+        return desktop(args[1:])
+    if args[0] == "update":
         from ygaraty.update import main as update
 
         return update(args[1:])
@@ -22,18 +99,22 @@ def main(argv=None):
         from ygaraty.compiler.export import main as compile_plan
 
         return compile_plan(args[1:])
-    from ygaraty.backends.webgpu.cli import main as server
+    try:
+        from ygaraty.backends.webgpu.cli import main as server
+    except ModuleNotFoundError as error:
+        if error.name != "numpy":
+            raise
+        print(
+            "Ygaraty requires NumPy. Activate the Ygaraty environment or install "
+            "the package with 'python -m pip install .' from the checkout.",
+            file=sys.stderr,
+        )
+        return 1
 
-    if args in (["--help"], ["-h"]):
-        try:
-            server(args)
-        except SystemExit as error:
-            if error.code:
-                raise
-        print("\nCore commands:")
-        print("  toba       Open the macOS client with the current session (toba --help)")
-        print("  update     Update Ygaraty without deleting workspaces (update --help)")
-        print("  compile    Export a saved Tape plan (compile --help)")
-        print("  train      DiLoCo training (train serve --help for browser contributors)")
+    if args[0] == "_complete":
+        from ygaraty.backends.webgpu.completion import candidates
+
+        for value in candidates(args[1:]):
+            print(value)
         return 0
     return server(args)
