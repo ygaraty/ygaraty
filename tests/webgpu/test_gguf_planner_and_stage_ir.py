@@ -411,3 +411,30 @@ def test_unified_shapetape_and_arena_allocator_for_training_and_inference():
     assert "w1" not in tr_arena.assignments and "w2" not in tr_arena.assignments
     assert tr_arena.aliased_bytes < tr_arena.unaliased_bytes
     assert tr_arena.saved_bytes > 0
+
+
+def test_serial_decode_planner_shifts_qwen38_27b_layers_to_faster_m5():
+    from ygaraty.models.qwen import preset_manifest
+
+    manifest = preset_manifest("qwen3.8-27b", context=2048)
+    profile = extract_gguf_profile(manifest, context=2048)
+    amd = WorkerProfile(
+        name="amd-680m",
+        memory_budget_bytes=12 * GIB,
+        bandwidth_gb_s=58.0,
+        backend="vulkan",
+    )
+    m5 = WorkerProfile(
+        name="apple-m5",
+        memory_budget_bytes=int(14.5 * GIB),
+        bandwidth_gb_s=153.0,
+        backend="metal",
+    )
+    serial_plan = plan_distributed_stages(profile, [amd, m5], requested_slots=1)
+    pipelined_plan = plan_distributed_stages(
+        profile, [amd, m5], requested_slots=1, serial_decode=False
+    )
+    assert serial_plan.fits_all is True
+    assert serial_plan.metadata["serial_decode"] is True
+    assert serial_plan.bounds[1] <= pipelined_plan.bounds[1]
+    assert serial_plan.estimated_tok_s >= pipelined_plan.estimated_tok_s

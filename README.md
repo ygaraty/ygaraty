@@ -48,8 +48,9 @@ ygaraty doctor
 Point `ygaraty run` at a Hugging Face GGUF repo or any folder where you already downloaded `.gguf` files. Ygaraty reuses `HF_HOME` if you already have the weights, auto-builds the native Metal/Vulkan engine on first run, and opens chat:
 
 ```sh
-# Directly from Hugging Face (downloads IQ2_S shards once, then reuses cache)
+# Directly from Hugging Face or by model registry alias (downloads once, then reuses cache)
 ygaraty run unsloth/Qwen4-35B-A3B-GGUF:IQ2_S --open-chat
+ygaraty run qwen3-coder-30b --open-chat
 
 # Or from a local folder of GGUF files you already downloaded
 ygaraty run ./my-hf-download-folder/ --open-chat
@@ -106,6 +107,7 @@ Open the printed contributor link in Chrome or Edge and click **Accept and contr
 | `ygaraty join <URL>` | Join an existing session as a GPU worker (alias for `ygaraty contribute`) |
 | `ygaraty doctor` | Inspect GPU, RAM, Metal/Vulkan toolchain, and recommended model/quant |
 | `ygaraty bench MODEL` | Run a quick local decode benchmark (`tok/s`, latency, memory pressure) |
+| `ygaraty models list` | List all supported models, default Hugging Face GGUF repos/quants, and hardware validation |
 | `ygaraty pull / ls / rm` | Download, list, or remove locally cached GGUF models |
 | `ygaraty ps / open / logs / stop` | Manage background (`--bg`) sessions |
 | `ygaraty connect` | Print ready-to-paste client configs for `curl`, OpenAI SDK, Cursor, Continue |
@@ -121,10 +123,12 @@ Real measurements on consumer laptops (full details in [TESTED.md](TESTED.md) an
 | **Qwen4-35B-A3B (`IQ2_S`)** | Apple M5 (24 GB, 1 worker) | Native Metal (40/40 resident MoE) | 32,768 | **38.6 tok/s** plain · **44.9 tok/s** with MTP `K=1` |
 | **Qwen4-35B-A3B (`IQ2_S`)** | AMD Radeon 680M (28 GB RAM, 1 worker) | Native Vulkan (40/40 resident MoE) | 32,768 | **13.7–14.8 tok/s** (`0.00` memory pressure) |
 | **Qwen4-35B-A3B (`IQ2_S`)** | AMD Linux + Apple M5 (2 workers, Wi-Fi) | Native Metal DFlash2 `K=3` | 32,768 | **22.9 tok/s** over Wi-Fi |
-| **Qwen4-35B-A3B (`Q4_K_M`)** | AMD Linux + Apple M5 (2 workers, Wi-Fi) | Hybrid WebGPU + CPU experts (4 chats) | 32,768 | **32.0 tok/s** aggregate across 4 concurrent chats |
-| **Qwen3.5-0.8B** | Radeon 680M (2 workers) | WebGPU | 16,384 | **50 tok/s** solo · **92 tok/s** across 4 chats |
-| **Qwen3.5-9B** | RTX 3090 (2 workers) | WebGPU | 16,384 | **33 tok/s** solo · **59 tok/s** across 4 chats |
-| **Qwen3.8-27B** | RTX 3090 (2 workers) | WebGPU | 16,384 | **13 tok/s** solo · **24 tok/s** across 4 chats |
+| **Qwen3-Coder-30B-A3B (`Q4_K_M`)** | Apple M5 (24 GB, 1 worker) | Native Metal Tape (48/48 MoE, `17.5 GiB`) | 2,048 | **47.4–48.4 tok/s** decode · **429 tok/s** prefill (`32/32` parity) |
+| **Qwen3.5-0.8B (`Q4_K_M`)** | Apple M5 (24 GB, 1 worker) | Native Metal Tape (tensor prefill) | 32,768 | **165.9 tok/s** decode · **4,277 tok/s** prefill |
+| **S5-Nano (`Q4_K_M`)** | Apple M5 (24 GB, 1 worker) | Native Metal Tape (tensor prefill) | 32,768 | **41.5 tok/s** decode · **790 tok/s** prefill |
+| **Qwen3.5-9B (`Q4_K_M`)** | Apple M5 (24 GB, 1 worker) | Native Metal Tape (tensor prefill) | 32,768 | **22.0 tok/s** decode · **527 tok/s** prefill |
+| **Qwen3.8-27B (`Q4_K_M`)** | Apple M5 (24 GB, 1 worker) | Native Metal Tape (`0.8B` draft + 5-tok verify) | 2,048 | **8.83–8.99 tok/s** decode (vs `llama.cpp` `7.69`) · **138 tok/s** prefill |
+| **Qwen3.8-27B (`Q4_K_M`)** | AMD Radeon 680M + Apple M5 (2 workers) | Native Vulkan + Native Metal Tape | 2,048 | **6.26 tok/s** decode · **136 tok/s** prefill |
 
 ---
 

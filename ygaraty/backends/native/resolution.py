@@ -1,5 +1,34 @@
 """Describe the local compiler inputs for an available Metal stage."""
+import ctypes
+import os
+
 from ..webgpu._legacy.join_capabilities import matching_stages
+from .qwen35_context import VERIFIED, WINDOW, stage_identity
+
+
+def has_libdatachannel():
+    if os.getenv("YGARATY_DISABLE_WEBRTC"):
+        return False
+    override = os.getenv("YGARATY_LIBDATACHANNEL")
+    candidates = (
+        override,
+        "libdatachannel.so",
+        "libdatachannel.so.0.24",
+        "libdatachannel.so.0",
+        "libdatachannel.dylib",
+        "/opt/homebrew/lib/libdatachannel.dylib",
+        "/usr/local/lib/libdatachannel.dylib",
+    )
+    for name in candidates:
+        if not name:
+            continue
+        try:
+            lib = ctypes.CDLL(name)
+            if hasattr(lib, "rtcCreatePeerConnection"):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def stage_recipe(engine, backend="metal"):
@@ -19,12 +48,15 @@ def stage_recipe(engine, backend="metal"):
                 continue
             f, m = stage["fixture"], stage["manifest"]
             caps = dict(version=1, profile="image", layers=stage["layers"], stages=len(stages),
-                        capacity=f["max_positions"], chunk=f["max_tokens"])
+                        capacity=f["max_positions"], chunk=f["max_tokens"],
+                        metal_tape=backend == "metal", native_tape=backend in ("metal", "vulkan"),
+                        webrtc=has_libdatachannel(),
+                        draft=backend in ("metal", "vulkan"))
             reasons = {}
             if index not in matching_stages(stages, caps, "spaces" if engine.storage else "local", engine.files, reasons=reasons):
                 reason = reasons[index]
                 continue
-            if m["plan"]["family"] != "qwen35":
+            if m["plan"]["family"] not in ("qwen35", "qwen3moe"):
                 reason = f"{runtime} does not support model family {m['plan']['family']}"
                 continue
             if f["max_tokens"] > 64:
@@ -32,15 +64,36 @@ def stage_recipe(engine, backend="metal"):
                 continue
             config = m["config"]
             geometry = (config["layers"], config["hidden"], config["intermediate"])
-            targets = {(24, 1024, 3584): ("dense", 4096), (32, 4096, 12288): ("packed", 512),
-                       (32, 2560, 9216): ("packed", 16384)}
+            targets = {
+                (24, 1024, 3584): ("dense", 4096),
+                (32, 4096, 12288): ("packed", 512),
+                (32, 2560, 9216): ("packed", 16384),
+                (64, 5120, 17408): ("tape", 16384),
+                (48, 2048, 12288): ("tape", 32768),
+            }
             if geometry not in targets:
                 reason = f"Unsupported {runtime} model geometry {geometry}"
                 continue
             target, capacity = targets[geometry]
+            if f["max_positions"] > capacity and backend == "metal" and len(stages) == 1:
+                pieces = {n: [engine.files[n][2], engine.hashes[n]] for n in stage["names"]}
+                if stage_identity(m, pieces) in VERIFIED.values():
+                    target, capacity = "tape", WINDOW
             if f["max_positions"] > capacity:
                 reason = f"This {runtime} runtime supports {capacity} positions; the session requires {f['max_positions']}"
                 continue
+            if target == "tape":
+                if backend not in ("metal", "vulkan"):
+                    reason = "Format 2 Tape sessions require a Metal or Vulkan contributor"
+                    continue
+                if len(stages) != 1 and geometry not in ((64, 5120, 17408), (48, 2048, 12288)):
+                    reason = "Format 2 split Tape sessions require Qwen3.8-27B or Qwen3-Coder-30B-A3B"
+                    continue
+                if stage["layers"][0] == 0:
+                    chunks = (m.get("embed") or {}).get("chunks")
+                    if not chunks or chunks[0].get("kind") not in ("Q4_K", "Q6_K"):
+                        reason = "Quantized Metal Tape requires Q4_K or Q6_K embeddings"
+                        continue
             if target == "dense":
                 if backend != "metal":
                     reason = "Linux standalone C supports packed 9B and S5 stages; use --runtime deno-native for dense stages"
@@ -49,12 +102,17 @@ def stage_recipe(engine, backend="metal"):
                     reason = "The dense Metal image requires all 24 layers on one worker"
                     continue
                 if any(t["kind"] not in ("F32", "BF16") for layer in m["layers"] for t in layer["tensors"].values()):
-                    reason = "The dense Metal stage requires F32 or BF16 weights"
-                    continue
+                    chunks = (m.get("embed") or {}).get("chunks")
+                    if not chunks or chunks[0].get("kind") != "Q6_K":
+                        reason = "Quantized 0.8B Tape requires Q6_K embeddings"
+                        continue
+                    target = "tape"
             half = engine.selftest["f16"]
+            stage_fixture = {k: f[k] for k in ("max_positions", "max_tokens", "kv", "wire")}
+            if f.get("draft"):
+                stage_fixture["draft"] = f["draft"]
             return dict(version=1, target=target, index=index, stages=len(stages),
-                        stage=dict(manifest=m, layers=stage["layers"], fixture={k: f[k] for k in
-                                   ("max_positions", "max_tokens", "kv", "wire")}),
+                        stage=dict(manifest=m, layers=stage["layers"], fixture=stage_fixture),
                         files={n: dict(length=engine.files[n][2], sha256=engine.hashes[n]) for n in stage["names"]},
                         cases=engine.selftest["cases"], f16=half, half_bytes=len(engine.test_files[half]))
     raise ValueError(reason)

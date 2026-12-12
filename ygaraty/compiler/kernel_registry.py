@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,7 @@ NATIVE_DIR = Path(__file__).resolve().parent.parent / "backends" / "native"
 METAL_QWEN4_SOURCE = NATIVE_DIR / "qwen4_metal_stage.metal"
 VULKAN_QWEN4_SOURCE = NATIVE_DIR / "qwen4_vulkan_stage.comp"
 METAL_PACKED_DIR = Path(__file__).with_name("metal_kernels")
+VULKAN_QWEN35_SOURCE = Path(__file__).with_name("vulkan_kernels") / "qwen35_vulkan.comp"
 
 
 @dataclass(frozen=True)
@@ -69,13 +70,16 @@ KERNEL_REGISTRY: dict[str, KernelSpec] = {
         vulkan_define="SHADER_rms_norm",
         metal_threads=(256, 1, 1),
         vulkan_bindings=("storage", "storage", "storage"),
+        vulkan_source=VULKAN_QWEN35_SOURCE,
+        push_bytes=32,
     ),
     "silu_mul": KernelSpec(
         kernel_id="silu_mul",
         metal_entry="silu_mul",
         vulkan_define="SHADER_silu_mul",
         metal_threads=(128, 1, 1),
-        vulkan_bindings=("storage", "storage", "storage"),
+        vulkan_bindings=("storage", "storage"),
+        vulkan_source=VULKAN_QWEN35_SOURCE,
     ),
     "deltanet_step": KernelSpec(
         kernel_id="deltanet_step",
@@ -139,6 +143,7 @@ KERNEL_REGISTRY: dict[str, KernelSpec] = {
         vulkan_define="SHADER_gemv_Q6_K",
         metal_threads=(128, 1, 1),
         vulkan_bindings=("storage", "storage", "storage"),
+        vulkan_source=VULKAN_QWEN35_SOURCE,
     ),
     "argmax_vocab": KernelSpec(
         kernel_id="argmax_vocab",
@@ -146,6 +151,7 @@ KERNEL_REGISTRY: dict[str, KernelSpec] = {
         vulkan_define="SHADER_argmax_vocab",
         metal_threads=(256, 1, 1),
         vulkan_bindings=("storage", "storage"),
+        vulkan_source=VULKAN_QWEN35_SOURCE,
     ),
     "mtp_draft_step": KernelSpec(
         kernel_id="mtp_draft_step",
@@ -165,28 +171,71 @@ KERNEL_REGISTRY: dict[str, KernelSpec] = {
     "fused_qkv_gate_ab": KernelSpec(
         kernel_id="fused_qkv_gate_ab",
         metal_entry="q4k_delta_fused",
-        vulkan_define="SHADER_gemv_Q4_K",
+        vulkan_define="SHADER_fused_qkv_gate_ab",
         metal_threads=(128, 1, 1),
         vulkan_bindings=("storage", "storage", "storage", "storage", "storage", "storage"),
         metal_source=METAL_PACKED_DIR / "decode_q4k_delta_fused.metal",
+        vulkan_source=VULKAN_QWEN35_SOURCE,
+        push_bytes=32,
+    ),
+    "fused_norm_qkv_gate_ab": KernelSpec(
+        kernel_id="fused_norm_qkv_gate_ab",
+        metal_entry="q4k_norm_delta_fused",
+        vulkan_define="SHADER_fused_norm_qkv_gate_ab",
+        metal_threads=(128, 1, 1),
+        vulkan_bindings=("storage", "storage", "storage", "storage", "storage", "storage", "storage"),
+        metal_source=METAL_PACKED_DIR / "decode_q4k_delta_fused.metal",
+        vulkan_source=VULKAN_QWEN35_SOURCE,
+        push_bytes=32,
+    ),
+    "fused_attn_qkv": KernelSpec(
+        kernel_id="fused_attn_qkv",
+        metal_entry="q4k_attn_qkv_fused",
+        vulkan_define="SHADER_fused_attn_qkv",
+        metal_threads=(128, 1, 1),
+        vulkan_bindings=("storage", "storage", "storage", "storage", "storage"),
+        metal_source=METAL_PACKED_DIR / "decode_q4k_delta_fused.metal",
+        vulkan_source=VULKAN_QWEN35_SOURCE,
+        push_bytes=32,
+    ),
+    "fused_norm_attn_qkv": KernelSpec(
+        kernel_id="fused_norm_attn_qkv",
+        metal_entry="q4k_norm_attn_qkv_fused",
+        vulkan_define="SHADER_fused_norm_attn_qkv",
+        metal_threads=(128, 1, 1),
+        vulkan_bindings=("storage", "storage", "storage", "storage", "storage", "storage"),
+        metal_source=METAL_PACKED_DIR / "decode_q4k_delta_fused.metal",
+        vulkan_source=VULKAN_QWEN35_SOURCE,
         push_bytes=32,
     ),
     "fused_gate_up_swiglu": KernelSpec(
         kernel_id="fused_gate_up_swiglu",
         metal_entry="q4k_gate_up_swiglu",
-        vulkan_define="SHADER_gemv_Q4_K",
+        vulkan_define="SHADER_fused_gate_up_swiglu",
         metal_threads=(128, 1, 1),
         vulkan_bindings=("storage", "storage", "storage", "storage"),
         metal_source=METAL_PACKED_DIR / "decode_q4k_gate_up_swiglu.metal",
+        vulkan_source=VULKAN_QWEN35_SOURCE,
+        push_bytes=16,
+    ),
+    "fused_norm_gate_up_swiglu": KernelSpec(
+        kernel_id="fused_norm_gate_up_swiglu",
+        metal_entry="q4k_norm_gate_up_swiglu",
+        vulkan_define="SHADER_fused_norm_gate_up_swiglu",
+        metal_threads=(128, 1, 1),
+        vulkan_bindings=("storage", "storage", "storage", "storage", "storage"),
+        metal_source=METAL_PACKED_DIR / "decode_q4k_gate_up_swiglu.metal",
+        vulkan_source=VULKAN_QWEN35_SOURCE,
         push_bytes=16,
     ),
     "down_residual_add": KernelSpec(
         kernel_id="down_residual_add",
         metal_entry="q6k_down_res",
-        vulkan_define="SHADER_gemv_Q6_K",
+        vulkan_define="SHADER_down_residual_add",
         metal_threads=(128, 1, 1),
         vulkan_bindings=("storage", "storage", "storage"),
         metal_source=METAL_PACKED_DIR / "decode_q4k_q6k_down_res.metal",
+        vulkan_source=VULKAN_QWEN35_SOURCE,
         push_bytes=16,
     ),
     "grouped_attention_decode": KernelSpec(
@@ -202,8 +251,127 @@ KERNEL_REGISTRY: dict[str, KernelSpec] = {
         vulkan_define="SHADER_gemv_Q4_K",
         metal_threads=(128, 1, 1),
         vulkan_bindings=("storage", "storage", "storage"),
+        vulkan_source=VULKAN_QWEN35_SOURCE,
     ),
 }
+
+
+for entry in ("embed_q4k", "embed_q6k"):
+    KERNEL_REGISTRY[entry] = KernelSpec(
+        entry, entry, f"SHADER_{entry}",
+        metal_source=METAL_PACKED_DIR / "decode_gguf_embedding.metal",
+        vulkan_source=VULKAN_QWEN35_SOURCE,
+    )
+
+KERNEL_REGISTRY["down_residual_add_q4k"] = replace(
+    KERNEL_REGISTRY["down_residual_add"],
+    kernel_id="down_residual_add_q4k",
+    metal_entry="q4k_down_res",
+    vulkan_define="SHADER_down_residual_add_q4k",
+)
+
+KERNEL_REGISTRY["down_residual_add_q5k"] = replace(
+    KERNEL_REGISTRY["down_residual_add"],
+    kernel_id="down_residual_add_q5k",
+    metal_entry="q5k_down_res",
+    vulkan_define="SHADER_down_residual_add_q5k",
+)
+
+for entry, threads, bindings, push in (
+    ("q35_half_check", 128, 3, 16), ("q35_conv", 128, 3, 16), ("q35_delta", 128, 6, 16),
+    ("q35_delta_batch", 128, 6, 32),
+    ("q35_qk", 256, 4, 32), ("q35_qk_batch", 256, 4, 48), ("q35_attention", 256, 3, 32),
+    ("q35_attention_tile", 32, 3, 32), ("q35_attention_merge", 256, 3, 32),
+    ("q35_attention_tile_batch", 32, 3, 48), ("q35_attention_merge_batch", 256, 3, 48),
+    ("q35_rms_norm_f16", 256, 4, 16), ("q35_silu_mul_f16", 128, 3, 16),
+    ("q35_verify_q4k", 128, 3, 32), ("q35_verify_q5k", 128, 3, 32),
+    ("q35_verify_q6k", 128, 3, 32), ("q35_verify_q8_0", 128, 3, 32),
+    ("q35_conv_verify", 128, 4, 32), ("q35_delta_verify", 128, 7, 32),
+):
+    KERNEL_REGISTRY[entry] = KernelSpec(
+        entry, entry, "SHADER_" + entry, metal_threads=(threads, 1, 1),
+        vulkan_bindings=("storage",) * bindings,
+        metal_source=METAL_PACKED_DIR / "qwen35_decode.metal",
+        vulkan_source=VULKAN_QWEN35_SOURCE,
+        push_bytes=push,
+    )
+
+for entry, threads, bindings, push in (
+    ("q3moe_qk", 128, 4, 32), ("q3moe_qk_batch", 128, 4, 48),
+    ("q3moe_attention_tile", 32, 3, 32), ("q3moe_attention_merge", 128, 2, 32),
+    ("q3moe_attention_tile_batch", 32, 3, 48), ("q3moe_attention_merge_batch", 128, 2, 48),
+    ("q3moe_router_topk", 128, 6, 32),
+    ("q3moe_norm_router", 128, 5, 32), ("q3moe_topk_softmax", 128, 3, 32),
+    ("q3moe_fgu_q4k", 128, 5, 32), ("q3moe_fgu_q5k", 128, 5, 32), ("q3moe_fgu_q6k", 128, 5, 32),
+    ("q3moe_down_res_q4k", 128, 5, 32), ("q3moe_down_res_q5k", 128, 5, 32), ("q3moe_down_res_q6k", 128, 5, 32),
+):
+    KERNEL_REGISTRY[entry] = KernelSpec(
+        entry, entry, "SHADER_" + entry, metal_threads=(threads, 1, 1),
+        vulkan_bindings=("storage",) * bindings,
+        metal_source=METAL_PACKED_DIR / "qwen3moe_decode.metal",
+        vulkan_source=VULKAN_QWEN35_SOURCE,
+        push_bytes=push,
+    )
+
+for entry, bindings, push in (
+    ("q3moe_build_expert_map", 3, 16),
+    ("q3moe_fgu_tensor_q4k", 5, 32),
+    ("q3moe_fgu_tensor_q5k", 5, 32),
+    ("q3moe_fgu_tensor_q6k", 5, 32),
+    ("q3moe_down_tensor_q4k", 5, 32),
+    ("q3moe_down_tensor_q5k", 5, 32),
+    ("q3moe_down_tensor_q6k", 5, 32),
+):
+    KERNEL_REGISTRY[entry] = KernelSpec(
+        entry, entry, "SHADER_" + entry, metal_threads=(128, 1, 1),
+        vulkan_bindings=("storage",) * bindings,
+        metal_source=METAL_PACKED_DIR / "q3moe_tensor_prefill.metal",
+        vulkan_source=VULKAN_QWEN35_SOURCE,
+        push_bytes=push,
+    )
+
+KERNEL_REGISTRY["q35_prefill_q4k"] = KernelSpec(
+    "q35_prefill_q4k", "q35_prefill_q4k", "SHADER_q35_prefill_q4k",
+    metal_threads=(128, 1, 1), vulkan_bindings=("storage",) * 3,
+    metal_source=METAL_PACKED_DIR / "qwen35_prefill_q4k.metal", push_bytes=32,
+)
+
+for _tensor_entry in (
+    "q35_tensor_q4k",
+    "q35_tensor_q5k",
+    "q35_tensor_q6k",
+    "q35_tensor_q8_0",
+    "q35_tensor64_q4k",
+    "q35_tensor64_q5k",
+    "q35_tensor64_q6k",
+    "q35_tensor64_q8_0",
+    "q35_tensor128_q4k",
+    "q35_tensor128_q5k",
+    "q35_tensor128_q6k",
+    "q35_tensor128_q8_0",
+):
+    KERNEL_REGISTRY[_tensor_entry] = KernelSpec(
+        _tensor_entry,
+        _tensor_entry,
+        "SHADER_" + _tensor_entry,
+        metal_threads=(128, 1, 1),
+        vulkan_bindings=("storage",) * 3,
+        metal_source=METAL_PACKED_DIR / "q35_tensor_q4k.metal",
+        vulkan_source=VULKAN_QWEN35_SOURCE,
+        push_bytes=32,
+    )
+
+DENSE_GEMV = {}
+for kind in ("IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0", "Q4_0", "BF16", "F32"):
+    kernel_id = f"gemv_{kind}"
+    DENSE_GEMV[kind] = kernel_id
+    KERNEL_REGISTRY[kernel_id] = KernelSpec(
+        kernel_id,
+        kernel_id,
+        f"SHADER_{kernel_id}",
+        vulkan_source=VULKAN_QWEN35_SOURCE,
+        push_bytes=32,
+    )
 
 
 def _file_sha256(path: Path) -> str:
@@ -235,7 +403,7 @@ def compile_vulkan_spirv_words(
     cmd = [
         glslc,
         "-fshader-stage=compute",
-        "--target-env=vulkan1.2",
+        "--target-env=vulkan1.1",
         "-O",
         f"-D{define}=1",
     ]
@@ -340,6 +508,21 @@ def link_stage_image(
             )
         else:
             resolved_shaders.append(shader)
+
+    if target == "metal":
+        sources = {}
+        for shader in resolved_shaders:
+            spec = KERNEL_REGISTRY.get(shader.get("kernel"))
+            if spec and spec.metal_source.name not in sources:
+                path = spec.metal_source
+                source = path.read_text()
+                if path == METAL_QWEN4_SOURCE:
+                    moe = "qwen4_metal_moe.metal"
+                    tables = "qwen4_metal_iq_tables.h"
+                    source = source.replace(f'#include "{moe}"', (path.parent / moe).read_text())
+                    source = source.replace(f'#include "{tables}"', (path.parent / tables).read_text())
+                sources[path.name] = source
+        linked["metalSources"] = sources
 
     linked["target"] = f"{target}-ir-v2"
     linked["shaders"] = resolved_shaders

@@ -74,7 +74,7 @@ static void load_buffers(size_t start, size_t end) {
                 J *spec = need(need(image, "files"), name);
                 uint32_t length = number(spec, "length");
                 check(length <= size - offset, "tensor exceeds allocation");
-                Reply r = fetch(name, length);
+                Reply r = fetch_piece(name, length);
                 check(r.n == length, "tensor length");
                 digest(&r, str(need(spec, "sha256")));
                 check(yg_write(gpu, buffers[i], offset, r.data, length), "weight upload");
@@ -158,6 +158,12 @@ static void emit_push_constants(J *op, uint32_t expert_slot, uint32_t **cmd, siz
         uint32_t wi = number(p, "word");
         check(wi < n, "push patch word out of range");
         vals[wi] = resolve_push_var(str(need(p, "var")), expert_slot);
+        if (field(p, "offset")) {
+            uint32_t row = number(p, "offset");
+            check(!strcmp(str(need(p, "var")), "position") && row < current_seq_len,
+                  "position outside prompt batch");
+            vals[wi] += row;
+        }
     }
     for (uint32_t off = 0; off < n; off += 4) {
         uint32_t w[6] = {YG_CMD_PUSH_4, off, vals[off], vals[off + 1], vals[off + 2], vals[off + 3]};
@@ -232,10 +238,18 @@ static void execute(J *program, const uint32_t *feedback_copy) {
                         push_cmd(&cmd, &queued, &cap, w);
                     }
                 } else if (!strcmp(kind, "sample")) {
-                    has_sample = 1;
-                    sample_logits = number(op, "logitsBuffer");
-                    sample_token = number(op, "tokenBuffer");
-                    sample_vocab = number(op, "vocab");
+                    uint32_t sv = number(op, "vocab");
+                    if (field(op, "argmaxBinding") && (sampler_cfg.temperature <= 0.0f || sampler_cfg.top_k == 1)) {
+                        uint32_t pw[6] = {YG_CMD_PUSH_4, 0, sv, 0, 0, 0};
+                        uint32_t dw[6] = {YG_CMD_DISPATCH, binding(number(op, "argmaxBinding")), 1, 1, 1, 0};
+                        push_cmd(&cmd, &queued, &cap, pw);
+                        push_cmd(&cmd, &queued, &cap, dw);
+                    } else {
+                        has_sample = 1;
+                        sample_logits = number(op, "logitsBuffer");
+                        sample_token = number(op, "tokenBuffer");
+                        sample_vocab = sv;
+                    }
                 } else {
                     die("unsupported Stage Image IR command op");
                 }
@@ -279,12 +293,16 @@ static void run_speculative_if_present(void) {
         execute(verify, NULL);
 }
 static void *readback(uint32_t id, uint32_t size) {
+    void *out = array(size, 1);
+#if defined(YGARATY_PACKED_METAL) || defined(YGARATY_VULKAN)
+    check(yg_map(gpu, buffer_id(id), out, size), "readback");
+#else
     uint32_t read = yg_buffer(gpu, size, 9 /* copy destination and readback */);
     uint32_t cmd[] = {1, buffer_id(id), read, 0, 0, size};
     double unused;
-    void *out = array(size, 1);
     check(read && yg_execute(gpu, cmd, 1, 0, &unused) && yg_map(gpu, read, out, size), "readback");
     yg_release_buffer(gpu, read);
+#endif
     return out;
 }
 static void selftest(void) {
@@ -332,11 +350,127 @@ static void reset_state(void) {
         cmd[i * 6 + 3] = number(item(need(image, "buffers"), id), "size");
     }
     double unused;
-    check(yg_execute(gpu, cmd, (uint32_t)count(reset), 0, &unused), "reset");
+    check(yg_execute(gpu, cmd, (uint32_t)count(reset), 0, &unused) && yg_wait(gpu), "reset");
     free(cmd);
     position = 0;
 }
+static uint32_t prefill_max_tile(void) {
+    J *tiles = field(image, "prefillTiles");
+    if (tiles) {
+        if (field(tiles, "512")) return 512;
+        if (field(tiles, "256")) return 256;
+        if (field(tiles, "128")) return 128;
+        if (field(tiles, "64")) return 64;
+        if (field(tiles, "32")) return 32;
+    }
+    return 64;
+}
 static void submit_step(const uint32_t *ids, uint32_t n, int emit) {
+    if (ids && field(image, "prefillSingle") && (n > 1 || !emit)) {
+        uint32_t capacity = number(image, "capacity"), vocab = number(image, "vocab");
+        check(n && position <= capacity && n <= capacity - position, "prefill context limit");
+        for (uint32_t i = 0; i < n; ++i) check(ids[i] < vocab, "invalid prefill token");
+        J *head = field(image, "prefillHead");
+        J *tiles = field(image, "prefillTiles");
+        int non_final = (model_layers > 0 && last_layer < model_layers);
+        if ((head || non_final) && tiles) {
+            const char *keys[] = {"512", "256", "128", "64", "32"};
+            const uint32_t widths[] = {512, 256, 128, 64, 32};
+            char *staged = NULL;
+            uint32_t x_id = number(image, "x");
+            for (uint32_t i = 0; i < n;) {
+                uint32_t rem = n - i;
+                J *program = NULL;
+                uint32_t tile_w = 0;
+                for (int j = 4; j >= 0; j--) {
+                    J *cand = field(tiles, keys[j]);
+                    if (cand && widths[j] >= rem) {
+                        program = cand;
+                        tile_w = widths[j];
+                        break;
+                    }
+                }
+                if (!program) {
+                    for (int j = 0; j < 5; j++) {
+                        J *cand = field(tiles, keys[j]);
+                        if (cand) {
+                            program = cand;
+                            tile_w = widths[j];
+                            break;
+                        }
+                    }
+                }
+                check(program != NULL && tile_w >= 32 && tile_w <= 512, "missing prefill tile");
+                uint32_t rows = rem < tile_w ? rem : tile_w;
+                if (non_final && n > tile_w && !staged)
+                    staged = array(n, hidden_row_bytes);
+                uint32_t padded[512] = {0};
+                memcpy(padded, ids + i, rows * sizeof(uint32_t));
+                check(yg_write(gpu, buffer_id(number(image, "ids")), 0, padded, tile_w * 4), "prefill input");
+                current_seq_len = rows;
+                execute(program, NULL);
+                if (head && emit && i + rows == n)
+                    execute(head, NULL);
+                if (staged) {
+                    void *chunk_out = readback(x_id, rows * hidden_row_bytes);
+                    memcpy(staged + (size_t)i * hidden_row_bytes, chunk_out, (size_t)rows * hidden_row_bytes);
+                    free(chunk_out);
+                }
+                position += rows;
+                i += rows;
+            }
+            if (staged) {
+                check(yg_write(gpu, buffer_id(x_id), 0, staged, n * hidden_row_bytes),
+                      "stage multi-tile hidden rows");
+                free(staged);
+            }
+            return;
+        }
+        uint32_t intermediate = n - (emit ? 1 : 0);
+        for (uint32_t i = 0; i < intermediate;) {
+            uint32_t rows = intermediate - i >= 4 && field(image, "prefillFour") ? 4 : 1;
+            J *program = need(image, rows == 4 ? "prefillFour" : "prefillSingle");
+            if (tiles) {
+                const char *keys[] = {"256", "128", "64", "32", "16"};
+                const uint32_t widths[] = {256, 128, 64, 32, 16};
+                for (unsigned j = 0; j < 5; j++) {
+                    uint32_t width = widths[j];
+                    J *candidate = field(tiles, keys[j]);
+                    if (candidate && width <= intermediate - i) {
+                        rows = width;
+                        program = candidate;
+                        break;
+                    }
+                }
+            }
+            check(yg_write(gpu, buffer_id(number(image, "ids")), 0, ids + i, rows * 4), "prefill input");
+            current_seq_len = rows;
+            execute(program, NULL);
+            position += rows;
+            i += rows;
+        }
+        if (emit) submit_step(ids + intermediate, 1, 1);
+        return;
+    }
+    if (n > 1 && field(image, "serialChunk")) {
+        check(ids && n <= number(image, "serialChunk"), "invalid serial token chunk");
+        if (last_layer < model_layers && hidden_row_bytes) {
+            char *staged = array(n, hidden_row_bytes);
+            uint32_t x_id = number(image, "x");
+            for (uint32_t i = 0; i < n; ++i) {
+                submit_step(ids + i, 1, emit && i + 1 == n);
+                void *row = readback(x_id, hidden_row_bytes);
+                memcpy(staged + (size_t)i * hidden_row_bytes, row, hidden_row_bytes);
+                free(row);
+            }
+            check(yg_write(gpu, buffer_id(x_id), 0, staged, n * hidden_row_bytes),
+                  "stage serial hidden rows");
+            free(staged);
+            return;
+        }
+        for (uint32_t i=0; i<n; ++i) submit_step(ids+i, 1, emit && i+1==n);
+        return;
+    }
     (void)emit;
     current_seq_len = n;
     uint32_t capacity = number(image, "capacity"), vocab = number(image, "vocab");
@@ -366,12 +500,90 @@ static uint32_t read_token(void) {
     check(token < number(image, "vocab"), "invalid GPU output");
     return token;
 }
-static uint32_t chunk_limit(void) { return (uint32_t)count(need(image, "programs")); }
+static uint32_t chunk_limit(void) {
+    if (!field(image,"serialChunk") && field(image,"prefillSingle")) return prefill_max_tile();
+    return field(image,"serialChunk") ? number(image,"serialChunk") : (uint32_t)count(need(image,"programs"));
+}
 static void *hidden_output(uint32_t bytes) { return readback(number(image, "x"), bytes); }
-static void hidden_step(const void *data, uint32_t bytes, uint32_t n) {
+static void hidden_step(const void *data, uint32_t bytes, uint32_t n, int emit) {
+    J *progs = need(image, "programs");
+    uint32_t x_buf = buffer_id(number(image, "x"));
+    if (n > 1 && count(progs) == 1) {
+        uint32_t row_b = bytes / n;
+        uint32_t saved_pos = position;
+        J *head = field(image, "prefillHead");
+        J *tiles = field(image, "prefillTiles");
+        int non_final = (model_layers > 0 && last_layer < model_layers);
+        if ((head || non_final) && tiles) {
+            const char *keys[] = {"512", "256", "128", "64", "32"};
+            const uint32_t widths[] = {512, 256, 128, 64, 32};
+            char *staged_tiles = NULL;
+            uint32_t x_id = number(image, "x");
+            for (uint32_t i = 0; i < n;) {
+                uint32_t rem = n - i, tile_w = 0;
+                J *program = NULL;
+                for (int j = 4; j >= 0; j--) {
+                    J *cand = field(tiles, keys[j]);
+                    if (cand && widths[j] >= rem) { program = cand; tile_w = widths[j]; break; }
+                }
+                if (!program) {
+                    for (int j = 0; j < 5; j++) {
+                        J *cand = field(tiles, keys[j]);
+                        if (cand) { program = cand; tile_w = widths[j]; break; }
+                    }
+                }
+                check(program != NULL && tile_w >= 32 && tile_w <= 512, "missing hidden prefill tile");
+                uint32_t rows = rem < tile_w ? rem : tile_w;
+                if (non_final && n > tile_w && !staged_tiles)
+                    staged_tiles = array(n, row_b);
+                void *padded = array(tile_w, row_b);
+                memcpy(padded, (const char *)data + (size_t)i * row_b, (size_t)rows * row_b);
+                check(yg_write(gpu, x_buf, 0, padded, tile_w * row_b), "hidden tile upload");
+                free(padded);
+                current_seq_len = rows;
+                execute(program, NULL);
+                if (head && emit && i + rows == n)
+                    execute(head, NULL);
+                if (staged_tiles) {
+                    void *chunk_out = readback(x_id, rows * row_b);
+                    memcpy(staged_tiles + (size_t)i * row_b, chunk_out, (size_t)rows * row_b);
+                    free(chunk_out);
+                }
+                position += rows;
+                i += rows;
+            }
+            if (staged_tiles) {
+                check(yg_write(gpu, x_buf, 0, staged_tiles, n * row_b),
+                      "stage multi-tile middle hidden rows");
+                free(staged_tiles);
+            }
+            position = saved_pos;
+            return;
+        }
+        char *staged = (last_layer < model_layers) ? array(n, row_b) : NULL;
+        uint32_t x_id = number(image, "x");
+        for (uint32_t t = 0; t < n; t++) {
+            current_seq_len = 1;
+            check(yg_write(gpu, x_buf, 0, (const char *)data + (size_t)t * row_b, row_b), "activation upload");
+            execute(item(progs, 0), NULL);
+            if (staged) {
+                void *row = readback(x_id, row_b);
+                memcpy(staged + (size_t)t * row_b, row, row_b);
+                free(row);
+            }
+            position += 1;
+        }
+        if (staged) {
+            check(yg_write(gpu, x_buf, 0, staged, n * row_b), "stage middle hidden rows");
+            free(staged);
+        }
+        position = saved_pos;
+        return;
+    }
+    (void)emit;
     current_seq_len = n;
-    check(yg_write(gpu, buffer_id(number(image, "x")), 0, data, bytes), "activation upload");
-    execute(item(need(image, "programs"), n-1), NULL);
+    check(yg_write(gpu, x_buf, 0, data, bytes), "activation upload");
+    execute(item(progs, n - 1), NULL);
 }
 static void prepare_backend(void) {
     validate_target();
@@ -380,6 +592,295 @@ static void prepare_backend(void) {
     pipelines = array(count(need(image, "shaders")), 4);
  }
 static void load_stage(void) {
-    load_buffers(number(image, "testBuffers"), count(need(image, "buffers")));
+    J *all_buffers = need(image, "buffers");
+    load_buffers(field(image, "testBuffers") ? number(image, "testBuffers") : 0, count(all_buffers));
+    J *all_shaders = need(image, "shaders");
+    for (size_t s = 0; s < count(all_shaders); s++) {
+        if (!pipelines[s])
+            pipelines[s] = compile_shader(item(all_shaders, s));
+    }
+    J *all_bindings = need(image, "bindings");
+    for (size_t b = 0; b < count(all_bindings); b++) {
+        if (bindings[b]) continue;
+        J *entries = item(item(all_bindings, b), 1);
+        int ready = 1;
+        for (size_t k = 0; k < count(entries); k += 3) {
+            uint32_t id = num(item(entries, k));
+            if (id >= count(all_buffers) || !buffers[id]) {
+                ready = 0;
+                break;
+            }
+        }
+        if (ready) (void)binding((uint32_t)b);
+    }
+#ifdef YGARATY_PACKED_METAL
+    metal_flush_archive(gpu);
+#endif
 }
 static void close_stage(void) { free(buffers); free(pipelines); free(bindings); }
+
+// ---------------------------------------------------------------------------
+// Multi-token speculative verification, recurrent state rollback & resident drafter
+// ---------------------------------------------------------------------------
+static int has_verify_program(void) {
+    return image != NULL && field(image, "verify") != NULL;
+}
+
+static uint32_t verify_max_drafts(void) {
+    J *v = image ? field(image, "verify") : NULL;
+    return v ? number(v, "maxDrafts") : 0;
+}
+
+static void verify_tokens_step(const uint32_t *ids, uint32_t n) {
+    J *v = need(image, "verify");
+    uint32_t max_tok = number(v, "maxTokens");
+    uint32_t capacity = number(image, "capacity"), vocab = number(image, "vocab");
+    check(ids && n >= 2 && n <= max_tok && position <= capacity && n <= capacity - position,
+          "invalid speculative verify token batch");
+    uint32_t padded[8] = {0};
+    for (uint32_t i = 0; i < n; ++i) {
+        check(ids[i] < vocab, "speculative draft token outside vocabulary");
+        padded[i] = ids[i];
+    }
+    check(yg_write(gpu, buffer_id(number(image, "ids")), 0, padded, max_tok * sizeof(uint32_t)),
+          "verify token input");
+    current_seq_len = n;
+    execute(need(v, "program"), NULL);
+}
+
+static void verify_hidden_step(const void *data, uint32_t bytes, uint32_t n) {
+    J *v = need(image, "verify");
+    uint32_t max_tok = number(v, "maxTokens");
+    uint32_t capacity = number(image, "capacity");
+    check(data && n >= 2 && n <= max_tok && position <= capacity && n <= capacity - position &&
+              bytes == n * hidden_row_bytes,
+          "invalid speculative verify hidden batch");
+    check(yg_write(gpu, buffer_id(number(image, "x")), 0, data, bytes), "verify hidden upload");
+    current_seq_len = n;
+    execute(need(v, "program"), NULL);
+}
+
+static void read_verify_tokens(uint32_t *out, uint32_t n) {
+    J *v = need(image, "verify");
+    check(n >= 1 && n <= number(v, "maxTokens"), "invalid verify readback count");
+    uint32_t *raw = readback(number(v, "tokensBuffer"), n * sizeof(uint32_t));
+    uint32_t vocab = number(image, "vocab");
+    for (uint32_t i = 0; i < n; ++i) {
+        check(raw[i] < vocab, "invalid GPU verify token");
+        out[i] = raw[i];
+    }
+    free(raw);
+}
+
+static void commit_verify_state(uint32_t kept, uint32_t drafted) {
+    check(kept <= drafted, "kept exceeds drafted");
+    if (kept < drafted) {
+        J *v = need(image, "verify");
+        uint32_t snap_bytes = number(v, "snapshotBytes");
+        J *rb = field(v, "rollback");
+        if (snap_bytes > 0 && rb && count(rb) > 0 && field(v, "ckptBuffer") &&
+            !json_object_is_type(field(v, "ckptBuffer"), json_type_null)) {
+            uint32_t ckpt_id = buffer_id(number(v, "ckptBuffer"));
+            size_t n_ops = count(rb);
+            uint32_t *cmd = array(n_ops, 6 * sizeof(uint32_t));
+            for (size_t i = 0; i < n_ops; ++i) {
+                J *e = item(rb, i);
+                cmd[i * 6 + 0] = 1; // YG_CMD_COPY
+                cmd[i * 6 + 1] = ckpt_id;
+                cmd[i * 6 + 2] = buffer_id(number(e, "stateBuffer"));
+                cmd[i * 6 + 3] = kept * snap_bytes + number(e, "offset");
+                cmd[i * 6 + 4] = 0;
+                cmd[i * 6 + 5] = number(e, "bytes");
+            }
+            double unused = 0;
+            check(yg_execute(gpu, cmd, (uint32_t)n_ops, 0, &unused), "verify state rollback");
+            free(cmd);
+        }
+    }
+    position += 1 + kept;
+}
+
+typedef struct {
+    J *image;
+    uint32_t *buffers, *pipelines, *bindings;
+    uint32_t position, first_layer, last_layer, model_layers, hidden_row_bytes;
+} StageSlot;
+
+static StageSlot draft_slot;
+static int draft_loaded;
+static uint32_t draft_ckpt_gpu;
+static uint32_t draft_snap_bytes;
+static uint32_t draft_max_k;
+static uint32_t draft_last_m;
+static uint32_t draft_last_tail_tok;
+
+static void swap_stage_slot(StageSlot *s) {
+    J *ti = image; image = s->image; s->image = ti;
+    uint32_t *tb = buffers; buffers = s->buffers; s->buffers = tb;
+    uint32_t *tp = pipelines; pipelines = s->pipelines; s->pipelines = tp;
+    uint32_t *tg = bindings; bindings = s->bindings; s->bindings = tg;
+    uint32_t tpos = position; position = s->position; s->position = tpos;
+    uint32_t tf = first_layer; first_layer = s->first_layer; s->first_layer = tf;
+    uint32_t tl = last_layer; last_layer = s->last_layer; s->last_layer = tl;
+    uint32_t tm = model_layers; model_layers = s->model_layers; s->model_layers = tm;
+    uint32_t th = hidden_row_bytes; hidden_row_bytes = s->hidden_row_bytes; s->hidden_row_bytes = th;
+}
+
+static int draft_is_loaded(void) { return draft_loaded; }
+
+static void draft_open_and_load(const char *file, uint32_t max_k) {
+    if (!file || !file[0] || max_k == 0)
+        return;
+    uint64_t saved_alloc = allocated, saved_budget = budget;
+    budget = 0;
+    swap_stage_slot(&draft_slot);
+    image = json_object_from_file(file);
+    check(image != NULL && number(image, "format") == 2, "invalid draft stage image");
+    J *cfg = need(need(image, "manifest"), "config");
+    first_layer = 0;
+    model_layers = last_layer = number(cfg, "layers");
+    hidden_row_bytes = number(cfg, "hidden") * sizeof(float);
+    prepare_backend();
+    load_stage();
+
+    draft_max_k = max_k;
+    draft_snap_bytes = 0;
+    J *rec = field(image, "recurrentStates");
+    J *all_bufs = need(image, "buffers");
+    for (size_t i = 0; rec && i < count(rec); ++i) {
+        uint32_t bid = num(item(rec, i));
+        draft_snap_bytes += number(item(all_bufs, bid), "size");
+    }
+    if (draft_snap_bytes > 0 && max_k > 1) {
+        draft_ckpt_gpu = yg_buffer(gpu, (max_k - 1) * draft_snap_bytes, 140);
+        check(draft_ckpt_gpu != 0, "allocate draft checkpoint buffer");
+    }
+    reset_state();
+    swap_stage_slot(&draft_slot);
+    uint64_t draft_bytes = allocated - saved_alloc;
+    allocated = saved_alloc;
+    budget = saved_budget;
+    draft_loaded = 1;
+    printf("Loaded resident neural drafter (%s): %.1f MiB, up to %u draft tokens/step\n",
+           file, (double)draft_bytes / (1024.0 * 1024.0), max_k);
+    fflush(stdout);
+}
+
+static void draft_copy_recurrent_locked(uint32_t slot, int to_ckpt) {
+    if (!draft_ckpt_gpu || draft_snap_bytes == 0)
+        return;
+    J *rec = field(image, "recurrentStates");
+    if (!rec || count(rec) == 0)
+        return;
+    J *all_bufs = need(image, "buffers");
+    size_t n_ops = count(rec);
+    uint32_t *cmd = array(n_ops, 6 * sizeof(uint32_t));
+    uint32_t off = slot * draft_snap_bytes;
+    for (size_t i = 0; i < n_ops; ++i) {
+        uint32_t bid = num(item(rec, i));
+        uint32_t sz = number(item(all_bufs, bid), "size");
+        uint32_t dev_buf = buffer_id(bid);
+        cmd[i * 6 + 0] = 1;
+        cmd[i * 6 + 1] = to_ckpt ? dev_buf : draft_ckpt_gpu;
+        cmd[i * 6 + 2] = to_ckpt ? draft_ckpt_gpu : dev_buf;
+        cmd[i * 6 + 3] = to_ckpt ? 0 : off;
+        cmd[i * 6 + 4] = to_ckpt ? off : 0;
+        cmd[i * 6 + 5] = sz;
+        off += sz;
+    }
+    double unused = 0;
+    check(yg_execute(gpu, cmd, (uint32_t)n_ops, 0, &unused), "draft state copy");
+    free(cmd);
+}
+
+static void draft_reset_state(void) {
+    if (!draft_loaded)
+        return;
+    swap_stage_slot(&draft_slot);
+    reset_state();
+    swap_stage_slot(&draft_slot);
+    draft_last_m = 0;
+}
+
+static void draft_prefill(const uint32_t *ids, uint32_t n) {
+    if (!draft_loaded || n == 0)
+        return;
+    swap_stage_slot(&draft_slot);
+    uint32_t lim = field(image, "prefillSingle") ? prefill_max_tile() : 1;
+    for (uint32_t i = 0; i < n; i += lim) {
+        uint32_t k = (n - i < lim) ? (n - i) : lim;
+        submit_step(ids + i, k, 0);
+    }
+    swap_stage_slot(&draft_slot);
+    draft_last_m = 0;
+}
+
+static void draft_feed_one(uint32_t tok) {
+    if (!draft_loaded)
+        return;
+    swap_stage_slot(&draft_slot);
+    submit_step(&tok, 1, 0);
+    swap_stage_slot(&draft_slot);
+    draft_last_m = 0;
+}
+
+static uint32_t draft_propose_neural(uint32_t confirmed_tok, uint32_t max_m,
+                                     int (*stop_fn)(uint32_t), uint32_t *out_drafts) {
+    if (!draft_loaded || max_m == 0)
+        return 0;
+    if (max_m > draft_max_k)
+        max_m = draft_max_k;
+    swap_stage_slot(&draft_slot);
+    uint32_t cap = number(image, "capacity");
+    if (position + max_m > cap)
+        max_m = (position < cap) ? (cap - position) : 0;
+    uint32_t actual_m = 0;
+    for (uint32_t j = 0; j < max_m; ++j) {
+        uint32_t in_tok = (j == 0) ? confirmed_tok : out_drafts[j - 1];
+        submit_step(&in_tok, 1, 1);
+        uint32_t d = read_token();
+        out_drafts[j] = d;
+        actual_m = j + 1;
+        if (j + 1 < max_m)
+            draft_copy_recurrent_locked(j, 1);
+        if (stop_fn && stop_fn(d))
+            break;
+    }
+    swap_stage_slot(&draft_slot);
+    draft_last_m = actual_m;
+    if (actual_m > 0)
+        draft_last_tail_tok = out_drafts[actual_m - 1];
+    return actual_m;
+}
+
+static void draft_commit_state(uint32_t kept) {
+    if (!draft_loaded || draft_last_m == 0)
+        return;
+    uint32_t m = draft_last_m;
+    draft_last_m = 0;
+    swap_stage_slot(&draft_slot);
+    uint32_t base_pos = position - m;
+    if (kept + 1 < m) {
+        draft_copy_recurrent_locked(kept, 0);
+        position = base_pos + 1 + kept;
+    } else if (kept + 1 == m) {
+        position = base_pos + m;
+    } else {
+        submit_step(&draft_last_tail_tok, 1, 0);
+    }
+    swap_stage_slot(&draft_slot);
+}
+
+static void draft_close_stage(void) {
+    if (!draft_loaded)
+        return;
+    if (draft_ckpt_gpu) {
+        yg_release_buffer(gpu, draft_ckpt_gpu);
+        draft_ckpt_gpu = 0;
+    }
+    swap_stage_slot(&draft_slot);
+    json_object_put(image);
+    close_stage();
+    swap_stage_slot(&draft_slot);
+    draft_loaded = 0;
+}

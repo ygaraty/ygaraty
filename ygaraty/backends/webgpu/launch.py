@@ -351,7 +351,9 @@ def _add_launch_arguments(parser):
         help="GPU worker count (default: 1 for 'run', 2 for Qwen4 'launch')",
     )
     parser.add_argument(
-        "--context", type=int, help="Context tokens (checkpoint default: 4096)"
+        "--context", type=int,
+        help="Total prompt and reply tokens. Checkpoint default: 4096. "
+             "Verified one-worker Metal presets support 32768."
     )
     parser.add_argument(
         "--max-tokens",
@@ -567,9 +569,14 @@ def _run(args, quiet_json=False):
 
     if not (args.bundle or args.bundle_url) and args.checkpoint is None:
         from .checkpoints.source import parse_model_ref, resolve_model_source
+        from .downloads import PUBLIC_PRESETS
 
         ref = parse_model_ref(args.model, quant=getattr(args, "quant", None))
-        if ref.kind in ("local_file", "local_dir", "hf_repo"):
+        is_hf_only_alias = (
+            ref.kind == "registry_alias"
+            and not any(m == ref.target for (m, _) in PUBLIC_PRESETS)
+        )
+        if ref.kind in ("local_file", "local_dir", "hf_repo") or is_hf_only_alias:
             layout = resolve_model_source(
                 args.model,
                 quant=getattr(args, "quant", None),
@@ -761,6 +768,9 @@ def _run(args, quiet_json=False):
                 args.memory_gb,
                 reports_out=memory_reports,
             )
+    if getattr(args, "metal_tape_only", False):
+        route, turn_config = resolve_network(args)
+        launch.metal_tape_only = True
     launch.route, launch.turn_config = route, turn_config
     label = {
         "relay": "coordinator relay",
@@ -852,7 +862,21 @@ def fetch_public_bundle(args, contributors, memory_reports):
             "use --checkpoint to rebuild"
         )
 
+    from ..native.qwen35_context import VERIFIED, WINDOW, extended_manifest, write_extended_manifest
+
+    extended = (preset is not None and args.model in VERIFIED and contributors == 1
+                and args.context > preset.context)
+    if extended and args.context > WINDOW:
+        raise ValueError(f"{args.model} has a verified one-worker Metal window of {WINDOW} tokens")
+    if extended:
+        if args.slots != 1 or getattr(args, "route", "auto") not in ("auto", "relay"):
+            raise ValueError("The extended Metal window requires one chat slot and coordinator relay")
+        args.route = "relay"
+        args.metal_tape_only = True
+
     def configure_memory(data):
+        if extended:
+            data = extended_manifest(data, args.model)
         args.memory_gb = report_memory(
             data,
             contributors,
@@ -863,17 +887,18 @@ def fetch_public_bundle(args, contributors, memory_reports):
             reports_out=memory_reports,
         )
 
-    serve_weights = getattr(args, "serve_weights", False)
+    serve_weights = extended or getattr(args, "serve_weights", False)
     print(
         f"Checking the {args.model} bundle"
         + (" and downloading its weights" if serve_weights else "")
         + "…",
         flush=True,
     )
-    return fetch_workspace_bundle(
+    bundle = fetch_workspace_bundle(
         url,
         args.workspace / ("model" if serve_weights else "remote-model"),
         contributors=contributors,
         on_manifest=configure_memory,
         weights=serve_weights,
     )
+    return write_extended_manifest(bundle, args.model) if extended else bundle

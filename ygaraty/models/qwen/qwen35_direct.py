@@ -18,7 +18,6 @@ from ygaraty.compiler.gguf_planner import (
     plan_distributed_stages,
 )
 from ygaraty.compiler.kernel_registry import link_stage_image
-from ygaraty.compiler.tape_inference import lower_tape_to_stage_ir
 
 from .qwen35_tape import build_qwen35_tape
 
@@ -34,7 +33,11 @@ def inspect_qwen35_gguf(
     paths = expected if all(cand.is_file() for cand in expected) else [p]
     header = gguf_remote.read_split_headers(paths)
 
-    layers = int(header.get("block_count"))
+    blocks = int(header.get("block_count"))
+    prediction_blocks = int(header.get("nextn_predict_layers", 0))
+    if not 0 <= prediction_blocks < blocks:
+        raise ValueError(f"Invalid GGUF prediction layer count {prediction_blocks} for {blocks} blocks")
+    layers = blocks - prediction_blocks
     hidden = int(header.get("embedding_length"))
     inter = int(header.get("feed_forward_length"))
     heads = int(header.get("attention.head_count"))
@@ -70,6 +73,8 @@ def inspect_qwen35_gguf(
             "heads": heads,
             "kv_heads": kv_heads,
             "head_dim": head_dim,
+            "rope_base": float(header.get("rope.freq_base", 10000000)),
+            "rotary": int(header.get("rope.dimension_count", head_dim // 4)),
             "kh": kh,
             "vh": vh,
             "dh": dh,
@@ -93,9 +98,15 @@ def compile_qwen35_direct_stage(
     context: int | None = None,
     slots: int = 1,
     fuse_projections: bool = True,
+    fold_rms_norm: bool = False,
     compile_spirv: bool = False,
+    projection_tile: int | None = None,
+    tensor_prefill: bool = False,
+    verify_drafts: int = 0,
 ) -> dict[str, Any]:
     """Compile a direct-GGUF Qwen3.5/S5 slice [first, last) via ShapeTape -> StageImageV2."""
+    from ygaraty.compiler.tape_inference import lower_tape_to_stage_ir
+
     tape = build_qwen35_tape(
         manifest,
         first,
@@ -103,6 +114,7 @@ def compile_qwen35_direct_stage(
         context=context,
         slots=slots,
         fuse_projections=fuse_projections,
+        fold_rms_norm=fold_rms_norm,
     )
     portable = lower_tape_to_stage_ir(
         tape,
@@ -110,6 +122,15 @@ def compile_qwen35_direct_stage(
         first=first,
         last=last,
         context=context,
+        tile_attention=(
+            target == "metal"
+            or tensor_prefill
+            or projection_tile is not None
+            or verify_drafts > 0
+        ),
+        projection_tile=projection_tile,
+        tensor_prefill=tensor_prefill,
+        verify_drafts=verify_drafts,
     )
     if target == "portable":
         return portable

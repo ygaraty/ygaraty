@@ -151,12 +151,17 @@ class StageImageV2Builder:
             )
         return self.shader_ids[kernel_id]
 
-    def _bind(self, kernel_id: str, buffer_names: Sequence[str]) -> int:
+    def _bind(self, kernel_id: str, buffer_names: Sequence[str], *,
+              slices: Mapping[str, tuple[int, int]] | None = None) -> int:
         shader_id = self.register_shader(kernel_id)
         entries: list[int] = []
         for name in buffer_names:
             idx = self.names[name]
-            entries.extend((idx, 0, self.data["buffers"][idx]["size"]))
+            capacity = self.data["buffers"][idx]["size"]
+            offset, length = (slices or {}).get(name, (0, capacity))
+            if offset < 0 or length <= 0 or offset + length > capacity:
+                raise ValueError(f"Invalid binding range for {name}: {offset}+{length}/{capacity}")
+            entries.extend((idx, offset, length))
         descriptor = (shader_id, tuple(entries))
         if descriptor not in self.binding_ids:
             self.binding_ids[descriptor] = len(self.data["bindings"])
@@ -174,13 +179,14 @@ class StageImageV2Builder:
         buffer_names: Sequence[str],
         grid: tuple[int, int, int] | list[int],
         *,
+        slices: Mapping[str, tuple[int, int]] | None = None,
         push: Sequence[int] = (),
         push_patches: Sequence[tuple[int, str]] = (),
     ) -> dict[str, Any]:
         """Emit a compute dispatch with optional push constants and runtime var patches."""
         if self.batch is None:
             raise RuntimeError("Call begin_batch() before emitting commands")
-        binding_id = self._bind(kernel_id, buffer_names)
+        binding_id = self._bind(kernel_id, buffer_names, slices=slices)
         if not push and not push_patches:
             cmd: Any = [binding_id, int(grid[0]), int(grid[1]), int(grid[2])]
             self.batch["commands"].append(cmd)
@@ -292,12 +298,14 @@ class StageImageV2Builder:
             raise ValueError(f"Unsupported sample mode: {mode}")
         if vocab < 1:
             raise ValueError("vocab must be >= 1")
+        argmax_binding = self._bind("argmax_vocab", [logits_buffer, token_buffer])
         cmd = {
             "op": "sample",
             "logitsBuffer": self.names[logits_buffer],
             "tokenBuffer": self.names[token_buffer],
             "vocab": int(vocab),
             "mode": mode,
+            "argmaxBinding": argmax_binding,
         }
         self.batch["commands"].append(cmd)
         return cmd
@@ -368,6 +376,9 @@ def _validate_command(
                 raise ValueError("pushPatches entry must be an object")
             if patch.get("var") not in RUNTIME_PUSH_VARS:
                 raise ValueError(f"Unknown push patch var: {patch.get('var')!r}")
+            if "offset" in patch and (patch.get("var") != "position"
+                    or type(patch["offset"]) is not int or not 0 <= patch["offset"] < 64):
+                raise ValueError("Invalid prompt row offset")
             w = patch.get("word")
             if not isinstance(w, int) or not 0 <= w < len(push):
                 raise ValueError(f"Push patch word {w!r} out of range")
@@ -406,6 +417,10 @@ def _validate_command(
             raise ValueError(f"Invalid sample vocab: {vocab!r}")
         if mode not in SAMPLE_MODES:
             raise ValueError(f"Invalid sample mode: {mode!r}")
+        if "argmaxBinding" in cmd:
+            ab = cmd["argmaxBinding"]
+            if not isinstance(ab, int) or not 0 <= ab < num_bindings:
+                raise ValueError(f"Invalid sample argmaxBinding: {ab!r}")
 
 
 def validate_stage_image(image: Mapping[str, Any]) -> None:
@@ -475,6 +490,15 @@ def validate_stage_image(image: Mapping[str, Any]) -> None:
 
     for prog in programs:
         _validate_program(prog)
+
+    for width, prog in image.get("prefillTiles", {}).items():
+        if width not in ("16", "32", "64", "128", "256", "512"):
+            raise ValueError("Invalid prompt tile width")
+        _validate_program(prog)
+
+    for key in ("prefillFour", "prefillSingle", "prefillHead"):
+        if key in image:
+            _validate_program(image[key])
 
     if "speculative" in image:
         spec = image["speculative"]

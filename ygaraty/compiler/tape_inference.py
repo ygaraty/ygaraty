@@ -9,6 +9,7 @@ Image with buffer liveness arena allocation, ready for
 
 from __future__ import annotations
 
+import struct
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from typing import Any
 from ygaraty.models.qwen.qwen4_tape import build_qwen4_tape
 
 from .arena import allocate_arena
+from .kernel_registry import DENSE_GEMV
 from .shapes import ShapeTape
 from .stage_ir import StageImageV2Builder, _ceildiv
 
@@ -30,6 +32,11 @@ def lower_tape_to_stage_ir(
     last: int,
     context: int | None = None,
     target: str = "portable-ir-v2",
+    admission: Mapping[str, Any] | None = None,
+    tile_attention: bool = False,
+    projection_tile: int | None = None,
+    tensor_prefill: bool = False,
+    verify_drafts: int = 0,
 ) -> dict[str, Any]:
     """Lower any inference ShapeTape into a validated format-2 Stage Image IR."""
     cfg = manifest["config"]
@@ -40,7 +47,12 @@ def lower_tape_to_stage_ir(
     hc = int(cfg.get("hc", 4))
     top_k = int(cfg.get("top_k", 8))
     experts = int(cfg.get("experts", 256))
-    vocab = int(tensors["token_embd.weight"]["shape"][0]) if "token_embd.weight" in tensors else 0
+    if "token_embd.weight" in tensors:
+        vocab = int(tensors["token_embd.weight"]["shape"][0])
+    elif "output.weight" in tensors:
+        vocab = int(tensors["output.weight"]["shape"][0])
+    else:
+        vocab = int(cfg.get("vocab", 0))
 
     builder = StageImageV2Builder(
         manifest,
@@ -49,6 +61,10 @@ def lower_tape_to_stage_ir(
         capacity=ctx,
         vocab=vocab,
     )
+
+    if admission:
+        from ygaraty.backends.native.tape_stage import add_admission
+        add_admission(builder, admission)
 
     def _gguf(buf_name: str, tensor_name: str | None) -> str | None:
         if not tensor_name or tensor_name not in tensors:
@@ -70,23 +86,47 @@ def lower_tape_to_stage_ir(
         return buf_name
 
     # Shared scratch buffers
+    is_q3moe = cfg.get("family") == "qwen3moe"
     inter = int(cfg.get("intermediate", hidden * 3))
-    builder.buffer("ids", 64 * 4)
+    builder.buffer("ids", 512 * 4)
     builder.buffer("x", hidden * hc * 4)
-    builder.buffer("h", hidden * 4)
-    builder.buffer("mlp_act", max(inter, hidden) * 4)
-    builder.buffer("mlp_up", max(inter, hidden) * 4)
-    builder.buffer("qkv_buf", max(inter, hidden * 4) * 4)
-    builder.buffer("ple_in", hidden * 4)
+    builder.buffer("h", max(hidden, cfg.get("vh", 0)*cfg.get("dh", 0),
+                            cfg.get("heads", 0)*cfg.get("head_dim", 0)) * 4)
+    if not is_q3moe:
+        builder.buffer("mlp_act", max(inter, hidden) * 4)
+        builder.buffer("mlp_up", max(inter, hidden) * 4)
+    # Fused and separate projections use the same packed layout consumed by
+    # convolution/attention. Offset each separate write within its layer.
+    projection_slices = {}
+    projection_rows = 0
+    packed_roles = {"qkv", "gate", "alpha", "beta", "attn_q", "attn_k", "attn_v"}
+    layer_rows = {}
+    for node in tape.nodes:
+        if node.op in ("fused_qkv_gate_ab", "fused_attn_qkv"):
+            projection_rows = max(projection_rows, int(node.shape[-1]))
+        elif node.op == "matmul" and node.attrs.get("role") in packed_roles:
+            layer = node.attrs["layer"]
+            offset = layer_rows.get(layer, 0)
+            rows = int(node.shape[-1])
+            projection_slices[node.id] = (offset * 4, rows * 4)
+            layer_rows[layer] = offset + rows
+            projection_rows = max(projection_rows, offset + rows)
+    qkv_elems = max(projection_rows, hidden) if is_q3moe else max(inter, hidden * 4, projection_rows)
+    builder.buffer("qkv_buf", qkv_elems * 4)
+    if not is_q3moe:
+        builder.buffer("ple_in", hidden * 4)
+    builder.buffer("moe_h", hidden * 4)
     builder.buffer("router_logits", experts * 4)
     builder.buffer("expert_ids", top_k * 4)
     builder.buffer("expert_weights", top_k * 4)
-    builder.buffer("moe_fgu_out", top_k * hidden * 4)
-    builder.buffer("moe_down_out", top_k * hidden * 4)
-    builder.buffer("qsa_indirect_args", 16)
+    fgu_elems = int(cfg.get("expert_ffn", hidden)) if is_q3moe else max(hidden, int(cfg.get("expert_ffn", 0)))
+    builder.buffer("moe_fgu_out", top_k * fgu_elems * 4)
+    if not is_q3moe:
+        builder.buffer("moe_down_out", top_k * hidden * 4)
+        builder.buffer("qsa_indirect_args", 16)
     builder.buffer("token", 4)
     if vocab > 0 and any(n.op == "sample" for n in tape.nodes):
-        builder.buffer("logits", vocab * 4)
+        builder.data["logits"] = builder.buffer("logits", vocab * 4)
 
     builder.data["ids"] = builder.names["ids"]
     builder.data["x"] = builder.names["x"]
@@ -98,6 +138,7 @@ def lower_tape_to_stage_ir(
     spec_node = None
     kv_by_layer: dict[int, str] = {}
 
+    body_end = None
     for node in tape.nodes:
         op = node.op
         a = node.attrs
@@ -105,7 +146,16 @@ def lower_tape_to_stage_ir(
             continue
         elif op == "embedding":
             w = _gguf("w_token_embd", a.get("weight"))
-            if w:
+            if cfg.get("family") in ("qwen35", "qwen3moe"):
+                meta = tensors[a["weight"]]
+                embedding = {"Q4_K": "embed_q4k", "Q6_K": "embed_q6k"}.get(meta["kind"])
+                if embedding is None:
+                    raise ValueError(f"{a['weight']}: unsupported embedding format {meta['kind']}")
+                builder.emit_dispatch(
+                    embedding, ["ids", w, "x"], (_ceildiv(hidden, 128), 1, 1),
+                    push=[hidden, meta["nbytes"] // vocab, 0, 0],
+                )
+            elif w:
                 builder.emit_dispatch(
                     "embed_hc_init",
                     ["ids", w, "x"],
@@ -129,14 +179,18 @@ def lower_tape_to_stage_ir(
                 push=[a["layer"], a["hidden"], a["hc"], 0],
             )
         elif op == "rms_norm":
+            if a.get("weight") == "output_norm.weight":
+                body_end = len(decode_program[0]["commands"])
             layer = a["layer"]
             w = _gguf(f"w_{node.id}_norm", a.get("weight"))
             bufs = ["x", w, "h"] if w else ["x", "h"]
+            eps_bits = struct.unpack("<I", struct.pack("<f", float(cfg.get("eps", 1e-6))))[0]
             builder.emit_dispatch(
                 "rms_norm",
                 bufs,
                 (1, 1, 1),
-                push=[layer, a["hidden"], 0, 0],
+                push=([hidden, 1, hidden, hidden, hidden, hidden, 0, eps_bits]
+                      if cfg.get("family") in ("qwen35", "qwen3moe") else [layer, a["hidden"], 0, 0]),
             )
         elif op == "fused_qkv_gate_ab":
             layer = a["layer"]
@@ -144,13 +198,64 @@ def lower_tape_to_stage_ir(
             w_gate = _gguf(f"w_{layer}_gate", a.get("weight_gate"))
             w_a = _gguf(f"w_{layer}_alpha", a.get("weight_alpha"))
             w_b = _gguf(f"w_{layer}_beta", a.get("weight_beta"))
-            bufs = ["h", "qkv_buf"] + [w for w in (w_qkv, w_gate, w_a, w_b) if w]
-            builder.emit_dispatch(
-                "fused_qkv_gate_ab",
-                bufs,
-                (_ceildiv(a["conv_dim"] + a["val_dim"], 64), 1, 1),
-                push=[layer, a["hidden"], a["conv_dim"], a["val_dim"]],
+            total_rows = a["conv_dim"] + a["val_dim"] + 2 * a["vh"]
+            if a.get("weight_norm"):
+                _qc = {"Q4_K": 0, "Q5_K": 1, "Q6_K": 2, "Q8_0": 3}
+                w_norm = _gguf(f"w_{layer}_attn_norm", a.get("weight_norm"))
+                kinds_mask = (
+                    _qc[tensors[a["weight_qkv"]]["kind"]]
+                    | (_qc[tensors[a["weight_gate"]]["kind"]] << 2)
+                    | (_qc[tensors[a["weight_alpha"]]["kind"]] << 4)
+                    | (_qc[tensors[a["weight_beta"]]["kind"]] << 6)
+                )
+                bufs = ["x", "qkv_buf"] + [w for w in (w_qkv, w_gate, w_a, w_b, w_norm) if w]
+                builder.emit_dispatch(
+                    "fused_norm_qkv_gate_ab",
+                    bufs,
+                    (_ceildiv(total_rows, 8), 1, 1),
+                    push=[layer, a["hidden"], a["conv_dim"], a["val_dim"], a["vh"],
+                          kinds_mask, 0, 0],
+                )
+            else:
+                bufs = ["h", "qkv_buf"] + [w for w in (w_qkv, w_gate, w_a, w_b) if w]
+                qkv_kind = tensors[a["weight_qkv"]]["kind"]
+                mixed_flag = 2 if qkv_kind == "Q6_K" else int(qkv_kind == "Q5_K")
+                builder.emit_dispatch(
+                    "fused_qkv_gate_ab",
+                    bufs,
+                    (_ceildiv(total_rows, 4), 1, 1),
+                    push=[layer, a["hidden"], a["conv_dim"], a["val_dim"], a["vh"],
+                          mixed_flag, 0, 0],
+                )
+        elif op == "fused_attn_qkv":
+            layer = a["layer"]
+            _qc = {"Q4_K": 0, "Q5_K": 1, "Q6_K": 2, "Q8_0": 3}
+            w_q = _gguf(f"w_{layer}_attn_q", a.get("weight_q"))
+            w_k = _gguf(f"w_{layer}_attn_k", a.get("weight_k"))
+            w_v = _gguf(f"w_{layer}_attn_v", a.get("weight_v"))
+            kinds_mask = (
+                _qc[tensors[a["weight_q"]]["kind"]]
+                | (_qc[tensors[a["weight_k"]]["kind"]] << 2)
+                | (_qc[tensors[a["weight_v"]]["kind"]] << 4)
             )
+            total_rows = a["q_dim"] + 2 * a["kv_dim"]
+            if a.get("weight_norm"):
+                w_norm = _gguf(f"w_{layer}_attn_norm", a.get("weight_norm"))
+                bufs = ["x", "qkv_buf"] + [w for w in (w_q, w_k, w_v, w_norm) if w]
+                builder.emit_dispatch(
+                    "fused_norm_attn_qkv",
+                    bufs,
+                    (_ceildiv(total_rows, 8), 1, 1),
+                    push=[layer, a["hidden"], a["q_dim"], a["kv_dim"], kinds_mask, 0, 0, 0],
+                )
+            else:
+                bufs = ["h", "qkv_buf"] + [w for w in (w_q, w_k, w_v) if w]
+                builder.emit_dispatch(
+                    "fused_attn_qkv",
+                    bufs,
+                    (_ceildiv(total_rows, 8), 1, 1),
+                    push=[layer, a["hidden"], a["q_dim"], a["kv_dim"], kinds_mask, 0, 0, 0],
+                )
         elif op == "causal_conv1d":
             layer = a["layer"]
             conv_name = f"conv_state_{layer}"
@@ -160,11 +265,8 @@ def lower_tape_to_stage_ir(
             w = _gguf(f"w_{layer}_conv1d", a.get("weight"))
             bufs = ["qkv_buf", conv_name] + ([w] if w else [])
             builder.emit_dispatch(
-                "delta_conv",
-                bufs,
-                (_ceildiv(a["conv_dim"], 64), 1, 1),
-                push=[layer, 0, a["conv_dim"], a["kernel"]],
-                push_patches=[(1, "position")],
+                "q35_conv", bufs, (_ceildiv(a["conv_dim"], 128), 1, 1),
+                push=[a["conv_dim"], a["kernel"], 0, 0],
             )
         elif op == "grouped_attention":
             layer = a["layer"]
@@ -173,41 +275,165 @@ def lower_tape_to_stage_ir(
             if kv_name not in builder.names:
                 builder.buffer(kv_name, a["slots"] * a["context"] * kv_dim * 2 * 2)
                 builder.mark_reset(kv_name)
+            if a["head_dim"] != 256 or a["heads"] % a["kv_heads"]:
+                raise ValueError("Qwen3.5 Metal attention requires 256-wide grouped heads")
+            base = struct.unpack("<I", struct.pack("<f", cfg.get("rope_base", 10000000)))[0]
+            args = [a["heads"], a["kv_heads"], a["head_dim"], 0,
+                    cfg.get("rotary", 64), a["context"], base, 0]
+            qw = _gguf(f"q_norm_{layer}", f"blk.{layer}.attn_q_norm.weight")
+            kw = _gguf(f"k_norm_{layer}", f"blk.{layer}.attn_k_norm.weight")
+            builder.emit_dispatch("q35_qk", ["qkv_buf", qw, kw, kv_name],
+                                  (a["heads"]+a["kv_heads"], 1, 1),
+                                  push=args, push_patches=[(3, "position")])
+            if tile_attention and a["context"] >= 512:
+                tile = 128
+                tiles = _ceildiv(a["context"], tile)
+                partial = "attention_partials"
+                if partial not in builder.names:
+                    builder.buffer(partial, a["heads"] * tiles * (a["head_dim"] + 4) * 4)
+                args = [*args[:-1], tile]
+                builder.emit_dispatch("q35_attention_tile", ["qkv_buf", kv_name, partial],
+                                      (tiles, a["heads"], 1), push=args, push_patches=[(3, "position")])
+                builder.emit_dispatch("q35_attention_merge", ["qkv_buf", partial, "h"],
+                                      (a["heads"], 1, 1), push=args, push_patches=[(3, "position")])
+            else:
+                builder.emit_dispatch("q35_attention", ["qkv_buf", kv_name, "h"],
+                                      (a["heads"], 1, 1), push=args, push_patches=[(3, "position")])
+        elif op == "qwen3moe_attention":
+            layer = a["layer"]
+            kv_name = f"kv_f16_{layer}"
+            kv_dim = a["kv_heads"] * a["head_dim"]
+            if kv_name not in builder.names:
+                builder.buffer(kv_name, a["slots"] * a["context"] * kv_dim * 2 * 2)
+                builder.mark_reset(kv_name)
+            if a["head_dim"] != 128 or a["heads"] % a["kv_heads"]:
+                raise ValueError("Qwen3-MoE attention requires 128-wide grouped heads")
+            base_bits = struct.unpack("<I", struct.pack("<f", float(cfg.get("rope_base", 10000000.0))))[0]
+            tile = 128
+            tiles = _ceildiv(a["context"], tile)
+            partial = "attention_partials"
+            if partial not in builder.names:
+                builder.buffer(partial, a["heads"] * tiles * (a["head_dim"] + 4) * 4)
+            args = [a["heads"], a["kv_heads"], a["head_dim"], 0,
+                    int(cfg.get("rotary", a["head_dim"])), a["context"], base_bits, tile]
+            qw = _gguf(f"q_norm_{layer}", a.get("weight_qn") or f"blk.{layer}.attn_q_norm.weight")
+            kw = _gguf(f"k_norm_{layer}", a.get("weight_kn") or f"blk.{layer}.attn_k_norm.weight")
+            builder.emit_dispatch("q3moe_qk", ["qkv_buf", qw, kw, kv_name],
+                                  (a["heads"] + a["kv_heads"], 1, 1),
+                                  push=args, push_patches=[(3, "position")])
+            builder.emit_dispatch("q3moe_attention_tile", ["qkv_buf", kv_name, partial],
+                                  (tiles, a["heads"], 1), push=args, push_patches=[(3, "position")])
+            builder.emit_dispatch("q3moe_attention_merge", [partial, "h"],
+                                  (a["heads"], 1, 1), push=args, push_patches=[(3, "position")])
+        elif op == "qwen3moe_router":
+            layer = a["layer"]
+            wn = _gguf(f"w_{layer}_ffn_norm", a.get("weight_norm"))
+            wr = _gguf(f"w_{layer}_router", a.get("weight_router"))
+            eps_bits = struct.unpack("<I", struct.pack("<f", float(a.get("eps", 1e-6))))[0]
+            router_push = [
+                a["hidden"], a["experts"], a["top_k"], 1,
+                int(bool(a.get("norm_topk", True))), eps_bits, 0, 0,
+            ]
             builder.emit_dispatch(
-                "grouped_attention_decode",
-                ["qkv_buf", kv_name, "h"],
-                (a["heads"], 1, 1),
-                push=[layer, 0, a["heads"], a["head_dim"]],
-                push_patches=[(1, "position")],
+                "q3moe_norm_router",
+                ["x", wn, wr, "moe_h", "router_logits"],
+                (_ceildiv(a["experts"], 8), 1, 1),
+                push=router_push,
+            )
+            builder.emit_dispatch(
+                "q3moe_topk_softmax",
+                ["router_logits", "expert_ids", "expert_weights"],
+                (1, 1, 1),
+                push=router_push,
+            )
+        elif op == "qwen3moe_fgu":
+            layer = a["layer"]
+            wg = _gguf(f"w_{layer}_gate_exps", a.get("weight_gate"))
+            wu = _gguf(f"w_{layer}_up_exps", a.get("weight_up"))
+            g_meta = tensors[a["weight_gate"]]
+            u_meta = tensors[a["weight_up"]]
+            if g_meta["kind"] != u_meta["kind"] or g_meta["kind"] not in ("Q4_K", "Q5_K", "Q6_K"):
+                raise ValueError(f"Unsupported Qwen3-MoE gate/up expert formats: {g_meta['kind']}, {u_meta['kind']}")
+            g_exp = g_meta["nbytes"] // a["experts"]
+            u_exp = u_meta["nbytes"] // a["experts"]
+            fgu_kernel = {
+                "Q4_K": "q3moe_fgu_q4k",
+                "Q5_K": "q3moe_fgu_q5k",
+                "Q6_K": "q3moe_fgu_q6k",
+            }[g_meta["kind"]]
+            builder.emit_dispatch(
+                fgu_kernel,
+                [wg, wu, "moe_h", "expert_ids", "moe_fgu_out"],
+                (_ceildiv(a["expert_ffn"], 8), a["top_k"], 1),
+                push=[
+                    a["hidden"], a["expert_ffn"], a["top_k"], 1,
+                    g_exp // a["expert_ffn"], g_exp,
+                    u_exp // a["expert_ffn"], u_exp,
+                ],
+            )
+        elif op == "qwen3moe_down_residual":
+            layer = a["layer"]
+            wd = _gguf(f"w_{layer}_down_exps", a.get("weight_down"))
+            d_meta = tensors[a["weight_down"]]
+            if d_meta["kind"] not in ("Q4_K", "Q5_K", "Q6_K"):
+                raise ValueError(f"Unsupported Qwen3-MoE down expert format: {d_meta['kind']}")
+            d_exp = d_meta["nbytes"] // a["experts"]
+            down_kernel = {
+                "Q4_K": "q3moe_down_res_q4k",
+                "Q5_K": "q3moe_down_res_q5k",
+                "Q6_K": "q3moe_down_res_q6k",
+            }[d_meta["kind"]]
+            builder.emit_dispatch(
+                down_kernel,
+                [wd, "moe_fgu_out", "expert_ids", "expert_weights", "x"],
+                (_ceildiv(a["hidden"], 8), 1, 1),
+                push=[
+                    a["hidden"], a["expert_ffn"], a["top_k"], 1,
+                    d_exp // a["hidden"], d_exp, 0, 0,
+                ],
             )
         elif op == "fused_gate_up_swiglu":
             layer = a["layer"]
             wg = _gguf(f"w_{layer}_ffn_gate", a.get("weight_gate"))
             wu = _gguf(f"w_{layer}_ffn_up", a.get("weight_up"))
-            bufs = [w for w in (wg, wu) if w] + ["h", "mlp_act"]
-            builder.emit_dispatch(
-                "fused_gate_up_swiglu",
-                bufs,
-                (_ceildiv(a["intermediate"], 4), 1, 1),
-                push=[layer, a["hidden"], a["intermediate"], 0],
-            )
+            if a.get("weight_norm"):
+                w_norm = _gguf(f"w_{layer}_mlp_norm", a.get("weight_norm"))
+                bufs = [w for w in (wg, wu) if w] + ["x", "mlp_act"] + ([w_norm] if w_norm else [])
+                builder.emit_dispatch(
+                    "fused_norm_gate_up_swiglu",
+                    bufs,
+                    (_ceildiv(a["intermediate"], 8), 1, 1),
+                    push=[layer, a["hidden"], a["intermediate"], 0],
+                )
+            else:
+                bufs = [w for w in (wg, wu) if w] + ["h", "mlp_act"]
+                builder.emit_dispatch(
+                    "fused_gate_up_swiglu",
+                    bufs,
+                    (_ceildiv(a["intermediate"], 4), 1, 1),
+                    push=[layer, a["hidden"], a["intermediate"], 0],
+                )
         elif op == "silu_mul":
             builder.emit_dispatch(
                 "silu_mul",
-                ["mlp_act", "mlp_up", "mlp_act"],
+                ["mlp_up", "mlp_act"],
                 (_ceildiv(a["intermediate"], 64), 1, 1),
-                push=[a["layer"], a["intermediate"], 0, 0],
+                push=[a["intermediate"], 0, 0, 0],
             )
         elif op == "down_residual_add":
             layer = a["layer"]
             role = a.get("role", "down")
             w = _gguf(f"w_{layer}_{role}", a.get("weight"))
+            kind = tensors[a["weight"]]["kind"]
+            if kind not in ("Q4_K", "Q5_K", "Q6_K"):
+                raise ValueError(f"{a['weight']}: unsupported residual projection format {kind}")
             src = "mlp_act" if role == "ffn_down" else "h"
             bufs = ([w] if w else []) + [src, "x"]
             builder.emit_dispatch(
-                "down_residual_add",
+                {"Q4_K": "down_residual_add_q4k", "Q5_K": "down_residual_add_q5k",
+                 "Q6_K": "down_residual_add"}[kind],
                 bufs,
-                (_ceildiv(a["out_dim"], 4), 1, 1),
+                (_ceildiv(a["out_dim"], 8), 1, 1),
                 push=[layer, a["in_dim"], a["out_dim"], 0],
             )
         elif op == "gated_delta":
@@ -215,6 +441,14 @@ def lower_tape_to_stage_ir(
             state_name = f"delta_state_{layer}"
             builder.buffer(state_name, a["slots"] * a["vh"] * a["dh"] * a["dh"] * 4)
             builder.mark_reset(state_name)
+            if cfg.get("family") == "qwen35":
+                if a["dh"] != 128:
+                    raise ValueError("Qwen3.5 DeltaNet requires 128-wide heads")
+                weights = [_gguf(f"w_{layer}_{name}", f"blk.{layer}.{name}")
+                           for name in ("ssm_a", "ssm_dt.bias", "ssm_norm.weight")]
+                builder.emit_dispatch("q35_delta", ["qkv_buf", state_name, *weights, "h"],
+                                      (a["vh"], 1, 1), push=[cfg["kh"], a["vh"], a["dh"], 0])
+                continue
             bufs = ["x", "h", state_name]
             w = _gguf(f"w_{layer}_qkv", a.get("weight"))
             if w:
@@ -301,26 +535,38 @@ def lower_tape_to_stage_ir(
                 (_ceildiv(a["hidden"], 64), 1, 1),
                 push=[a["layer"], a["top_k"], a["hidden"], a["hc"]],
             )
-        elif op == "matmul" and a.get("role") == "lm_head":
+        elif op == "matmul" and cfg.get("family") not in ("qwen35", "qwen3moe") and a.get("role") == "lm_head":
             w = _gguf("w_output", a.get("weight"))
             if w:
                 builder.emit_dispatch(
-                    "lm_head_gemv",
-                    ["x", w, "logits"],
-                    (_ceildiv(a["vocab"], 64), 1, 1),
+                    "lm_head_gemv", ["x", w, "logits"], (_ceildiv(a["vocab"], 64), 1, 1),
                     push=[a["vocab"], a["hidden"], 0, 0],
                 )
         elif op == "matmul":
-            layer = a.get("layer", 0)
             role = a.get("role", node.id)
-            w = _gguf(f"w_{layer}_{role}", a.get("weight"))
-            out_dim = int(node.shape[1])
-            bufs = ["h", w, "qkv_buf"] if w else ["h", "qkv_buf"]
+            weight = a["weight"]
+            meta = tensors[weight]
+            kind = meta["kind"]
+            if kind not in DENSE_GEMV:
+                raise ValueError(f"{weight}: unsupported dense projection format {kind}")
+            rows, cols = meta["shape"]
+            w = _gguf(f"w_{a.get('layer', 0)}_{role}", weight)
+            output = {"lm_head": "logits", "ffn_gate": "mlp_up", "ffn_up": "mlp_act"}.get(
+                role, "qkv_buf"
+            )
+            fast_head = (
+                role == "lm_head"
+                and kind in ("Q6_K", "Q4_K")
+                and cols <= 5120
+                and cols % 256 == 0
+                and node.id not in projection_slices
+            )
             builder.emit_dispatch(
-                "gemv_dense_q4k",
-                bufs,
-                (_ceildiv(out_dim, 64), 1, 1),
-                push=[layer, hidden, out_dim, 0],
+                DENSE_GEMV[kind],
+                [w, "h", output],
+                (_ceildiv(rows, 16 if fast_head else 4), 1, 1),
+                slices={output: projection_slices[node.id]} if node.id in projection_slices else None,
+                push=[rows, cols, meta["nbytes"] // rows, 1, 0, 0, 4 if fast_head else 0, 0],
             )
         elif op == "sample":
             builder.emit_sample(
@@ -335,6 +581,63 @@ def lower_tape_to_stage_ir(
             raise ValueError(f"Unsupported inference ShapeTape op: {op!r}")
 
     builder.data["programs"].append(decode_program)
+    has_fused = any(n.op.startswith("fused_") for n in tape.nodes)
+    is_final = last == cfg["layers"]
+    stage_body_end = body_end if is_final else len(decode_program[0]["commands"])
+    if tensor_prefill:
+        if projection_tile is not None and projection_tile not in (32, 64, 128, 256, 512):
+            raise ValueError("Tensor prefill requires tile width 32, 64, 128, 256 or 512")
+        if projection_tile is None:
+            projection_tile = 512
+    if projection_tile is not None and not (
+            projection_tile in (4, 16, 32, 64, 128, 256, 512)
+            and hidden in (1024, 2048, 2560, 4096, 5120) and tile_attention
+            and cfg.get("family") in ("qwen35", "qwen3moe") and 0 <= first < last <= cfg["layers"]
+            and (is_final or tensor_prefill)
+            and (first == 0 or tensor_prefill)
+            and stage_body_end is not None and (tensor_prefill or not has_fused)):
+        raise ValueError("Projection tiles require a full unfused Qwen3.5/S5 Metal stage and width 4, 16, 32, 64, 128, 256 or 512")
+    if (tensor_prefill or verify_drafts > 0) and "attention_partials" not in builder.names and cfg.get("heads"):
+        tiles = _ceildiv(ctx, 128)
+        head_dim = int(cfg.get("head_dim", 256))
+        builder.buffer("attention_partials", int(cfg["heads"]) * tiles * (head_dim + 4) * 4)
+    base_row_bytes = {
+        name: builder.data["buffers"][builder.names[name]]["size"]
+        for name in ("x", "h", "qkv_buf", "mlp_act", "mlp_up", "attention_partials",
+                     "moe_h", "expert_ids", "expert_weights", "moe_fgu_out")
+        if name in builder.names
+    }
+    all_cmds = list(decode_program[0]["commands"])
+
+    if (tile_attention and cfg.get("family") in ("qwen35", "qwen3moe")
+            and hidden in (1024, 2048, 2560, 4096, 5120)
+            and 0 <= first < last <= cfg["layers"]
+            and (is_final or tensor_prefill)
+            and (first == 0 or projection_tile is not None)
+            and stage_body_end is not None and (tensor_prefill or not has_fused)):
+        from .qwen35_prefill import add_prefill
+        add_prefill(
+            builder,
+            all_cmds[:stage_body_end],
+            hidden,
+            projection_tile,
+            tensor_prefill,
+            tail=all_cmds[stage_body_end:] if (tensor_prefill and is_final) else None,
+        )
+
+    if verify_drafts > 0:
+        if not (cfg.get("family") == "qwen35" and hidden in (1024, 2560, 4096, 5120)
+                and 0 <= first < last <= cfg["layers"] and stage_body_end is not None):
+            raise ValueError("Speculative verify_drafts requires a valid Qwen3.5/S5 stage")
+        from .qwen35_prefill import add_verify
+        add_verify(
+            builder,
+            all_cmds[:stage_body_end],
+            hidden,
+            base_row_bytes,
+            max_drafts=int(verify_drafts),
+            tail=all_cmds[stage_body_end:] if is_final else None,
+        )
 
     if spec_node is not None:
         a = spec_node.attrs
@@ -364,4 +667,10 @@ def lower_tape_to_stage_ir(
         "states": len(getattr(tape, "states", {})),
         "ops": sorted({n.op for n in tape.nodes}),
     }
+    recurrent_ids = [
+        idx for name, idx in builder.names.items()
+        if name.startswith(("conv_state_", "delta_state_"))
+    ]
+    if recurrent_ids:
+        builder.data["recurrentStates"] = recurrent_ids
     return builder.finish()

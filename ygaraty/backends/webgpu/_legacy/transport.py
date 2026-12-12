@@ -14,7 +14,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import HTTPException
-from starlette.responses import StreamingResponse
+from starlette.responses import Response, StreamingResponse
 
 
 class Transport:
@@ -151,13 +151,15 @@ class Transport:
                     elif isinstance(body, str):
                         body = body.encode()
                     self.send_response(code)
-                    self.send_header("Content-Type", mime)
-                    self.send_header("Content-Length", str(len(body)))
+                    if code != 204:
+                        self.send_header("Content-Type", mime)
+                        self.send_header("Content-Length", str(len(body)))
                     self.send_header("Cache-Control", "no-store")
                     for name, value in extra:
                         self.send_header(name, value)
                     self.end_headers()
-                    self.wfile.write(body)
+                    if code != 204:
+                        self.wfile.write(body)
 
             context = object.__new__(Context)
             context.path = path or request.url.path
@@ -209,6 +211,9 @@ class Transport:
             executor.submit(run)
             submitted = True
             code, output_headers = await ready
+            if code == 204:
+                stop.set()
+                return Response(status_code=204, headers=output_headers)
 
             async def content():
                 try:

@@ -7,4 +7,4 @@ trap 'rm -rf "$tmp"' EXIT
 cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -DYGARATY_VULKAN \
     $(pkg-config --cflags json-c libcrypto libcurl) -c "$dir/agent.c" -o "$tmp/agent.o"
 c++ -std=c++17 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers -pthread \
-    "$tmp/agent.o" "$dir/vulkan_device.cpp" $(pkg-config --cflags --libs vulkan json-c libcrypto libcurl) -o "$out"
+    "$tmp/agent.o" "$dir/vulkan_device.cpp" $(pkg-config --cflags --libs json-c libcrypto libcurl) -lvulkan -ldl -o "$out"

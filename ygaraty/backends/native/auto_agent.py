@@ -48,12 +48,15 @@ def source_key(target, sdk=None):
     """Invalidate artifacts when their installed compiler or executor sources change."""
     package = ROOT.parents[1]
     paths = [*ROOT.glob("*"), *ROOT.joinpath("agent").glob("*"), *package.joinpath("compiler").glob("*.py")]
-    if target == "packed":
+    if target in ("packed", "tape"):
         paths.append(package / "compiler/packed_stage.mjs")
         paths.append(package / "compiler/qwen9b_spirv.json.gz")
         paths.extend(package.joinpath("compiler/qwen9b_wgsl").glob("*.wgsl"))
         paths.extend(package.joinpath("compiler/metal_kernels").glob("*"))
         paths.extend(ROOT.parent.joinpath("webgpu/browser").glob("*.mjs"))
+    if target == "tape":
+        paths.extend(package.joinpath("models/qwen").glob("*.py"))
+        paths.extend(package.joinpath("compiler/vulkan_kernels").glob("*"))
     h = hashlib.sha256(platform.machine().encode())
     if sdk is not None:
         h.update(os.fsencode(sdk))  # The executable contains the SDK library path.
@@ -89,7 +92,26 @@ def cached(directory, name, build):
         return path
 
 
-def build_image(recipe, output, backend="metal"):
+def supports_tensor_prefill(recipe, backend="metal"):
+    cfg = recipe["stage"]["manifest"]["config"]
+    if (cfg["layers"], cfg["hidden"], cfg["intermediate"]) not in {
+        (24, 1024, 3584),
+        (32, 2560, 9216),
+        (32, 4096, 12288),
+        (48, 2048, 12288),
+        (64, 5120, 17408),
+    }:
+        return False
+    if backend == "vulkan":
+        return True
+    if platform.system() != "Darwin" or int(platform.mac_ver()[0].split(".")[0]) < 26:
+        return False
+    chip = subprocess.run(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
+                          capture_output=True, text=True, check=False)
+    return chip.stdout.strip().startswith("Apple M5")
+
+
+def build_image(recipe, output, backend="metal", *, tensor_prefill=False, local_gguf=None, verify_drafts=0):
     from .prepare_agent import main as compile_image
     from ..webgpu.distribution import _compile_assigned_stage
 
@@ -107,6 +129,14 @@ def build_image(recipe, output, backend="metal"):
     size = recipe["half_bytes"]
     if type(size) != int or not 0 < size <= 1 << 20 or not re.fullmatch(r"[A-Za-z0-9_.-]+", half):
         raise ValueError("Invalid admission fixture")
+    if recipe["target"] == "tape":
+        from .tape_stage import compile_session_image
+        if backend not in ("metal", "vulkan"):
+            raise ValueError("Format 2 Qwen3.5 sessions require a Metal or Vulkan contributor")
+        output.write_text(json.dumps(compile_session_image(
+            recipe, backend=backend, tensor_prefill=tensor_prefill, local_gguf=local_gguf,
+            verify_drafts=verify_drafts)))
+        return
     root = output.parent
     # The recorder needs the half-conversion fixture's size. The agent fetches its actual bytes at admission.
     (root / "half-size").write_bytes(bytes(size))
@@ -117,6 +147,30 @@ def build_image(recipe, output, backend="metal"):
     if recipe["target"] == "packed":
         options = ["--attention-group", "--prefill-gate-up", "--prefill-down"]
     compile_image([str(bundle), str(output), "--target", backend, "--stage", str(i), *options], assigned=True)
+
+
+def build_draft_image(gguf_path, capacity, output, backend="metal", *, tensor_prefill=False):
+    from ygaraty.models.qwen import compile_qwen35_direct_stage, inspect_qwen35_gguf
+
+    manifest = inspect_qwen35_gguf(gguf_path, context=capacity)
+    layers = manifest["config"]["layers"]
+    img = compile_qwen35_direct_stage(
+        manifest,
+        0,
+        layers,
+        target=backend,
+        context=capacity,
+        fuse_projections=True,
+        fold_rms_norm=True,
+        compile_spirv=(backend == "vulkan"),
+        projection_tile=64 if tensor_prefill else None,
+        tensor_prefill=tensor_prefill,
+    )
+    resolved = str(Path(gguf_path).expanduser().resolve())
+    for buf in img["buffers"]:
+        if "gguf" in buf:
+            buf["gguf"]["path"] = resolved
+    output.write_text(json.dumps(img))
 
 
 def main(link):
@@ -138,10 +192,10 @@ def main(link):
         else:
             recipe, digest = resolve(link, backend)
             target = recipe["target"]
-            if recipe["version"] != 1 or target not in {"dense", "packed"}:
+            if recipe["version"] != 1 or target not in {"dense", "packed", "tape"}:
                 raise ValueError("Unsupported native stage recipe")
-            if linux and target != "packed":
-                raise ValueError("Linux standalone C supports packed 9B and S5 stages; use --runtime deno-native for dense stages")
+            if linux and (target not in ("packed", "tape") or (target == "tape" and backend != "vulkan")):
+                raise ValueError("Linux standalone C supports packed 9B/S5 stages and Vulkan Tape stages; use --runtime deno-native for dense stages")
             if digest == last:
                 raise ValueError("Stage reservation declined")
             last = digest
@@ -153,9 +207,34 @@ def main(link):
         exe = cached(directory, "ygaraty-agent", lambda out: subprocess.run(["sh", *build, out], check=True))
         if link == "--check":
             return subprocess.call([exe, "--check"])
-        image = cached(directory/digest, "stage.json", lambda out: build_image(recipe, out, backend))
+        tensor_prefill = target == "tape" and supports_tensor_prefill(recipe, backend)
+        local_gguf = os.getenv("YGARATY_GGUF") if target == "tape" else None
+        draft_gguf = os.getenv("YGARATY_DRAFT_GGUF") if target == "tape" else None
+        fixture_draft = (recipe["stage"]["fixture"].get("draft") or {}).get("k", 0)
+        verify_drafts = int(os.getenv("YGARATY_VERIFY_DRAFTS") or fixture_draft or (4 if draft_gguf else 0))
+        if local_gguf:
+            gguf_tag = "-" + hashlib.sha256(str(Path(local_gguf).expanduser().resolve()).encode()).hexdigest()[:12]
+        else:
+            gguf_tag = ""
+        v_tag = f"-v{verify_drafts}" if verify_drafts > 0 else ""
+        filename = f"stage-tensor{v_tag}{gguf_tag}.json" if tensor_prefill else f"stage{v_tag}{gguf_tag}.json"
+        image = cached(directory/digest, filename,
+                       lambda out: build_image(recipe, out, backend, tensor_prefill=tensor_prefill,
+                                               local_gguf=local_gguf, verify_drafts=verify_drafts))
+        cmd = [exe]
+        if draft_gguf and recipe["stage"]["layers"][0] == 0 and verify_drafts > 0:
+            draft_path = Path(draft_gguf).expanduser().resolve()
+            cap = int(recipe["stage"]["fixture"]["max_positions"])
+            d_key = hashlib.sha256(f"{draft_path}:{cap}:{tensor_prefill}:{backend}".encode()).hexdigest()[:16]
+            draft_img = cached(
+                directory / "drafts",
+                f"draft-{d_key}.json",
+                lambda out: build_draft_image(draft_path, cap, out, backend, tensor_prefill=tensor_prefill),
+            )
+            cmd.extend(["--draft-image", str(draft_img)])
+        cmd.extend(["--image", str(image), link])
         print(f"Resolved {target} {backend} stage {recipe['index']} layers {recipe['stage']['layers']}", flush=True)
-        code = subprocess.call([exe, "--image", image, link], env=dict(os.environ, YGARATY_AUTO_RESOLVE="1"))
+        code = subprocess.call(cmd, env=dict(os.environ, YGARATY_AUTO_RESOLVE="1"))
         if code != 75:
             return code
 

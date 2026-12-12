@@ -108,3 +108,10 @@ def audit_all_small_to_mid(context: int = 16384) -> list[dict[str, Any]]:
         audit_qwen35_preset(name, context=context).__dict__
         for name in ("qwen3.5-0.8b", "s5-nano", "qwen3.5-9b")
     ]
+
+
+def audit_all_qwen35_presets(context: int = 16384) -> list[dict[str, Any]]:
+    return [
+        audit_qwen35_preset(name, context=context).__dict__
+        for name in ("qwen3.5-0.8b", "s5-nano", "qwen3.5-9b", "qwen3.8-27b")
+    ]

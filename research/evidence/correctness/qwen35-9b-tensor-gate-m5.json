@@ -1,0 +1,178 @@
+{
+  "shape": "blk.0.ffn_gate.weight 4096 12288 512",
+  "sha256": {
+    "weights.bin": "22c9ea5912a0d7eda360f2ff56b837336efbec02c88d3ec423af33fa040e0b50",
+    "input.bin": "39fc668028b9a10027708116aa27a475ec8390bbc4d743577487a231cd6a3b8e",
+    "reference.bin": "5e6a34af6e45b8794ce077215add0e1c63f0a7c749490c6d538c5b1824c8d0b4",
+    "input.ids": "a8c7e2667508d32898787692f2f06f6867732a0b70845883af2e88ff88eabd80",
+    "projection.metal": "4188ca4dd184fcf889015f183c44150ab929f9d0a7650465cc21a55ca33f7246",
+    "qwen4_metal_stage.metal": "d8b9f37f59466ecec3661c891f46a07757a7902c003e07f7115be4e37af1d9bb",
+    "qwen4_metal_moe.metal": "a6b98376019b5603a82b8db8e9f40aac905deb69181155c782094923057e781b",
+    "qwen4_metal_iq_tables.h": "415c613bac3241669cec8d92d3b1dfce111fb02a25df9194ddf7899bf1a1a766"
+  },
+  "errors": {
+    "tensor_vs_tape": {
+      "relative_l2": 0.0002135939572455206,
+      "worst_token_relative_l2": 0.0002821421723202443,
+      "max_abs": 0.0003603994846343994,
+      "rmse": 2.728355992081253e-05
+    },
+    "tensor_vs_llama": {
+      "relative_l2": 0.005390211359898668,
+      "worst_token_relative_l2": 0.008471713068085836,
+      "max_abs": 0.006158366799354553,
+      "rmse": 0.0006882709603954019
+    },
+    "tape_vs_llama": {
+      "relative_l2": 0.005387932600118996,
+      "worst_token_relative_l2": 0.008469723825633392,
+      "max_abs": 0.00613383948802948,
+      "rmse": 0.0006879799877271067
+    },
+    "tape_vs_fp32": {
+      "relative_l2": 1.0419000415479064e-06,
+      "worst_token_relative_l2": 1.2726627016353736e-06,
+      "max_abs": 1.3828277587890625e-05,
+      "rmse": 1.3308776407384796e-07
+    },
+    "tensor_vs_fp32": {
+      "relative_l2": 0.00021359573813534984,
+      "worst_token_relative_l2": 0.00028224481151964675,
+      "max_abs": 0.0003599822521209717,
+      "rmse": 2.7283787379357525e-05
+    },
+    "llama_vs_fp32": {
+      "relative_l2": 0.0053859668001726875,
+      "worst_token_relative_l2": 0.008467141114296637,
+      "max_abs": 0.0061340779066085815,
+      "rmse": 0.0006879798927217931
+    }
+  },
+  "trials": [
+    {
+      "round": 0,
+      "path": "tape",
+      "gpu_ms": 99.88929168
+    },
+    {
+      "round": 0,
+      "path": "tensor",
+      "gpu_ms": 14.41162499
+    },
+    {
+      "round": 1,
+      "path": "tensor",
+      "gpu_ms": 14.15787498
+    },
+    {
+      "round": 1,
+      "path": "tape",
+      "gpu_ms": 89.86937505
+    },
+    {
+      "round": 2,
+      "path": "tape",
+      "gpu_ms": 89.7825
+    },
+    {
+      "round": 2,
+      "path": "tensor",
+      "gpu_ms": 14.23274999
+    },
+    {
+      "round": 3,
+      "path": "tensor",
+      "gpu_ms": 13.86999997
+    },
+    {
+      "round": 3,
+      "path": "tape",
+      "gpu_ms": 89.61949998
+    },
+    {
+      "round": 4,
+      "path": "tape",
+      "gpu_ms": 89.76358332
+    },
+    {
+      "round": 4,
+      "path": "tensor",
+      "gpu_ms": 14.22825002
+    },
+    {
+      "round": 5,
+      "path": "tensor",
+      "gpu_ms": 14.15012497
+    },
+    {
+      "round": 5,
+      "path": "tape",
+      "gpu_ms": 89.77662504
+    },
+    {
+      "round": 6,
+      "path": "tape",
+      "gpu_ms": 89.6574583
+    },
+    {
+      "round": 6,
+      "path": "tensor",
+      "gpu_ms": 13.91537499
+    },
+    {
+      "round": 7,
+      "path": "tensor",
+      "gpu_ms": 13.9649167
+    },
+    {
+      "round": 7,
+      "path": "tape",
+      "gpu_ms": 89.81400001
+    },
+    {
+      "round": 8,
+      "path": "tape",
+      "gpu_ms": 89.84170837
+    },
+    {
+      "round": 8,
+      "path": "tensor",
+      "gpu_ms": 14.02645832
+    },
+    {
+      "round": 9,
+      "path": "tensor",
+      "gpu_ms": 14.01474996
+    },
+    {
+      "round": 9,
+      "path": "tape",
+      "gpu_ms": 89.58166663
+    },
+    {
+      "round": 10,
+      "path": "tape",
+      "gpu_ms": 89.78291665
+    },
+    {
+      "round": 10,
+      "path": "tensor",
+      "gpu_ms": 14.07633332
+    },
+    {
+      "round": 11,
+      "path": "tensor",
+      "gpu_ms": 14.03816667
+    },
+    {
+      "round": 11,
+      "path": "tape",
+      "gpu_ms": 89.77416664
+    }
+  ],
+  "median_ms": {
+    "tape": 89.77539584,
+    "tensor": 14.032312495
+  },
+  "speedup": 6.397762013352312
+}

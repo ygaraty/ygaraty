@@ -149,7 +149,7 @@ static void submit_step(const uint32_t *ids, uint32_t n, int emit) {
 }
 static uint32_t read_token(void) { return greedy; }
 static void *hidden_output(uint32_t n) { (void)n; die("whole-model Metal stage"); return NULL; }
-static void hidden_step(const void *p,uint32_t b,uint32_t n) { (void)p;(void)b;(void)n;die("whole-model Metal stage"); }
+static void hidden_step(const void *p,uint32_t b,uint32_t n,int emit) { (void)p;(void)b;(void)n;(void)emit;die("whole-model Metal stage"); }
 static void close_stage(void) {
     for (unsigned i=0;i<layers;i++) {
         if (i%4==3) attention_close(blocks[i]); else delta_close(blocks[i]);

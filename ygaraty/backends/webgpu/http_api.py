@@ -6,6 +6,7 @@ import uuid
 
 from fastapi import HTTPException
 from ygaraty.backend_contracts.chat import (
+    MAX_CHAT_BODY_BYTES,
     ChatRequest,
     EventKind,
     Message,
@@ -22,7 +23,7 @@ async def read_chat(request, model_id):
         async with asyncio.timeout(30):
             async for part in request.stream():
                 body.extend(part)
-                if len(body) > 4 << 20:
+                if len(body) > MAX_CHAT_BODY_BYTES:
                     raise HTTPException(413, "Request exceeds 4 MiB")
     except TimeoutError:
         raise HTTPException(408, "Body deadline exceeded") from None
@@ -79,8 +80,24 @@ def error_status(code):
 
 
 async def sse(handle, model):
+    # Keep HTTP readers connected during long prefills. SSE comments carry no
+    # generated text and do not extend the backend's progress deadline.
+    events = handle.events().__aiter__()
+    pending = None
     try:
-        async for event in handle.events():
+        while True:
+            if pending is None:
+                pending = asyncio.ensure_future(anext(events))
+            done, _ = await asyncio.wait({pending}, timeout=30)
+            if not done:
+                yield ": keep-alive\n\n"
+                continue
+            try:
+                event = pending.result()
+            except StopAsyncIteration:
+                break
+            finally:
+                pending = None
             value = dict(
                 id=handle.request_id,
                 object="chat.completion.chunk",
@@ -125,6 +142,9 @@ async def sse(handle, model):
             yield "data: " + json.dumps(value) + "\n\n"
         yield "data: [DONE]\n\n"
     finally:
+        if pending is not None:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
         await asyncio.shield(handle.aclose())
 
 

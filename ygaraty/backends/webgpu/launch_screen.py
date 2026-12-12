@@ -97,6 +97,7 @@ def header(args, links, out=None):
         else "One person (or this computer) opening it is enough."
     )
     native = getattr(args, "native_qwen4", False)
+    metal_tape = getattr(args, "metal_tape_only", False)
     lines = [
         "",
         f"  {style.bold('Ygaraty')}  " + " · ".join(facts),
@@ -106,12 +107,13 @@ def header(args, links, out=None):
         lines.append("  Starting the local Qwen4 worker.")
     else:
         lines.extend([
-            "  Join with ygaraty contribute --runtime native using this invitation:" if native else
+            "  Join with ygaraty contribute --runtime native using this invitation:" if native or metal_tape else
             f"  Open this link in Chrome or Edge on a computer{gpu}:",
             "",
             f"    {style.link(links['contribute'])}",
             "",
-            "  Each contributor needs local Qwen4 GGUF shards and its assigned slot." if native else f"  {who}",
+            "  Each contributor needs local Qwen4 GGUF shards and its assigned slot." if native else
+            "  Start one Metal contributor on the Mac." if metal_tape else f"  {who}",
         ])
     lines.append(f"  {sharing_line(args, style)}")
     route = getattr(args, "route_label", None)

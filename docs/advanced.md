@@ -57,7 +57,7 @@ until the backend reports readiness again.
 | `--request-log` | Also print HTTP requests and contributor session events. By default the terminal shows the contributor link and one live row per worker until the model is ready; events always go to `state/<session>/session.log`. |
 | `--serve-weights` | Public bundles only. Download all weights to this machine and serve them to contributors. By default the server fetches only metadata (about 26 MB) and each contributor's browser downloads its weights directly from public storage, verifying every piece's SHA-256. |
 
-Public models run on 1–4 workers, with 16,384 context tokens and answers of
+Public models run on 1–4 workers. The default is 16,384 context tokens and answers of
 up to 4,096 tokens. See [memory per worker](public-bundles.md).
 
 Optional `--checkpoint` preparation has separate profiles: S5-Nano uses two
@@ -69,6 +69,22 @@ Generation is currently greedy (`temperature=0`, one completion). Sampling,
 tools, images, embeddings and the Responses API are not implemented. Per-request
 `max_tokens` can reduce the output budget. These limitations apply to both
 chat and connected apps.
+
+## 32K chat on Apple Metal
+
+On the Apple M5, the one-worker Q4_K_M Tape path supports a 32,768-token window for **Qwen3.5-0.8B**, **S5-nano** and **Qwen3.5-9B**. The prompt, chat history and reply share that window.
+
+```sh
+ygaraty launch --model qwen3.5-0.8b --num-workers 1 --context 32768
+```
+
+In a second terminal on the Mac, pass the invitation printed by launch to the native contributor.
+
+```sh
+ygaraty contribute "$INVITATION" --runtime native
+```
+
+Launch uses one chat slot, downloads the verified weights to the coordinator and selects the relay automatically. Read the [M5 retrieval and timing results](../research/qwen35-32k-metal.md) before choosing a near-full context for interactive chat.
 
 ## Session page and statistics
 

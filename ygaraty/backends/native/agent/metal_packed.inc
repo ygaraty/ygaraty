@@ -4,6 +4,7 @@ static Stage *gpu;
 static const char backend_name[] = "direct Metal";
 uint32_t metal_pipeline(Stage *, const char *, const char *, const uint32_t *, const uint32_t *,
                         uint32_t, const uint32_t *, uint32_t);
+void metal_flush_archive(Stage *);
 static void validate_target(void) {
     const char *target = str(need(image,"target"));
     check(!strcmp(target, "metal-packed-9b") || !strcmp(target, "metal-packed-s5") || !strcmp(target, "metal-ir-v2"),
@@ -14,7 +15,9 @@ static uint32_t compile_shader(J *s) {
     J *t=need(s,"threads"), *w=need(s,"scratch"), *z=need(s,"sizes");
     check(count(t)==3 && count(w)<=31 && count(z)<=30,"invalid Metal pipeline metadata");
     uint32_t *threads=words(t), *scratch=words(w), *sizes=words(z);
-    uint32_t id=metal_pipeline(gpu,str(need(s,"source")),str(need(s,"entry")),threads,
+    J *source = field(s, "source");
+    if (!source) source = need(need(image, "metalSources"), str(need(s, "sourceFile")));
+    uint32_t id=metal_pipeline(gpu,str(source),str(need(s,"entry")),threads,
                                scratch,(uint32_t)count(w),sizes,(uint32_t)count(z));
     free(threads); free(scratch); free(sizes);
     return id;

@@ -149,6 +149,8 @@ def preset_manifest(name: str, *, context: int | None = None) -> dict[str, Any]:
             add(pfx + "ssm_alpha.weight", [p["vh"], hidden], q4k(p["vh"], hidden), "Q4_K")
             add(pfx + "ssm_beta.weight", [p["vh"], hidden], q4k(p["vh"], hidden), "Q4_K")
             add(pfx + "ssm_conv1d.weight", [conv_dim, p["kernel"]], conv_dim * p["kernel"] * 4, "F32")
+            for name in ("ssm_a", "ssm_dt.bias"):
+                add(pfx + name, [p["vh"]], p["vh"] * 4, "F32")
             add(pfx + "ssm_norm.weight", [p["dh"]], p["dh"] * 4, "F32")
             add(pfx + "ssm_out.weight", [hidden, val_dim], q4k(hidden, val_dim), "Q4_K")
         else:
@@ -196,6 +198,7 @@ def build_qwen35_tape(
     context: int | None = None,
     slots: int = 1,
     fuse_projections: bool = True,
+    fold_rms_norm: bool = False,
 ) -> ShapeTape:
     """Describe a Qwen3.5 / S5 stage slice [first, last) as a unified ShapeTape.
 
@@ -223,11 +226,12 @@ def build_qwen35_tape(
     kernel = int(cfg.get("kernel", 4))
     tied = bool(cfg.get("tied_embeddings", False))
     recurrent = list(cfg.get("recurrent") or [(i % 4) != 3 for i in range(num_layers)])
-    vocab = (
-        int(tensors["token_embd.weight"]["shape"][0])
-        if "token_embd.weight" in tensors
-        else 0
-    )
+    if "token_embd.weight" in tensors:
+        vocab = int(tensors["token_embd.weight"]["shape"][0])
+    elif "output.weight" in tensors:
+        vocab = int(tensors["output.weight"]["shape"][0])
+    else:
+        vocab = int(cfg.get("vocab", 0))
 
     conv_dim = (2 * kh + vh) * dh
     val_dim = vh * dh
@@ -254,16 +258,13 @@ def build_qwen35_tape(
             name="x_in",
         )
 
+    can_fold_norm = bool(
+        fold_rms_norm and fuse_projections and hidden <= 5120 and hidden % 256 == 0
+    )
+    supported_fused_quants = {"Q4_K", "Q5_K", "Q6_K", "Q8_0"}
+
     for layer in range(first, last):
         pfx = f"blk.{layer}."
-        h = tape.op(
-            "rms_norm",
-            [x],
-            (1, hidden),
-            {"layer": layer, "hidden": hidden, "weight": pfx + "attn_norm.weight"},
-            name=f"l{layer}_attn_norm",
-        )
-
         if recurrent[layer]:
             conv_state = tape.declare_state(
                 f"conv_state_{layer}",
@@ -279,10 +280,24 @@ def build_qwen35_tape(
                 layer=layer,
                 kind="deltanet",
             )
-            if fuse_projections:
+            delta_kinds = tuple(
+                manifest["tensors"][pfx + name + ".weight"]["kind"]
+                for name in ("attn_qkv", "attn_gate", "ssm_alpha", "ssm_beta")
+            )
+            if can_fold_norm and set(delta_kinds) <= supported_fused_quants:
+                fuse_delta = True
+                fold_this_attn = True
+            else:
+                fuse_delta = fuse_projections and delta_kinds in (
+                    ("Q4_K",) * 4,
+                    ("Q5_K", "Q4_K", "Q8_0", "Q8_0"),
+                    ("Q6_K", "Q4_K", "Q4_K", "Q4_K"),
+                )
+                fold_this_attn = False
+            if fold_this_attn:
                 qkv_z_ab = tape.op(
                     "fused_qkv_gate_ab",
-                    [h],
+                    [x],
                     (1, conv_dim + val_dim + 2 * vh),
                     {
                         "layer": layer,
@@ -290,6 +305,7 @@ def build_qwen35_tape(
                         "conv_dim": conv_dim,
                         "val_dim": val_dim,
                         "vh": vh,
+                        "weight_norm": pfx + "attn_norm.weight",
                         "weight_qkv": pfx + "attn_qkv.weight",
                         "weight_gate": pfx + "attn_gate.weight",
                         "weight_alpha": pfx + "ssm_alpha.weight",
@@ -298,49 +314,75 @@ def build_qwen35_tape(
                     name=f"l{layer}_qkv_z_ab",
                 )
             else:
-                qkv = tape.op(
-                    "matmul",
-                    [h],
-                    (1, conv_dim),
-                    {"layer": layer, "role": "qkv", "weight": pfx + "attn_qkv.weight"},
-                    name=f"l{layer}_qkv",
+                h = tape.op(
+                    "rms_norm",
+                    [x],
+                    (1, hidden),
+                    {"layer": layer, "hidden": hidden, "weight": pfx + "attn_norm.weight"},
+                    name=f"l{layer}_attn_norm",
                 )
-                z = tape.op(
-                    "matmul",
-                    [h],
-                    (1, val_dim),
-                    {"layer": layer, "role": "gate", "weight": pfx + "attn_gate.weight"},
-                    name=f"l{layer}_z",
-                )
-                alpha = tape.op(
-                    "matmul",
-                    [h],
-                    (1, vh),
-                    {"layer": layer, "role": "alpha", "weight": pfx + "ssm_alpha.weight"},
-                    name=f"l{layer}_alpha",
-                )
-                beta = tape.op(
-                    "matmul",
-                    [h],
-                    (1, vh),
-                    {"layer": layer, "role": "beta", "weight": pfx + "ssm_beta.weight"},
-                    name=f"l{layer}_beta",
-                )
-                qkv_z_ab = tape.op(
-                    "causal_conv1d",
-                    [qkv, z, alpha, beta, conv_state],
-                    (1, conv_dim),
-                    {
-                        "layer": layer,
-                        "conv_dim": conv_dim,
-                        "kernel": kernel,
-                        "state": conv_state,
-                        "weight": pfx + "ssm_conv1d.weight",
-                    },
-                    name=f"l{layer}_conv",
-                )
+                if fuse_delta:
+                    qkv_z_ab = tape.op(
+                        "fused_qkv_gate_ab",
+                        [h],
+                        (1, conv_dim + val_dim + 2 * vh),
+                        {
+                            "layer": layer,
+                            "hidden": hidden,
+                            "conv_dim": conv_dim,
+                            "val_dim": val_dim,
+                            "vh": vh,
+                            "weight_qkv": pfx + "attn_qkv.weight",
+                            "weight_gate": pfx + "attn_gate.weight",
+                            "weight_alpha": pfx + "ssm_alpha.weight",
+                            "weight_beta": pfx + "ssm_beta.weight",
+                        },
+                        name=f"l{layer}_qkv_z_ab",
+                    )
+                else:
+                    qkv = tape.op(
+                        "matmul",
+                        [h],
+                        (1, conv_dim),
+                        {"layer": layer, "role": "qkv", "weight": pfx + "attn_qkv.weight"},
+                        name=f"l{layer}_qkv",
+                    )
+                    z = tape.op(
+                        "matmul",
+                        [h],
+                        (1, val_dim),
+                        {"layer": layer, "role": "gate", "weight": pfx + "attn_gate.weight"},
+                        name=f"l{layer}_z",
+                    )
+                    alpha = tape.op(
+                        "matmul",
+                        [h],
+                        (1, vh),
+                        {"layer": layer, "role": "alpha", "weight": pfx + "ssm_alpha.weight"},
+                        name=f"l{layer}_alpha",
+                    )
+                    beta = tape.op(
+                        "matmul",
+                        [h],
+                        (1, vh),
+                        {"layer": layer, "role": "beta", "weight": pfx + "ssm_beta.weight"},
+                        name=f"l{layer}_beta",
+                    )
+                    qkv_z_ab = tape.op(
+                        "causal_conv1d",
+                        [qkv, z, alpha, beta, conv_state],
+                        (1, conv_dim),
+                        {
+                            "layer": layer,
+                            "conv_dim": conv_dim,
+                            "kernel": kernel,
+                            "state": conv_state,
+                            "weight": pfx + "ssm_conv1d.weight",
+                        },
+                        name=f"l{layer}_conv",
+                    )
 
-            if fuse_projections:
+            if fuse_delta:
                 qkv_conv = tape.op(
                     "causal_conv1d",
                     [qkv_z_ab, conv_state],
@@ -391,30 +433,78 @@ def build_qwen35_tape(
                 layer=layer,
                 kind="kv_f16",
             )
-            q = tape.op(
-                "matmul",
-                [h],
-                (1, attn_dim * 2),
-                {"layer": layer, "role": "attn_q", "weight": pfx + "attn_q.weight"},
-                name=f"l{layer}_q",
+            attn_kinds = tuple(
+                manifest["tensors"][pfx + name + ".weight"]["kind"]
+                for name in ("attn_q", "attn_k", "attn_v")
             )
-            k = tape.op(
-                "matmul",
-                [h],
-                (1, kv_dim),
-                {"layer": layer, "role": "attn_k", "weight": pfx + "attn_k.weight"},
-                name=f"l{layer}_k",
+            fuse_full_qkv = (
+                fuse_projections
+                and hidden <= 5120
+                and hidden % 256 == 0
+                and set(attn_kinds) <= supported_fused_quants
             )
-            v = tape.op(
-                "matmul",
-                [h],
-                (1, kv_dim),
-                {"layer": layer, "role": "attn_v", "weight": pfx + "attn_v.weight"},
-                name=f"l{layer}_v",
-            )
+            if fuse_full_qkv:
+                qkv_attrs: dict[str, Any] = {
+                    "layer": layer,
+                    "hidden": hidden,
+                    "q_dim": attn_dim * 2,
+                    "kv_dim": kv_dim,
+                    "weight_q": pfx + "attn_q.weight",
+                    "weight_k": pfx + "attn_k.weight",
+                    "weight_v": pfx + "attn_v.weight",
+                }
+                if can_fold_norm:
+                    qkv_attrs["weight_norm"] = pfx + "attn_norm.weight"
+                    qkv_in = x
+                else:
+                    qkv_in = tape.op(
+                        "rms_norm",
+                        [x],
+                        (1, hidden),
+                        {"layer": layer, "hidden": hidden, "weight": pfx + "attn_norm.weight"},
+                        name=f"l{layer}_attn_norm",
+                    )
+                full_qkv = tape.op(
+                    "fused_attn_qkv",
+                    [qkv_in],
+                    (1, attn_dim * 2 + 2 * kv_dim),
+                    qkv_attrs,
+                    name=f"l{layer}_attn_qkv",
+                )
+                att_inputs = [full_qkv, kv_state]
+            else:
+                h = tape.op(
+                    "rms_norm",
+                    [x],
+                    (1, hidden),
+                    {"layer": layer, "hidden": hidden, "weight": pfx + "attn_norm.weight"},
+                    name=f"l{layer}_attn_norm",
+                )
+                q = tape.op(
+                    "matmul",
+                    [h],
+                    (1, attn_dim * 2),
+                    {"layer": layer, "role": "attn_q", "weight": pfx + "attn_q.weight"},
+                    name=f"l{layer}_q",
+                )
+                k = tape.op(
+                    "matmul",
+                    [h],
+                    (1, kv_dim),
+                    {"layer": layer, "role": "attn_k", "weight": pfx + "attn_k.weight"},
+                    name=f"l{layer}_k",
+                )
+                v = tape.op(
+                    "matmul",
+                    [h],
+                    (1, kv_dim),
+                    {"layer": layer, "role": "attn_v", "weight": pfx + "attn_v.weight"},
+                    name=f"l{layer}_v",
+                )
+                att_inputs = [q, k, v, kv_state]
             att = tape.op(
                 "grouped_attention",
-                [q, k, v, kv_state],
+                att_inputs,
                 (1, attn_dim),
                 {
                     "layer": layer,
@@ -442,53 +532,73 @@ def build_qwen35_tape(
             )
 
         # Dense SwiGLU MLP
-        mh = tape.op(
-            "rms_norm",
-            [x],
-            (1, hidden),
-            {
-                "layer": layer,
-                "hidden": hidden,
-                "weight": pfx + "post_attention_norm.weight",
-            },
-            name=f"l{layer}_mlp_norm",
+        fuse_mlp = fuse_projections and all(
+            manifest["tensors"][pfx + name + ".weight"]["kind"] == "Q4_K"
+            for name in ("ffn_gate", "ffn_up")
         )
-        if fuse_projections:
+        if fuse_mlp and can_fold_norm:
             mlp_act = tape.op(
                 "fused_gate_up_swiglu",
-                [mh],
+                [x],
                 (1, inter),
                 {
                     "layer": layer,
                     "hidden": hidden,
                     "intermediate": inter,
+                    "weight_norm": pfx + "post_attention_norm.weight",
                     "weight_gate": pfx + "ffn_gate.weight",
                     "weight_up": pfx + "ffn_up.weight",
                 },
                 name=f"l{layer}_swiglu",
             )
         else:
-            g = tape.op(
-                "matmul",
-                [mh],
-                (1, inter),
-                {"layer": layer, "role": "ffn_gate", "weight": pfx + "ffn_gate.weight"},
-                name=f"l{layer}_gate",
+            mh = tape.op(
+                "rms_norm",
+                [x],
+                (1, hidden),
+                {
+                    "layer": layer,
+                    "hidden": hidden,
+                    "weight": pfx + "post_attention_norm.weight",
+                },
+                name=f"l{layer}_mlp_norm",
             )
-            u = tape.op(
-                "matmul",
-                [mh],
-                (1, inter),
-                {"layer": layer, "role": "ffn_up", "weight": pfx + "ffn_up.weight"},
-                name=f"l{layer}_up",
-            )
-            mlp_act = tape.op(
-                "silu_mul",
-                [g, u],
-                (1, inter),
-                {"layer": layer, "intermediate": inter},
-                name=f"l{layer}_swiglu",
-            )
+            if fuse_mlp:
+                mlp_act = tape.op(
+                    "fused_gate_up_swiglu",
+                    [mh],
+                    (1, inter),
+                    {
+                        "layer": layer,
+                        "hidden": hidden,
+                        "intermediate": inter,
+                        "weight_gate": pfx + "ffn_gate.weight",
+                        "weight_up": pfx + "ffn_up.weight",
+                    },
+                    name=f"l{layer}_swiglu",
+                )
+            else:
+                g = tape.op(
+                    "matmul",
+                    [mh],
+                    (1, inter),
+                    {"layer": layer, "role": "ffn_gate", "weight": pfx + "ffn_gate.weight"},
+                    name=f"l{layer}_gate",
+                )
+                u = tape.op(
+                    "matmul",
+                    [mh],
+                    (1, inter),
+                    {"layer": layer, "role": "ffn_up", "weight": pfx + "ffn_up.weight"},
+                    name=f"l{layer}_up",
+                )
+                mlp_act = tape.op(
+                    "silu_mul",
+                    [g, u],
+                    (1, inter),
+                    {"layer": layer, "intermediate": inter},
+                    name=f"l{layer}_swiglu",
+                )
 
         x = tape.op(
             "down_residual_add",

@@ -1,0 +1,186 @@
+{
+  "model": "Qwen3.5-0.8B",
+  "weights": {
+    "repository": "unsloth/Qwen3.5-0.8B-GGUF",
+    "revision": "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
+    "sha256": "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
+    "quantization": "Q4_K_M"
+  },
+  "request_sha256": "f7ab87d457ce1c1a1515f15266377044251944ded7af32c45d03b6398c2b2517",
+  "reference": "qwen35-32k-m5.json",
+  "base_commit": "831bd4d03d3e7d9a2d4986398e272a29f2d3b2c3",
+  "replay_source_sha256": "40a52d2ef078be55c5de7d1441a668d6b818e95327cb96a02855ec4b674c5226",
+  "launch_source_sha256": "dc0cc223b348aa6d989a94f3752628387a5fd566f5783bc83305529031d5e06b",
+  "replay_package_patch_sha256": "4a5eb79061f4d4627cd39dc045ff1ad9d77a26dee3c5d239d2e16b90e3629021",
+  "launch_package_patch_sha256": "16edb1255feffdbcdbb84d8628fb7f3bd19bf8b1756be3063ebc4ad62ce24b75",
+  "trials": [
+    {
+      "tag": "serial0",
+      "mode": "serial",
+      "n": 257,
+      "tokens": [
+        59700,
+        321,
+        5743,
+        310,
+        279,
+        29128,
+        383,
+        9412
+      ],
+      "prefill_seconds": 1.845317375,
+      "decode_seconds": 0.043783833,
+      "peak_bytes": 1227146608,
+      "logit_sha256": "04e6bd990b6f1dc1e59d75f4d48a6740564472e042d34c13a32bf69a9bcd5b58"
+    },
+    {
+      "tag": "skip1",
+      "mode": "skip",
+      "n": 257,
+      "tokens": [
+        59700,
+        321,
+        5743,
+        310,
+        279,
+        29128,
+        383,
+        9412
+      ],
+      "prefill_seconds": 1.058750625,
+      "decode_seconds": 0.043589458,
+      "peak_bytes": 1264305496,
+      "logit_sha256": "04e6bd990b6f1dc1e59d75f4d48a6740564472e042d34c13a32bf69a9bcd5b58"
+    },
+    {
+      "tag": "four2",
+      "mode": "four",
+      "n": 257,
+      "tokens": [
+        59700,
+        321,
+        5743,
+        310,
+        279,
+        29128,
+        383,
+        9412
+      ],
+      "prefill_seconds": 0.8086655,
+      "decode_seconds": 0.044222083,
+      "peak_bytes": 1274709360,
+      "logit_sha256": "04e6bd990b6f1dc1e59d75f4d48a6740564472e042d34c13a32bf69a9bcd5b58"
+    },
+    {
+      "tag": "four3",
+      "mode": "four",
+      "n": 257,
+      "tokens": [
+        59700,
+        321,
+        5743,
+        310,
+        279,
+        29128,
+        383,
+        9412
+      ],
+      "prefill_seconds": 0.810098125,
+      "decode_seconds": 0.044276292,
+      "peak_bytes": 1274660184,
+      "logit_sha256": "04e6bd990b6f1dc1e59d75f4d48a6740564472e042d34c13a32bf69a9bcd5b58"
+    },
+    {
+      "tag": "skip4",
+      "mode": "skip",
+      "n": 257,
+      "tokens": [
+        59700,
+        321,
+        5743,
+        310,
+        279,
+        29128,
+        383,
+        9412
+      ],
+      "prefill_seconds": 1.062551125,
+      "decode_seconds": 0.044139208,
+      "peak_bytes": 1264354672,
+      "logit_sha256": "04e6bd990b6f1dc1e59d75f4d48a6740564472e042d34c13a32bf69a9bcd5b58"
+    },
+    {
+      "tag": "serial5",
+      "mode": "serial",
+      "n": 257,
+      "tokens": [
+        59700,
+        321,
+        5743,
+        310,
+        279,
+        29128,
+        383,
+        9412
+      ],
+      "prefill_seconds": 1.595310167,
+      "decode_seconds": 0.044534584,
+      "peak_bytes": 1227457880,
+      "logit_sha256": "04e6bd990b6f1dc1e59d75f4d48a6740564472e042d34c13a32bf69a9bcd5b58"
+    },
+    {
+      "tag": "long-four",
+      "mode": "four",
+      "n": 32640,
+      "tokens": [
+        54613,
+        248046,
+        198,
+        248044,
+        248045,
+        10382,
+        21134,
+        25
+      ],
+      "prefill_seconds": 165.757041459,
+      "decode_seconds": 0.071945958,
+      "peak_bytes": 1277183344,
+      "logit_sha256": "57652a56fec65e231a30c1162a024639fe5400898da87a9774a8a9c608d8048c",
+      "rms": 0.049305386353236315,
+      "cosine": 0.9998380740287404
+    },
+    {
+      "tag": "long-skip",
+      "mode": "skip",
+      "n": 32640,
+      "tokens": [
+        54613,
+        248046,
+        198,
+        248044,
+        248045,
+        10382,
+        21134,
+        25
+      ],
+      "prefill_seconds": 196.84752575,
+      "decode_seconds": 0.071902834,
+      "peak_bytes": 1266664792,
+      "logit_sha256": "57652a56fec65e231a30c1162a024639fe5400898da87a9774a8a9c608d8048c",
+      "rms": 0.049305386353236315,
+      "cosine": 0.9998380740287404
+    }
+  ],
+  "launch": {
+    "reply": "purple",
+    "usage": {
+      "prompt_tokens": 32639,
+      "completion_tokens": 2,
+      "total_tokens": 32641
+    },
+    "ttft_s": 165.32170820236206,
+    "elapsed_s": 165.32954001426697,
+    "model": "qwen3.5-0.8b",
+    "ready": 1
+  }
+}

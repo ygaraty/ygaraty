@@ -9,6 +9,9 @@ from .lifecycle import CancelReceipt
 from .models import HistoryMode
 
 
+MAX_CHAT_BODY_BYTES = 4 << 20
+
+
 class Role(StrEnum):
     SYSTEM = "system"
     USER = "user"
@@ -22,7 +25,7 @@ class Message:
 
     def __post_init__(self) -> None:
         member(self.role, Role)
-        text(self.content, "content", 100000)
+        text(self.content, "content", MAX_CHAT_BODY_BYTES)
 
 
 @dataclass(frozen=True, slots=True)

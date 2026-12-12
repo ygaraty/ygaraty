@@ -287,13 +287,16 @@ class CliAdditionTests(unittest.TestCase):
     def test_models_list(self):
         names = [row["model"] for row in catalog()]
         self.assertIn("qwen3.5-0.8b", names)
-        self.assertNotIn("qwen3-coder-30b", names)  # no public bundle
-        self.assertIn("qwen3-coder-30b", [r["model"] for r in catalog(True)])
+        self.assertIn("qwen3-coder-30b", names)
+        self.assertIn("qwen4-35b-a3b", names)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             main(["models", "list", "--json"])
         rows = json.loads(out.getvalue())
-        self.assertEqual(rows[0]["public_bundle_workers"], [1, 2, 3, 4])
+        by_name = {r["model"]: r for r in rows}
+        self.assertEqual(by_name["qwen3.5-0.8b"]["public_bundle_workers"], [1, 2, 3, 4])
+        self.assertEqual(by_name["qwen3-coder-30b"]["hf_repo"], "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF")
+        self.assertEqual(by_name["qwen4-35b-a3b"]["hf_quant"], "IQ2_S")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             main(["models"])
