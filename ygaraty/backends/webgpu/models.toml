@@ -1,19 +1,9 @@
-# Ygaraty's public model registry: the only list of models this release
-# supports. `ygaraty models list`, `ygaraty models info` and `ygaraty launch`
-# read it. Kaa (the cloud) keeps its own registry and never reads this file.
-#
-# [models.NAME]          model profile: family, layers, default splits,
-#                        recommended GPU memory per worker, validation notes
-# [models.NAME.public]   optional published bundles; without it the model uses
-#                        its direct Hugging Face GGUF source or a local folder
-# [models.NAME.hf]       optional Hugging Face GGUF repository + default quant
-#
-# Bundle URL: {bundle_base}/{NAME}/prepared/{version}/{N}-workers/bundle.json
-# `context` and `output` must match the published manifests (v2: 16,384 and
-# 4,096, made by scripts/publish_bundle_limits.py).
-
+# Model aliases resolve to Hugging Face GGUF repositories.
 schema = 1
-bundle_base = "https://ygaraty-models.fra1.digitaloceanspaces.com"
+
+# Default GGUF shard totals from the public HF manifests (2026-12-12).
+# Refresh when changing the quant or source. Per-slot state at 16K in KiB
+# uses docs/model-review.md, FP16 GQA for Coder and the Qwen4 32K report.
 
 [models."qwen3.5-0.8b"]
 family = "qwen35"
@@ -23,13 +13,11 @@ memory_gb = 1
 evidence = "docs/model-review.md"
 validation = "Native Metal Tape (165.9 tok/s decode, 4,277 tok/s prefill on M5; 32K retrieval) & 1–4 worker WebGPU"
 
-[models."qwen3.5-0.8b".public]
-version = "v2"
-workers = [1, 2, 3, 4]
-context = 16384
-output = 4096
 
 [models."qwen3.5-0.8b".hf]
+metadata_repo = "Qwen/Qwen3.5-0.8B"
+download_bytes = 532517120
+state_16k_kib = 136499
 repo = "unsloth/Qwen3.5-0.8B-GGUF"
 quant = "Q4_K_M"
 
@@ -41,13 +29,11 @@ memory_gb = 3
 evidence = "docs/model-review.md"
 validation = "Native Metal Tape (41.5 tok/s decode, 790 tok/s prefill on M5; 32K retrieval) & 1–4 worker WebGPU/Vulkan"
 
-[models."s5-nano".public]
-version = "v2"
-workers = [1, 2, 3, 4]
-context = 16384
-output = 4096
 
 [models."s5-nano".hf]
+metadata_repo = "maritaca-ai/S5-nano"
+download_bytes = 2783446688
+state_16k_kib = 346317
 repo = "maritaca-ai/S5-nano-GGUF"
 quant = "Q4_K_M"
 
@@ -59,13 +45,11 @@ memory_gb = 6
 evidence = "docs/model-review.md"
 validation = "Native Metal Tape (22.0 tok/s decode, 527 tok/s prefill on M5; 32K retrieval), Vulkan (12.6 tok/s on 680M) & 1–4 worker WebGPU"
 
-[models."qwen3.5-9b".public]
-version = "v2"
-workers = [1, 2, 3, 4]
-context = 16384
-output = 4096
 
 [models."qwen3.5-9b".hf]
+metadata_repo = "Qwen/Qwen3.5-9B"
+download_bytes = 5680522464
+state_16k_kib = 346317
 repo = "unsloth/Qwen3.5-9B-GGUF"
 quant = "Q4_K_M"
 
@@ -77,13 +61,11 @@ memory_gb = 18
 evidence = "docs/model-review.md"
 validation = "Native Metal Tape (8.8–9.0 tok/s with 0.8B draft surpassing llama.cpp 7.69 tok/s, 48/48 parity on M5) & 2-worker AMD Vulkan + M5 Metal"
 
-[models."qwen3.8-27b".public]
-version = "v2"
-workers = [1, 2, 3, 4]
-context = 16384
-output = 4096
 
 [models."qwen3.8-27b".hf]
+metadata_repo = "Qwen/Qwen3.8-27B"
+download_bytes = 16810714336
+state_16k_kib = 743014
 repo = "lmstudio-community/Qwen3.8-27B-GGUF"
 quant = "Q4_K_M"
 drafter = "unsloth/Qwen3.5-0.8B-GGUF"
@@ -97,6 +79,9 @@ evidence = "docs/model-review.md"
 validation = "Native Metal Tape (47.4–48.4 tok/s decode, 429 tok/s 1K prefill, 32/32 coding parity on 24 GB M5) & 1–2 worker Vulkan/WebGPU"
 
 [models."qwen3-coder-30b".hf]
+metadata_repo = "Qwen/Qwen3-Coder-30B-A3B-Instruct"
+download_bytes = 18556689568
+state_16k_kib = 1572864
 repo = "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF"
 quant = "Q4_K_M"
 
@@ -109,5 +94,7 @@ evidence = "research/qwen4-hybrid-moe-mtp-32k.md"
 validation = "Native Metal (38.6 tok/s plain, 44.9 tok/s MTP on M5) and Native Vulkan (14.8 tok/s on AMD 680M); 1–2 workers, 32K QSA"
 
 [models."qwen4-35b-a3b".hf]
+download_bytes = 25540333856
+state_16k_kib = 163840
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 quant = "IQ2_S"

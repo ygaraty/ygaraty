@@ -169,9 +169,9 @@ class BootstrapTests(unittest.TestCase):
                 main(["bootstrap", "--num-workers", "2", "--dry-run"]), 0
             )
             download.assert_not_called()
-        self.assertIn("2-workers/bundle.json", self.output.getvalue())
+        self.assertIn("Hugging Face", self.output.getvalue())
 
-    def test_default_public_bundle_reaches_existing_local_host(self):
+    def test_explicit_bundle_reaches_existing_local_host(self):
         bundle = self.root / "downloaded/bundle.json"
         with patch(
             "ygaraty.backends.webgpu.downloads.fetch_workspace_bundle", return_value=bundle
@@ -180,6 +180,8 @@ class BootstrapTests(unittest.TestCase):
                 main(
                     [
                         "bootstrap",
+                        "--bundle-url",
+                        "https://example.org/2-workers/bundle.json",
                         "--num-workers",
                         "2",
                         "--workspace",
@@ -202,6 +204,8 @@ class BootstrapTests(unittest.TestCase):
                 main(
                     [
                         "bootstrap",
+                        "--bundle-url",
+                        "https://example.org/2-workers/bundle.json",
                         "--num-workers",
                         "2",
                         "--workspace",

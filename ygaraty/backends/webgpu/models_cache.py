@@ -38,9 +38,8 @@ def _dir_size(path: Path) -> int:
     return total
 
 
-def list_cached_models() -> list[dict]:
-    """Scan Ygaraty and HF caches for local GGUF model folders."""
-    rows: list[dict] = []
+def cached_groups():
+    """Yield complete GGUF groups without sizing entire cache directories."""
     seen: set[Path] = set()
     for origin, root in _ygaraty_cache_roots():
         if not root.is_dir():
@@ -67,35 +66,41 @@ def list_cached_models() -> list[dict]:
                     if "--" in child.name
                     else child.name
                 )
-                quants = sorted({source._extract_quant(f"{c[1].parent.name}/{c[0]}") or c[0] for c in candidates})
-                mtp, ngram, dflash = source._find_sidecars(d, candidates[0][2])
-                sidecars = [
-                    name
-                    for name, present in (("MTP", mtp), ("DFlash2", dflash), ("n-gram", ngram))
-                    if present
-                ]
-                rows.append(
-                    dict(
-                        name=display,
-                        source=origin,
-                        path=str(child.resolve()),
-                        quants=quants,
-                        shards=sum(len(c[2]) for c in candidates),
-                        size_bytes=_dir_size(child),
-                        sidecars=sidecars,
-                        removable=origin != "hf-hub",
-                    )
-                )
+                yield origin, child, display, d, candidates
+
+
+def list_cached_models() -> list[dict]:
+    """Scan Ygaraty and HF caches for local GGUF model folders."""
+    rows: list[dict] = []
+    for origin, child, display, folder, candidates in cached_groups():
+        quants = sorted({source._extract_quant(f"{c[1].parent.name}/{c[0]}") or c[0] for c in candidates})
+        mtp, ngram, dflash = source._find_sidecars(folder, candidates[0][2])
+        sidecars = [
+            name
+            for name, present in (("MTP", mtp), ("DFlash2", dflash), ("n-gram", ngram))
+            if present
+        ]
+        rows.append(
+            dict(
+                name=display,
+                source=origin,
+                path=str(child.resolve()),
+                quants=quants,
+                shards=sum(len(c[2]) for c in candidates),
+                size_bytes=_dir_size(child),
+                sidecars=sidecars,
+                removable=origin != "hf-hub",
+            )
+        )
     return rows
 
 
 def run_pull(args) -> int:
     layout = source.resolve_model_source(args.model, quant=getattr(args, "quant", None))
     if layout is None:
-        raise ValueError(
-            f"{args.model!r} is not a local path or Hugging Face GGUF repo. "
-            "Example: ygaraty pull unsloth/Qwen4-35B-A3B-GGUF:IQ2_S"
-        )
+        from .catalog import unknown_model
+
+        raise unknown_model(args.model)
     total_gb = sum(p.stat().st_size for p in layout.shards if p.is_file()) / 1e9
     sidecars = [
         name

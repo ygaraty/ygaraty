@@ -2,13 +2,14 @@
 
 It uses the same OpenAI-compatible endpoint and owner key as the browser chat
 page, so admission, queuing and errors behave identically. Blocking reads and
-requests run in daemon threads: Ctrl-C stops the server even while the prompt
-is waiting for input.
+requests run in daemon threads. Ctrl-C interrupts an active reply and stops
+the server when the prompt is waiting for input.
 """
 
 import asyncio
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -19,10 +20,15 @@ from urllib.request import Request, urlopen
 from .session_view import workers_text
 
 HELP = """Type a message and press Enter. Commands:
-  /reset   start a new conversation
+  /new     start a new conversation (also /reset)
+  /undo    remove the last exchange from this conversation
+  /retry   resend the last failed or interrupted message
+  /last    show detailed timing and token counts for the last answer
+  /metrics toggle the summary after each answer
   /stats   show this session's tokens, speed and chats
   /net     show the links between workers (WebRTC or relay)
-  /quit    stop the server (same as Ctrl-C)
+  /quit    stop the server (also /exit)
+  Ctrl-C   interrupt a reply, or stop the server at the prompt
   /help    show this list
   Ctrl-D   close only this prompt; the server keeps running"""
 ROUTES = {
@@ -88,9 +94,14 @@ def stream_reply(
     with opener(request, timeout=600) as response:
         for raw in response:
             line = raw.decode("utf-8", "replace").strip()
-            if not line.startswith("data: ") or line == "data: [DONE]":
+            if not line.startswith("data:"):
                 continue
-            chunk = json.loads(line[6:])
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            if not data:
+                continue
+            chunk = json.loads(data)
             if chunk.get("error"):
                 raise ValueError(
                     chunk["error"].get("message") or "Request failed"
@@ -139,9 +150,14 @@ def in_daemon_thread(function, *args):
         try:
             result = function(*args)
         except BaseException as error:  # delivered to the awaiting task
-            loop.call_soon_threadsafe(settle, None, error)
+            outcome = (None, error)
         else:
-            loop.call_soon_threadsafe(settle, result, None)
+            outcome = (result, None)
+        try:
+            loop.call_soon_threadsafe(settle, *outcome)
+        except RuntimeError:
+            if not loop.is_closed():
+                raise
 
     threading.Thread(target=target, daemon=True).start()
     return future
@@ -497,12 +513,84 @@ async def terminal_chat(
             bar.stop()
 
 
+async def _reply(base, key, pending, conversation, write, opener, interactive):
+    """Own SIGINT only during an interactive turn. Never print late chunks."""
+    loop = asyncio.get_running_loop()
+    stopped = threading.Event()
+    waiting = interactive and os.environ.get("TERM") != "dumb"
+
+    def display(part):
+        nonlocal waiting
+        if stopped.is_set():
+            return
+        if waiting:
+            write("\r\033[2K", end="", flush=True)
+            waiting = False
+        write(part, end="", flush=True)
+
+    def receive(part):
+        if stopped.is_set():
+            raise InterruptedError("Stopped by user")
+        loop.call_soon_threadsafe(display, part)
+
+    if waiting:
+        write("Thinking…  Ctrl-C to interrupt", end="", flush=True)
+    request_id = None
+
+    def track_request(request, timeout):
+        nonlocal request_id
+        response = opener(request, timeout=timeout)
+        request_id = getattr(response, "headers", {}).get("X-Request-ID")
+        return response
+
+    def cancel_request(identifier):
+        from urllib.parse import quote
+
+        request = Request(
+            f"{base}/v1/requests/{quote(identifier, safe='')}/cancel",
+            method="POST",
+            headers={"Authorization": f"Bearer {key}"},
+        )
+        try:
+            with opener(request, timeout=2):
+                pass
+        except OSError:
+            pass  # The request may already have finished.
+
+    job = in_daemon_thread(
+        stream_reply, base, key, pending, conversation, receive, track_request
+    )
+    previous = None
+    if interactive and threading.current_thread() is threading.main_thread():
+        def interrupt(signum, frame):
+            loop.call_soon_threadsafe(job.cancel)
+
+        previous = signal.signal(signal.SIGINT, interrupt)
+    try:
+        return await job
+    except asyncio.CancelledError:
+        stopped.set()
+        if request_id:
+            threading.Thread(target=cancel_request, args=(request_id,), daemon=True).start()
+        if asyncio.current_task().cancelling():
+            raise
+        return None
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGINT, previous)
+        stopped.set()
+        if waiting:
+            write("\r\033[2K", end="", flush=True)
+
+
 async def _chat_loop(
     base, key, read, write, opener, status, dim, messages, conversation
 ):
+    retry = last = None
+    metrics = True
     while True:
         try:
-            line = await in_daemon_thread(read, "> ")
+            line = await in_daemon_thread(read, "\n› " if dim else "> ")
         except EOFError:
             write("\nTerminal chat closed; the server keeps running.")
             return
@@ -512,7 +600,30 @@ async def _chat_loop(
         if text in ("/help", "/?"):
             write(HELP)
             continue
-        if text == "/reset":
+        if text == "/metrics":
+            metrics = not metrics
+            write("Reply summaries " + ("on." if metrics else "off."))
+            continue
+        if text == "/last":
+            if last is None:
+                write("No completed reply yet.")
+            else:
+                details = [format_stats(last), f"{last['seconds']:.2f} s total"]
+                if last.get("prompt_tokens") is not None:
+                    details.append(f"{last['prompt_tokens']} prompt tokens")
+                write(" · ".join(details))
+            continue
+        if text == "/undo":
+            if not messages:
+                write("No exchange to undo.")
+                continue
+            messages = messages[:-2]
+            conversation = str(uuid.uuid4())
+            retry = last = None
+            write("Removed the last exchange.")
+            continue
+        if text in ("/reset", "/new"):
+            retry = last = None
             messages, conversation = [], str(uuid.uuid4())
             write("New conversation.")
             continue
@@ -532,23 +643,33 @@ async def _chat_loop(
                 or "Network status unavailable."
             )
             continue
+        if text == "/retry":
+            if retry is None:
+                write("No failed message to retry.")
+                continue
+            text = retry
         pending = [*messages, {"role": "user", "content": text}]
+        retry = text
         try:
-            answer, stats = await in_daemon_thread(
-                stream_reply,
-                base,
-                key,
-                pending,
-                conversation,
-                lambda part: write(part, end="", flush=True),
-                opener,
-            )
+            result = await _reply(base, key, pending, conversation, write, opener, dim)
         except (HTTPError, URLError, ValueError, OSError) as error:
-            write(f"\n[error] {error_text(error)}")
+            write(f"\n[error] {error_text(error)}\nUse /retry to try again.")
+            continue
+        if result is None:
+            conversation = str(uuid.uuid4())
+            write("\nReply interrupted. Use /retry to try again.")
+            continue
+        answer, stats = result
+        last, retry = stats, None
+        messages = [*pending, {"role": "assistant", "content": answer}]
+        if not metrics:
+            if not answer.endswith("\n"):
+                write("")
             continue
         line = format_stats(stats)
         network = network_summary(status() if status else None)
         if network:
             line += f" · {network}"
-        write(f"\n\033[2m[{line}]\033[0m" if dim else f"\n[{line}]")
-        messages = [*pending, {"role": "assistant", "content": answer}]
+        prefix = "" if answer.endswith("\n") else "\n"
+        summary = f"\033[2m[{line}]\033[0m" if dim else f"[{line}]"
+        write(prefix + summary)

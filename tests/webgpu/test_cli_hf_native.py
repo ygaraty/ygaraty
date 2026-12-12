@@ -371,7 +371,9 @@ class LanPinDoctorCacheConnectTests(unittest.TestCase):
     def test_doctor_and_connect_snippets(self):
         from ygaraty.backends.webgpu import diagnostics
 
-        report = diagnostics.collect_doctor_report()
+        with patch.object(diagnostics, "_system_ram_gib", return_value=16):
+            report = diagnostics.collect_doctor_report()
+        self.assertEqual(report["recommended_model"], "qwen3.5-9b")
         self.assertIn(report["recommended_backend"], ("metal", "vulkan", "webgpu"))
         self.assertIn(report["recommended_quant"], ("IQ2_S", "Q4_K_M"))
 

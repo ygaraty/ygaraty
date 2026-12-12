@@ -101,7 +101,9 @@ def config_defaults(path, parser):
     defaults = {}
     for key, value in data.items():
         action = actions.get(key)
-        if action is None or action.dest in {"config", "save_config", "help"}:
+        if action is None or action.dest in {
+            "config", "save_config", "help", "dry_run"
+        }:
             raise ValueError(f"{path}: unknown setting {key!r}")
         if value is True and action.const not in (None, True):
             value = action.const  # e.g. lan = true means --lan (auto)

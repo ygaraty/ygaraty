@@ -33,11 +33,17 @@ export PATH="$HOME/.local/share/ygaraty/venv/bin:$PATH"
 
 *(Add the `export PATH=...` line to `~/.zshrc` or `~/.bashrc` to keep `ygaraty` available in new terminals. Run `ygaraty update` anytime to upgrade without deleting cached models.)*
 
-Check your hardware and see what Ygaraty recommends for your machine:
+Run `ygaraty` for a short guide, `ygaraty --help` for all commands or `ygaraty --version` to check your installation. See the [command reference](docs/commands.md) for examples.
+
+Check your hardware and compare model sizes. The recommendation uses total system RAM. Check available GPU memory separately.
 
 ```sh
 ygaraty doctor
+ygaraty models
+ygaraty run --dry-run
 ```
+
+With no model specified, `ygaraty run` opens a picker in an interactive terminal unless a saved configuration supplies the model. Add `--dry-run` to preview a selection before downloading anything. See [shell completion](docs/commands.md#shell-completion) for Bash, Zsh and Fish setup.
 
 ---
 
@@ -102,12 +108,13 @@ Open the printed contributor link in Chrome or Edge and click **Accept and contr
 
 | Command | What it does |
 | --- | --- |
-| `ygaraty run MODEL` | Run locally in one command (server + local native GPU worker + chat + API) |
+| `ygaraty run [MODEL]` | Start a one-worker chat and API session. Follow the startup instructions to connect a GPU |
 | `ygaraty launch MODEL --workers N --lan` | Start a multi-device coordinator on your LAN (`--public` for internet tunnel) |
 | `ygaraty join <URL>` | Join an existing session as a GPU worker (alias for `ygaraty contribute`) |
 | `ygaraty doctor` | Inspect GPU, RAM, Metal/Vulkan toolchain, and recommended model/quant |
 | `ygaraty bench MODEL` | Run a quick local decode benchmark (`tok/s`, latency, memory pressure) |
-| `ygaraty models list` | List all supported models, default Hugging Face GGUF repos/quants, and hardware validation |
+| `ygaraty models` | Compare default quantizations, download sizes and estimated RAM |
+| `ygaraty models info NAME` | Show the Hugging Face source and validation evidence |
 | `ygaraty pull / ls / rm` | Download, list, or remove locally cached GGUF models |
 | `ygaraty ps / open / logs / stop` | Manage background (`--bg`) sessions |
 | `ygaraty connect` | Print ready-to-paste client configs for `curl`, OpenAI SDK, Cursor, Continue |

@@ -18,6 +18,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
+from ...progress import stage, transfer
 from .gguf_remote import read_header
 
 SPLIT_RE = re.compile(r"^(?P<stem>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.I)
@@ -162,7 +163,12 @@ def _group_gguf_paths(paths: list[Path]) -> list[tuple[str, Path, tuple[Path, ..
         items.sort(key=lambda pair: pair[0])
         shards = tuple(p for _, p in items)
         first = shards[0]
-        label = SPLIT_RE.match(first.name).group("stem")  # type: ignore[union-attr]
+        match = SPLIT_RE.match(first.name)
+        if len(items) != int(match["total"]) or any(
+            idx != expected for expected, (idx, _) in enumerate(items, start=1)
+        ):
+            continue  # An interrupted transfer is not a cache hit.
+        label = match["stem"]
         out.append((label, first, shards))
     return out
 
@@ -403,7 +409,9 @@ def _download_hf_file(
     opener=None,
     quiet: bool = False,
 ) -> Path:
+    label = "Metadata" if dest.suffix == ".json" else "Weights"
     if dest.is_file() and dest.stat().st_size > 0:
+        stage(label, f"Reusing {dest.name}", quiet=quiet)
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")
@@ -426,7 +434,9 @@ def _download_hf_file(
         total_hdr = resp.headers.get("Content-Length")
         total = (existing + int(total_hdr)) if total_hdr and total_hdr.isdigit() else 0
         done = existing
-        last_print = 0.0
+        action = "Resuming" if existing else "Downloading"
+        stage(label, f"{action} {dest.name}", quiet=quiet)
+        last_print = None
         with open(part, mode) as out:
             while True:
                 chunk = resp.read(1 << 20)
@@ -435,30 +445,43 @@ def _download_hf_file(
                 out.write(chunk)
                 done += len(chunk)
                 now = time.monotonic()
-                if not quiet and (now - last_print >= 1.0 or (total and done >= total)):
+                if not quiet and (last_print is None or now - last_print >= 1 or done == total):
                     rate = (done - existing) / max(now - t0, 1e-3) / 1e6
-                    if total:
-                        pct = 100.0 * done / total
-                        print(
-                            f"\r  Downloading {Path(relpath).name}: "
-                            f"{done / 1e9:.2f}/{total / 1e9:.2f} GB ({pct:.0f}%, {rate:.1f} MB/s)",
-                            end="",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                    else:
-                        print(
-                            f"\r  Downloading {Path(relpath).name}: "
-                            f"{done / 1e9:.2f} GB ({rate:.1f} MB/s)",
-                            end="",
-                            file=sys.stderr,
-                            flush=True,
-                        )
+                    transfer(done, total, rate)
                     last_print = now
-        if not quiet:
-            print("", file=sys.stderr, flush=True)
+        if not quiet and last_print is not None and sys.stderr.isatty():
+            print(file=sys.stderr, flush=True)
+        if not done or (total and done != total):
+            raise ValueError(f"Incomplete download of {dest.name}. Retry to resume.")
+    elapsed = max(time.monotonic() - t0, 0.001)
+    if label == "Weights":
+        stage(label, f"{done/1e9:.2f} GB · {(done-existing)/elapsed/1e6:.1f} MB/s", quiet=quiet)
     part.replace(dest)
     return dest
+
+
+def checkpoint_metadata(root, repo, *, quiet=False):
+    """Use local files first. Never modify a shared Hugging Face snapshot."""
+    paths = []
+    for name in ("config.json", "tokenizer.json"):
+        path = root / name
+        if not path.is_file() and repo:
+            destination = hf_cache_root() / repo.replace("/", "--") / name
+            path = _download_hf_file(repo, name, destination, quiet=quiet)
+        paths.append(path)
+    return tuple(paths)
+
+
+def cached_layout(repo, quant=None, cache_root=None):
+    """The same read-only cache lookup for launch, previews and the picker."""
+    local = (cache_root or hf_cache_root()) / repo.replace("/", "--")
+    for folder in [*standard_hf_hub_dirs(repo), local]:
+        if folder.is_dir():
+            try:
+                return discover_local_gguf(folder, quant=quant)
+            except ValueError:
+                continue
+    return None
 
 
 def resolve_hf_repo(
@@ -471,32 +494,16 @@ def resolve_hf_repo(
     quiet: bool = False,
 ) -> LocalModelLayout:
     """Resolve a Hugging Face GGUF repo, reusing HF_HOME or downloading into cache."""
-    # 1. Reuse existing HF_HOME snapshot if it already contains the requested quant
-    for snap in standard_hf_hub_dirs(repo):
-        try:
-            return discover_local_gguf(snap, quant=quant)
-        except ValueError:
-            continue
-
-    # 2. Check Ygaraty's HF cache before hitting the network
     dest_root = (cache_root or hf_cache_root()) / repo.replace("/", "--")
-    if dest_root.is_dir():
-        try:
-            return discover_local_gguf(dest_root, quant=quant)
-        except ValueError:
-            pass
+    layout = cached_layout(repo, quant, cache_root)
+    if layout:
+        stage("Weights", f"Reusing cached {layout.gguf.name}", quiet=quiet)
+        return layout
 
     # 3. Query HF API and download only the needed shard set
     files = _list_hf_ggufs(repo, revision=revision, opener=opener)
     selected = _select_hf_shards(repo, files, quant=quant, filename=filename)
-    if not quiet:
-        print(
-            f"Fetching {repo} ({len(selected)} shard"
-            + ("s" if len(selected) != 1 else "")
-            + f") -> {dest_root}",
-            file=sys.stderr,
-            flush=True,
-        )
+    stage("Source", f"{repo} · {len(selected)} GGUF file(s)", quiet=quiet)
     for rel in selected:
         _download_hf_file(
             repo, rel, dest_root / rel, revision=revision, opener=opener, quiet=quiet
@@ -513,8 +520,7 @@ def resolve_model_source(
 ) -> LocalModelLayout | None:
     """Resolve a local file, local folder, HF repo, or HF-backed registry model.
 
-    Returns None when `ref` is a legacy prepared-bundle registry alias without
-    an HF source (so callers fall back to the prepared-bundle path).
+    Returns None when the reference is an unknown alias or has no HF source.
     """
     parsed = parse_model_ref(ref, quant=quant)
     if parsed.kind in ("local_file", "local_dir"):

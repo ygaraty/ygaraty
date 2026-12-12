@@ -341,7 +341,7 @@ def run(args, config):
     return report
 
 
-def main(argv=None):
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     init = commands.add_parser(
@@ -395,6 +395,11 @@ def main(argv=None):
     experiment.add_argument("--eval-interval", type=int, default=20)
     experiment.add_argument("--verify-steps", type=int, default=0)
     experiment.add_argument("--timeout", type=int, default=1800)
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "init":
         initialize(
