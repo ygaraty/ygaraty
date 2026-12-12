@@ -45,7 +45,10 @@ class StatsTests(unittest.TestCase):
         stats.first_text("a")
         stats.first_text("a")  # only the first text counts
         clock.now = 102.5
-        stats.finished("a", "completed", prompt=10, generated=9)
+        metrics = stats.finished("a", "completed", prompt=10, generated=9)
+        self.assertEqual(metrics["ttft_s"], 0.5)
+        self.assertEqual(metrics["tokens_per_s"], 4.0)
+        self.assertEqual(metrics["prefill_tokens_per_s"], 20.0)
         stats.finished("b", "cancelled", prompt=3, generated=0)
         summary = stats.summary()
         self.assertEqual(summary["peak_active_requests"], 2)
@@ -61,6 +64,23 @@ class StatsTests(unittest.TestCase):
         self.assertEqual(summary["last"]["generated_tokens"], 9)
         clock.now = 200.0  # the last-minute window has passed
         self.assertEqual(stats.summary()["throughput_tokens_per_s"], 0)
+
+    def test_request_metrics_do_not_alias_other_requests(self):
+        clock = Clock()
+        stats = SessionStats(clock)
+        stats.started("a")
+        stats.started("b")
+        clock.now += 1
+        stats.first_text("a")
+        clock.now += 1
+        first = stats.finished("a", "completed", 10, 5)
+        stats.first_text("b")
+        clock.now += 2
+        second = stats.finished("b", "completed", 40, 9)
+        self.assertEqual(first["prefill_tokens_per_s"], 10)
+        self.assertEqual(second["prefill_tokens_per_s"], 20)
+        self.assertEqual(first["ttft_s"], 1)
+        self.assertEqual(second["ttft_s"], 2)
 
     def test_failed_requests_do_not_enter_speed_averages(self):
         stats = SessionStats(Clock())
@@ -148,6 +168,11 @@ class StatusEndpointTests(unittest.IsolatedAsyncioTestCase):
             json={"messages": [{"role": "user", "content": "Hi"}]},
         )
         self.assertEqual(response.status_code, 200)
+        metrics = response.json()["metrics"]
+        self.assertEqual(metrics["prompt_tokens"], 2)
+        self.assertIsNotNone(metrics["ttft_s"])
+        self.assertIsNotNone(metrics["tokens_per_s"])
+        self.assertIsNotNone(metrics["prefill_tokens_per_s"])
         status = (await self.status()).json()
         self.assertEqual(status["stats"]["requests"]["completed"], 1)
         self.assertEqual(status["stats"]["total_tokens"], 4)
@@ -158,6 +183,21 @@ class StatusEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             session.json()["details"]["stats"]["generated_tokens"], 2
         )
+
+    async def test_stream_completion_includes_request_metrics(self):
+        response = await self.client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {OWNER}"},
+            json={"messages": [{"role": "user", "content": "Hi"}], "stream": True},
+        )
+        self.assertEqual(response.status_code, 200)
+        chunks = [
+            json.loads(line[6:]) for line in response.text.splitlines()
+            if line.startswith("data: ") and line != "data: [DONE]"
+        ]
+        final = next(chunk for chunk in chunks if "usage" in chunk)
+        self.assertIsNotNone(final["metrics"]["ttft_s"])
+        self.assertEqual(final["metrics"]["generated_tokens"], final["usage"]["completion_tokens"])
 
     async def test_contributor_key_only_for_the_owner(self):
         for key in ("", CONTRIBUTOR):

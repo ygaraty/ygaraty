@@ -32,6 +32,7 @@ class WebGPUHandle:
         self._reason = CancelReason.CLIENT_REQUEST
         self._status = CancelStatus.REQUESTED
         self._failure = None
+        self.metrics = None
         self._consumed = self._closed = False
         # The deadline counts from the last text, not the request's start:
         # a 4,096-token answer took 287 s on a Radeon 680M, 357 s for the 27B.
@@ -133,7 +134,7 @@ class WebGPUHandle:
             EventKind.FAILED: RequestOutcome.FAILED,
         }[terminal["kind"]]
         used = terminal.get("usage")
-        self.session.stats.finished(
+        self.metrics = self.session.stats.finished(
             self.request_id,
             terminal["kind"].value,
             used.prompt_tokens if used else 0,
