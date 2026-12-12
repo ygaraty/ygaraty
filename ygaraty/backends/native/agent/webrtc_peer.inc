@@ -870,7 +870,7 @@ static void *http_recv_loop(void *arg) {
 
 static void webrtc_start(J *assignment) {
     J *f = need(assignment, "fixture");
-    if (strcmp(str(need(f, "route")), "webrtc") != 0)
+    if (strcmp(str(need(f, "route")), "webrtc") != 0 || number(f, "stages") <= 1)
         return;
     check(webrtc_available(), "WebRTC route requested without libdatachannel");
     uint32_t stages = number(f, "stages");

@@ -153,10 +153,19 @@ class Bootstrap:
                 )
             return args
         gguf = self.checkpoint / self.gguf_name
-
         config, tokenizer = checkpoint_metadata(
             self.checkpoint, self.metadata_repo, quiet=self.quiet
         )
+        if gguf.is_file() and (not config.is_file() or not tokenizer.is_file()):
+            from .checkpoints.source import synthesize_gguf_metadata
+
+            synth_cfg, synth_tok = synthesize_gguf_metadata(
+                gguf, self.workspace / ".gguf-meta"
+            )
+            if not config.is_file():
+                config = synth_cfg
+            if not tokenizer.is_file():
+                tokenizer = synth_tok
         report = inspect_checkpoint(gguf, config)
         if (
             not report["compatible"]
@@ -175,7 +184,7 @@ class Bootstrap:
             chat if chat.is_file() else None,
         )
         checkpoint.validate()
-        self.workspace.mkdir(parents=True)
+        self.workspace.mkdir(parents=True, exist_ok=True)
         # Existing builders own numerical references and atomic bundle export.
         # If preparation fails, keep the workspace for inspection; never serve.
         BundleBuilder(

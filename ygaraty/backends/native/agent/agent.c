@@ -1090,11 +1090,12 @@ static void verify_assignment(J *a) {
                       (!strcmp(delivery, "spaces") && number(image, "format") == 2);
     spaces_delivery = !strcmp(delivery, "spaces");
     const char *rt = str(need(f, "route"));
-    int ok_route = !strcmp(rt, "relay") || (!strcmp(rt, "webrtc") && webrtc_available());
+    int ok_route = !strcmp(rt, "relay") ||
+                   (!strcmp(rt, "webrtc") && (webrtc_available() || number(f, "stages") <= 1));
     check(ok_delivery && ok_route &&
               number(f, "stages") == (range ? number(image, "stages") : 1) && number(f, "conversations") == 1 &&
               number(f, "max_positions") == number(image, "capacity") &&
-              number(f, "max_tokens") == chunk_limit() &&
+              number(f, "max_tokens") <= chunk_limit() &&
               !strcmp(str(need(f, "kv")), "f16") && !json_object_get_boolean(field(f, "batch")) &&
               !json_object_get_boolean(field(f, "digests")),
           "unsupported assignment");
@@ -1150,7 +1151,12 @@ static void open_image(const char *file) {
     prepare_backend();
 }
 
-#ifdef YGARATY_PACKED_METAL
+#if defined(YGARATY_PACKED_METAL) || defined(YGARATY_VULKAN)
+static double replay_now_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
 // Exercise the same upload, dispatch, sampler and readback as a connected
 // contributor. The request names input token IDs to avoid tokenizer differences.
 static void replay_image(const char *file, const char *request) {
@@ -1172,7 +1178,7 @@ static void replay_image(const char *file, const char *request) {
         reset_state();
         draft_reset_state();
         hist_clear();
-        double begin = (double)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)*1e-9;
+        double begin = replay_now_s();
         for (size_t i=0; i<count(prompt);) {
             check(!stopping, "replay cancelled");
             uint32_t ids[512];
@@ -1187,7 +1193,7 @@ static void replay_image(const char *file, const char *request) {
             i += n;
         }
         uint32_t token = read_token();
-        double prefill = (double)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)*1e-9 - begin;
+        double prefill = replay_now_s() - begin;
         if (tr == 0 && field(req, "logits")) {
             float *values = readback(number(image,"logits"),vocab*sizeof(float));
             FILE *out = fopen(str(need(req,"logits")),"wb");
@@ -1197,7 +1203,7 @@ static void replay_image(const char *file, const char *request) {
         J *tokens = json_object_new_array();
         json_object_array_add(tokens,json_object_new_int64(token));
         uint32_t verify_passes = 0;
-        double start = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW)*1e-9;
+        double start = replay_now_s();
         if (has_verify_program()) {
             uint32_t cap = number(image, "capacity");
             uint32_t generated = 1;
@@ -1251,7 +1257,7 @@ static void replay_image(const char *file, const char *request) {
         }
         printf("{\"trial\":%u,\"tokens\":%s,\"prefill_seconds\":%.9f,\"decode_seconds\":%.9f,\"passes\":%u}\n",
                tr, json(tokens), prefill,
-               (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW)*1e-9-start, verify_passes);
+               replay_now_s() - start, verify_passes);
         fflush(stdout);
         json_object_put(tokens);
     }
@@ -1399,7 +1405,7 @@ int main(int argc, char **argv) {
         probe();
     } else if (argc == 4 && !strcmp(argv[1], "--image"))
         run_agent(argv[2], argv[3]);
-#ifdef YGARATY_PACKED_METAL
+#if defined(YGARATY_PACKED_METAL) || defined(YGARATY_VULKAN)
     else if (argc == 4 && !strcmp(argv[1], "--replay"))
         replay_image(argv[2], argv[3]);
 #endif

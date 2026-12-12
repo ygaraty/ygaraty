@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 dir=$(dirname "$0")
 clang -O3 -Wall -Wextra -Werror -fobjc-arc -pthread -DYGARATY_PACKED_METAL \
     "$dir/agent.c" "$dir/packed_metal.m" -framework Metal -framework Foundation \
