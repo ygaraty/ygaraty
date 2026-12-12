@@ -123,6 +123,24 @@ def header(args, links, out=None):
     print("\n".join(lines), file=out, flush=True)
 
 
+def run_links(args, links):
+    return (
+        f"  Web chat (private): {links['chat']}\n"
+        f"  API: {links['api']} · model {args.model_id}"
+        + ("" if getattr(args, "no_auth", False)
+           else f" · key in {args.keys / 'owner.key'}")
+    )
+
+
+def run_ready(args, elapsed, terminal, style):
+    parts = [style.good(f"✓ Ready in {elapsed:.1f}s")]
+    if getattr(args, "context", None):
+        parts.append(f"{args.context:,}-token context")
+    if terminal:
+        parts.append(style.dim("/help  /links  /exit"))
+    return "  " + " · ".join(parts)
+
+
 def ready_lines(args, links, elapsed, terminal_chat, style):
     model = args.model_id
     key = args.keys / "owner.key"

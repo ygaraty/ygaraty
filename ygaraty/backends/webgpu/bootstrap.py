@@ -125,7 +125,12 @@ class Bootstrap:
 
         args = self.serve_arguments()
         receipt = self.workspace / "bootstrap.json"
-        if self.workspace.exists():
+        # A failed preflight can leave an empty directory. Background
+        # launches also open their log before the child prepares the model.
+        if self.workspace.exists() and any(
+            item.name != "ygaraty.log" or not item.is_file()
+            for item in self.workspace.iterdir()
+        ):
             if not receipt.is_file() or receipt.stat().st_size > 16384:
                 raise ValueError(
                     "Workspace is incomplete or unrelated; "
@@ -153,6 +158,10 @@ class Bootstrap:
                 )
             return args
         gguf = self.checkpoint / self.gguf_name
+        if gguf.is_file():
+            from .storage import check_space, preparation_bytes
+
+            check_space((self.workspace, preparation_bytes(gguf.stat().st_size, self.workspace)))
         config, tokenizer = checkpoint_metadata(
             self.checkpoint, self.metadata_repo, quiet=self.quiet
         )

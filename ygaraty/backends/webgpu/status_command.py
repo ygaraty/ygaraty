@@ -22,8 +22,7 @@ def add_parser(commands):
     parser.add_argument(
         "url",
         nargs="?",
-        default="http://127.0.0.1:8765",
-        help="Server origin (default: http://127.0.0.1:8765)",
+        help="Server origin or session ID (default: discover a local session)",
     )
     keys = parser.add_mutually_exclusive_group()
     keys.add_argument("--key", help="Owner or contributor key")
@@ -89,14 +88,43 @@ def fetch_status(url, key=None, insecure=False, opener=urlopen):
         ) from None
 
 
+def print_stages(stages):
+    for stage in stages:
+        layers = stage.get("layers")
+        span = f" · layers {layers[0]}–{layers[1]-1}" if layers else ""
+        print(f"  {stage['name']}{span} · {stage['state']}")
+
+
 def run(args, opener=urlopen):
+    from . import daemon
     from .terminal_chat import stats_text
 
-    status = fetch_status(
-        args.url, resolve_key(args), args.insecure, opener=opener
-    )
+    stages = []
+    url, key = args.url, resolve_key(args)
+    sessions = daemon.load_sessions() if not url or "://" not in url else {}
+    if (url and "://" not in url) or (sessions and not key):
+        entry = daemon.current_session(daemon._resolve_target(sessions, url))
+        stages = entry.get("stages", [])
+        if not entry.get("api_url"):
+            data = {"state": entry.get("state", "starting"), "model": entry["model"]}
+            if stages:
+                data["stages"] = stages
+            if args.json:
+                print(json.dumps(data))
+            else:
+                print(f"{entry['id']} · {data['state']}")
+                print_stages(stages)
+            return NOT_READY
+        url = entry["api_url"].removesuffix("/v1")
+        if not key and not entry.get("no_auth"):
+            key = (Path(entry["workspace"]) / "keys/owner.key").read_text().strip()
+    url = url or "http://127.0.0.1:8765"
+    status = fetch_status(url, key, args.insecure, opener=opener)
+    if stages:
+        status["stages"] = stages
     if args.json:
         print(json.dumps(status, indent=2))
     else:
         print(stats_text(status))
+        print_stages(stages)
     return 0 if status.get("state") == "ready" else NOT_READY

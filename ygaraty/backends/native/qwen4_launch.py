@@ -107,7 +107,7 @@ def _resolve_qwen4_gguf(args, resolved=None):
         / REVISION
         / SHARD
     )
-    if legacy.is_file():
+    if legacy.is_file() and (not quant or quant.upper() == "Q4_K_M"):
         return legacy, discover_local_gguf(legacy, quant=quant)
     # Fall back to HF / local HF cache via models.toml
     model_ref = getattr(args, "model", None) or "qwen4-35b-a3b"
@@ -334,7 +334,13 @@ def run(args, resolved=None):
             if drafter and Path(drafter).is_dir():
                 worker_cmd += ["--dflash", str(Path(drafter).resolve())]
             stage("Worker", f"Starting local GPU worker · {args.backend}")
-            local_proc = subprocess.Popen(worker_cmd, env=env, start_new_session=True)
+            compact = getattr(args, "compact_run", False)
+            if compact:
+                env["YGARATY_COMPACT_RUN"] = "1"
+            local_proc = subprocess.Popen(
+                worker_cmd, env=env, start_new_session=True,
+                stdout=subprocess.DEVNULL if compact else None,
+            )
         try:
             asyncio.run(serve_launch(NativeServer(http, local_proc), app, args))
         except KeyboardInterrupt:

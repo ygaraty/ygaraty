@@ -2,10 +2,51 @@
 
 import shutil
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+_compact = ContextVar("compact_run", default=False)
 
 
-def stage(name, detail, *, quiet=False):
-    if not quiet:
+@contextmanager
+def run_progress(model):
+    """Keep downloads visible, but omit routine startup milestones."""
+    token = _compact.set([model])
+    _line(f"Loading {model}…")
+    try:
+        yield
+    finally:
+        finish_progress()
+        _compact.reset(token)
+
+
+def _line(text):
+    if sys.stderr.isatty():
+        width = max(1, shutil.get_terminal_size().columns - 3)
+        print("\r\033[K  " + text[:width], end="", file=sys.stderr, flush=True)
+    else:
+        print("  " + text, file=sys.stderr, flush=True)
+
+
+def finish_progress():
+    active = _compact.get()
+    if active:
+        if sys.stderr.isatty():
+            print("\r\033[K", end="", file=sys.stderr, flush=True)
+        active.clear()
+
+
+def finish_transfer():
+    if sys.stderr.isatty() and not _compact.get():
+        print(file=sys.stderr, flush=True)
+
+
+def stage(name, detail, *, quiet=False, download=False):
+    active = _compact.get()
+    if not quiet and active and sys.stderr.isatty():
+        label = "Starting model" if name == "Server" else detail
+        _line(f"{active[0]} · {label}")
+    elif not quiet and (download or not active):
         print(f"  {name} · {detail}", file=sys.stderr, flush=True)
 
 

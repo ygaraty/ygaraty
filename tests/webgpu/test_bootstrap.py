@@ -120,6 +120,18 @@ class BootstrapTests(unittest.TestCase):
         self.assertFalse(self.setup.workspace.exists())
         self.builder.assert_not_called()
 
+    def test_empty_workspace_can_retry_preparation(self):
+        self.setup.workspace.mkdir()
+        self.setup.prepare()
+        self.assertTrue((self.setup.workspace / "bootstrap.json").is_file())
+
+    def test_background_log_is_preserved(self):
+        self.setup.workspace.mkdir()
+        log = self.setup.workspace / "ygaraty.log"
+        log.write_text("starting")
+        self.setup.prepare()
+        self.assertEqual(log.read_text(), "starting")
+
     def test_unrelated_workspace_never_overwritten(self):
         self.setup.workspace.mkdir()
         marker = self.setup.workspace / "keep"

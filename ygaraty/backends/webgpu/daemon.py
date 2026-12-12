@@ -11,8 +11,10 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 import webbrowser
 from pathlib import Path
+from urllib.parse import urlencode
 
 
 def sessions_file() -> Path:
@@ -34,6 +36,19 @@ def _is_alive(pid: int) -> bool:
         return True
 
 
+def _identity(pid):
+    """Match the detached process group leader and its original start time."""
+    try:
+        if os.getpgid(pid) != pid:
+            return None
+        return subprocess.check_output(
+            ["ps", "-p", str(pid), "-o", "lstart="], text=True,
+            env=dict(os.environ, LC_ALL="C", TZ="UTC"), stderr=subprocess.DEVNULL,
+        ).strip() or None
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
 def load_sessions(prune: bool = True) -> dict[str, dict]:
     path = sessions_file()
     if not path.is_file():
@@ -46,8 +61,11 @@ def load_sessions(prune: bool = True) -> dict[str, dict]:
         return {}
     if not prune:
         return data
-    alive = {k: v for k, v in data.items() if _is_alive(v.get("pid", 0))}
+    alive = {k: v for k, v in data.items() if _is_alive(v.get("pid", 0))
+             and ("identity" not in v or v["identity"] == _identity(v["pid"]))}
     if len(alive) != len(data):
+        for sid in data.keys() - alive.keys():
+            _forget_state(data[sid])
         save_sessions(alive)
     return alive
 
@@ -57,6 +75,7 @@ def save_sessions(data: dict[str, dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+    tmp.chmod(0o600)
     tmp.replace(path)
 
 
@@ -68,10 +87,16 @@ def register_session(entry: dict) -> dict:
     return entry
 
 
+def _forget_state(entry):
+    path = Path(entry.get("state_file") or ".")
+    if path.parent == sessions_file().parent and re.fullmatch(r"startup-[0-9a-f]{32}\.json", path.name):
+        path.unlink(missing_ok=True)
+
+
 def unregister_session(sid: str) -> None:
     data = load_sessions(prune=False)
     if sid in data:
-        del data[sid]
+        _forget_state(data.pop(sid))
         save_sessions(data)
 
 
@@ -91,16 +116,50 @@ def build_background_command(argv: list[str]) -> list[str]:
     return cmd
 
 
-def _extract_links(log_text: str) -> tuple[str | None, str | None]:
-    chat_m = re.search(r"https?://[^\s]+/chat(?:#[^\s]+)?", log_text)
-    api_m = re.search(r"https?://[^\s]+/v1\b", log_text)
-    return (
-        chat_m.group(0) if chat_m else None,
-        api_m.group(0) if api_m else None,
-    )
+def redact(text):
+    """Also protect logs and registry entries written by older versions."""
+    return re.sub(r"(?i)([#?&](?:key|owner)=|Bearer +)[^&\s]+", r"\1[redacted]", text)
 
 
-def start_background(argv: list[str], args) -> int:
+def publish_state(args, links, state):
+    """The child publishes actual endpoints independently of human progress output."""
+    location = os.getenv("YGARATY_BACKGROUND_STATE")
+    if not location:
+        return
+    path = Path(location)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(dict(
+        state=state, chat_url=(links.get("chat") or "").split("#")[0], api_url=links.get("api"),
+        **({"stages": args.stages} if getattr(args, "stages", None) else {}),
+        workspace=str(args.keys.parent), no_auth=getattr(args, "no_auth", False),
+        model=args.model_id,
+    )))
+    tmp.chmod(0o600)
+    tmp.replace(path)
+
+
+def current_session(entry):
+    if not entry.get("state_file"):
+        return entry
+    try:
+        return entry | json.loads(Path(entry["state_file"]).read_text())
+    except FileNotFoundError:
+        return entry
+
+
+def chat_link(entry):
+    url = entry["chat_url"]
+    if not url:
+        raise ValueError("Server still starting. Check ygaraty logs and retry ygaraty open.")
+    if entry.get("no_auth"):
+        return url.split("#")[0]
+    if "#key=" in url:  # Older session registry
+        return url
+    key = Path(entry["workspace"]) / "keys" / "owner.key"
+    return url + "#" + urlencode({"key": key.read_text().strip()})
+
+
+def start_background(argv: list[str], args, *, remote_job=None) -> int:
     """Spawn a detached ygaraty run/launch session and record it in sessions.json."""
     model = (getattr(args, "model", None) or getattr(args, "model_pos", None) or "model").strip()
     port = getattr(args, "port", 8765)
@@ -109,60 +168,67 @@ def start_background(argv: list[str], args) -> int:
     workspace = getattr(args, "workspace", None)
     if workspace is None:
         workers = getattr(args, "contributors", None) or 1
-        workspace = Path(os.environ.get("YGARATY_WORKSPACE_ROOT", "runs")) / slug / f"{workers}-workers"
+        from .cli import default_workspace
+
+        workspace = default_workspace(
+            slug, workers, prepare=not (args.bundle or args.bundle_url)
+        )
     workspace = Path(workspace).expanduser().resolve()
     workspace.mkdir(parents=True, exist_ok=True)
     log_path = workspace / "ygaraty.log"
 
     cmd = build_background_command(argv)
+    state_file = sessions_file().parent / f"startup-{uuid.uuid4().hex}.json"
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, YGARATY_BACKGROUND_STATE=str(state_file))
+    if remote_job:
+        env["YGARATY_REMOTE_JOB"] = json.dumps(remote_job)
     with open(log_path, "ab") as log_out:
+        offset = log_out.tell()
+        os.fchmod(log_out.fileno(), 0o600)
         proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=log_out,
-            stderr=subprocess.STDOUT,
+            cmd, stdin=subprocess.DEVNULL, stdout=log_out, stderr=subprocess.STDOUT,
             start_new_session=True,
+            env=env,
         )
-
-    # Wait briefly for startup links or immediate crash
-    chat_url = None
-    api_url = None
-    deadline = time.monotonic() + 8.0
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-15:]
-            raise ValueError(
-                f"Background session exited early (code {proc.returncode}). Log ({log_path}):\n"
-                + "\n".join(tail)
-            )
-        text = log_path.read_text(encoding="utf-8", errors="replace")
-        chat_url, api_url = _extract_links(text)
-        if chat_url or api_url:
-            break
-        time.sleep(0.25)
-
-    scheme = "https" if (getattr(args, "lan", None) or getattr(args, "public", False)) else "http"
-    base_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
-    default_api = f"{scheme}://{base_host}:{port}/v1"
-    default_chat = f"{scheme}://{base_host}:{port}/chat"
+    # A slow download is normal. Return control while the child reports progress.
+    try:
+        proc.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        pass
+    else:
+        with log_path.open("rb") as log:
+            log.seek(offset)
+            tail = log.read().decode(errors="replace").splitlines()[-15:]
+        state_file.unlink(missing_ok=True)
+        raise ValueError(f"Background session exited early (code {proc.returncode}). "
+                         f"Log ({log_path}):\n" + redact("\n".join(tail)))
+    identity = _identity(proc.pid) if remote_job else None
+    if remote_job and not identity:
+        proc.terminate()
+        raise ValueError("Cannot verify remote supervisor identity")
+    remote = getattr(args, "remote", None)
     sid = f"{slug}-{port}"
     entry = register_session(
         dict(
             id=sid,
             pid=proc.pid,
+            **({"identity": identity} if remote_job else {}),
             model=model,
             host=host,
             port=port,
-            chat_url=chat_url or default_chat,
-            api_url=api_url or default_api,
+            remote=",".join(remote) if isinstance(remote, list) else remote,
+            coordinator=getattr(args, "coordinator", None) or "local",
+            state_file=str(state_file), state="starting", chat_url=None, api_url=None,
             workspace=str(workspace),
             log_file=str(log_path),
             started_at=int(time.time()),
         )
     )
     print(f"Started background session {entry['id']} (pid {entry['pid']})")
-    print(f"  Web chat: {entry['chat_url']}")
-    print(f"  OpenAI API: {entry['api_url']}")
+    if isinstance(remote, list):
+        print(f"  Worker progress: ygaraty status {sid}")
+    print(f"  Open when available: ygaraty open {sid}")
     print(f"  Logs: {entry['log_file']}  (view: ygaraty logs {entry['id']})")
     print(f"  Stop: ygaraty stop {entry['id']}")
     return 0
@@ -174,6 +240,16 @@ def _resolve_target(sessions: dict[str, dict], target: str | None) -> dict:
     if target is None:
         if len(sessions) == 1:
             return next(iter(sessions.values()))
+        if sys.stdin.isatty() and sys.stderr.isatty() and sys.stdout.isatty():
+            rows = list(sessions.values())
+            for index, row in enumerate(rows, 1):
+                state = current_session(row).get("state", "running")
+                print(f"  {index}. {row['id']}  ·  {state}", file=sys.stderr)
+            print("Choose a session number (Enter to cancel): ", end="", file=sys.stderr, flush=True)
+            value = sys.stdin.readline().strip()
+            if value.isdecimal() and 1 <= int(value) <= len(rows):
+                return rows[int(value) - 1]
+            raise ValueError("No session selected.")
         ids = ", ".join(sorted(sessions))
         raise ValueError(f"Multiple sessions running ({ids}); pass a session ID")
     if target in sessions:
@@ -213,23 +289,29 @@ def add_parsers(commands):
 
 def run_ps(args) -> int:
     sessions = load_sessions(prune=True)
+    for sid, entry in sessions.items():
+        row = current_session(entry).copy()
+        row["chat_url"] = (row.get("chat_url") or "").split("#")[0]
+        sessions[sid] = row
     if getattr(args, "json", False):
         print(json.dumps(list(sessions.values()), indent=2))
         return 0
     if not sessions:
         print("No running background sessions. Start one with: ygaraty run MODEL --bg")
         return 0
+    rows = [("SESSION", "STATE", "PORT", "PID", "WORKER", "UP")]
     for entry in sessions.values():
-        up = _fmt_uptime(entry.get("started_at", 0))
-        print(
-            f"{entry['id']}  pid={entry['pid']}  up={up}  model={entry['model']}\n"
-            f"  chat: {entry['chat_url']}\n"
-            f"  api:  {entry['api_url']}"
-        )
+        rows.append((
+            entry["id"], entry.get("state", "running"), str(entry["port"]),
+            str(entry["pid"]), entry.get("remote") or "local", _fmt_uptime(entry.get("started_at", 0)),
+        ))
+    widths = [max(map(len, column)) for column in zip(*rows)]
+    for row in rows:
+        print("  ".join(v.ljust(n) for v, n in zip(row, widths)).rstrip())
     return 0
 
 
-def _terminate_pid(pid: int) -> None:
+def _terminate_pid(pid: int, identity=None) -> None:
     try:
         os.killpg(pid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError):
@@ -242,6 +324,8 @@ def _terminate_pid(pid: int) -> None:
         if not _is_alive(pid):
             return
         time.sleep(0.1)
+    if identity and identity != _identity(pid):
+        return
     try:
         os.killpg(pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
@@ -251,6 +335,14 @@ def _terminate_pid(pid: int) -> None:
             pass
 
 
+def _stop_entry(entry):
+    if "identity" in entry:
+        if not entry["identity"] or entry["identity"] != _identity(entry["pid"]):
+            raise ValueError("Supervisor changed. Refusing to stop another process.")
+        return _terminate_pid(entry["pid"], entry["identity"])
+    return _terminate_pid(entry["pid"])
+
+
 def run_stop(args) -> int:
     sessions = load_sessions(prune=True)
     if getattr(args, "all", False):
@@ -258,12 +350,12 @@ def run_stop(args) -> int:
             print("No running background sessions.")
             return 0
         for sid, entry in list(sessions.items()):
-            _terminate_pid(entry["pid"])
+            _stop_entry(entry)
             unregister_session(sid)
             print(f"Stopped {sid} (pid {entry['pid']})")
         return 0
     entry = _resolve_target(sessions, getattr(args, "target", None))
-    _terminate_pid(entry["pid"])
+    _stop_entry(entry)
     unregister_session(entry["id"])
     print(f"Stopped {entry['id']} (pid {entry['pid']})")
     return 0
@@ -277,7 +369,7 @@ def run_logs(args) -> int:
         raise ValueError(f"Log file not found: {log_path}")
     lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
     for line in lines[-max(1, args.lines):]:
-        print(line)
+        print(redact(line))
     if getattr(args, "follow", False):
         try:
             with open(log_path, "r", encoding="utf-8", errors="replace") as f:
@@ -285,7 +377,7 @@ def run_logs(args) -> int:
                 while _is_alive(entry["pid"]):
                     chunk = f.readline()
                     if chunk:
-                        print(chunk, end="", flush=True)
+                        print(redact(chunk), end="", flush=True)
                     else:
                         time.sleep(0.2)
         except KeyboardInterrupt:
@@ -296,8 +388,8 @@ def run_logs(args) -> int:
 def run_open(args) -> int:
     sessions = load_sessions(prune=True)
     entry = _resolve_target(sessions, getattr(args, "target", None))
-    url = entry["chat_url"]
-    print(url)
+    url = chat_link(current_session(entry))
+    print(url.split("#")[0])
     try:
         webbrowser.open(url)
     except webbrowser.Error:

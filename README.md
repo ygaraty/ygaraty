@@ -11,18 +11,19 @@
   <a href="research/README.md">Research</a>
 </p>
 
-**Run fast, private open-weight AI models on the computers you already own — on one laptop, or pooled across several over Wi-Fi.**
+**Run open-weight models on one computer or share the work across several.**
 
-Ygaraty turns a MacBook, a Linux laptop, or a group of everyday devices into a fast local chat and OpenAI-compatible API server. You don't need a cloud GPU, CUDA, ROCm, or pre-packed model bundles: point Ygaraty at a Hugging Face GGUF repo or a local folder, and it automatically compiles and caches a native **Apple Metal** or **Linux Vulkan** compute engine for your GPU.
+Start a terminal chat, use the built-in web interface, or connect an
+OpenAI-compatible client. Ygaraty uses Metal on Apple silicon and Vulkan
+on supported Linux GPUs. You can also invite browser workers over WebGPU.
 
-- **One command to chat & API:** Built-in web chat (Markdown, code blocks, LaTeX math, collapsible `<think>` blocks) plus an OpenAI-compatible `/v1` API with streaming, temperature/top-p sampling, and tool calling.
-- **Native speed on consumer hardware:** Both 3B-active sparse MoE models run at interactive speeds on a single 24 GB Apple M5 — **Qwen3-Coder-30B-A3B (`Q4_K_M`)** at **47.4–48.4 tok/s** decode (**429 tok/s** 1K prefill, `32/32` parity) and **Qwen4-35B-A3B (`IQ2_S`)** at **38.6 tok/s** plain / **44.9 tok/s** with MTP `K=1` (**14.8 tok/s** on an AMD Radeon 680M laptop iGPU via Native Vulkan, **22.9 tok/s** across 2 laptops over Wi-Fi).
-- **Pool multiple devices when a model is too big for one:** Split a model across laptops over Wi-Fi (`--lan`) or the internet (`--public`), or invite browser WebGPU contributors with a single link.
-- **Open distributed compute & training research:** Built on an open compiler, Tape IR, and execution engine, with ongoing [DiLoCo distributed training](docs/distributed-training.md) research.
+![Ygaraty web chat showing a Python answer from Qwen3.5-0.8B](docs/assets/web-chat.png)
 
----
+[First chat recording](docs/assets/first-run.cast) (cached weights, replay with `asciinema play docs/assets/first-run.cast`)
 
-## Install (30 seconds)
+[Remote workers](docs/ssh.md) · [Hardware calculator](docs/commands.md#plan-hardware-and-manage-transfers) · [Chat tools](docs/daily-use.md#compare-two-sessions)
+
+## Install
 
 Requires **Python 3.12+**, **Git**, and **curl** for the coordinator CLI. Native Metal (macOS) and Vulkan (Linux) contributors run as standalone C binaries with **no Deno and no Python required on worker machines**.
 
@@ -35,19 +36,49 @@ export PATH="$HOME/.local/share/ygaraty/venv/bin:$PATH"
 
 Run `ygaraty` for a short guide, `ygaraty --help` for all commands or `ygaraty --version` to check your installation. See the [command reference](docs/commands.md) for examples.
 
-Check your hardware and compare model sizes. The recommendation uses total system RAM. Check available GPU memory separately.
+## Your first conversation
+
+Try Qwen3.5-0.8B first. Its quantized weights are about 530 MB. The preview
+estimates additional disk space for the download and prepared model.
 
 ```sh
-ygaraty doctor
-ygaraty models
-ygaraty run --dry-run
+ygaraty run qwen3.5-0.8b --dry-run
+ygaraty run qwen3.5-0.8b --open-chat
 ```
 
-With no model specified, `ygaraty run` opens a picker in an interactive terminal unless a saved configuration supplies the model. Add `--dry-run` to preview a selection before downloading anything. See [shell completion](docs/commands.md#shell-completion) for Bash, Zsh and Fish setup.
+Wait for **Ready**, then ask **What is 7 times 8?** in the browser or
+terminal. Type `/exit` in the terminal to stop before trying another example.
+The first run downloads weights and builds the native GPU engine. Later
+runs reuse those files.
+
+Use `ygaraty doctor` to check your hardware or `ygaraty models` to compare
+models. Run `ygaraty run` in a terminal to pick one interactively.
 
 ---
 
-## Simple Examples to Run
+![A terminal conversation with Qwen3.5-0.8B and its exit summary](docs/assets/terminal.png)
+
+## Choose a model for your hardware
+
+Run `ygaraty doctor` for current memory and toolchain information. Leave
+room for the OS and other apps. These estimates come from the
+[registry](ygaraty/backends/webgpu/models.toml) with one worker, one chat
+and the default context. Check free disk separately with `ygaraty run MODEL --dry-run`.
+
+| Model | Quantization | Weights | Estimated RAM |
+| --- | --- | ---: | ---: |
+| `qwen3.5-0.8b` | Q4_K_M | 0.53 GB | 1.03 GiB |
+| `s5-nano` | Q4_K_M | 2.78 GB | 3.17 GiB |
+| `qwen3.5-9b` | Q4_K_M | 5.68 GB | 6.08 GiB |
+| `qwen3.8-27b` | Q4_K_M | 16.81 GB | 18.18 GiB |
+| `qwen3-coder-30b` | Q4_K_M | 18.56 GB | 19.39 GiB |
+| `qwen4-35b-a3b` | IQ2_S | 25.54 GB | 26.48 GiB |
+
+Individual configurations can use less memory. For example, the
+[Qwen4 run on a 24 GB M5](docs/qwen4.md) keeps the large n-gram table
+on disk. See [measured performance](TESTED.md) for tested configurations.
+
+## More ways to run
 
 ### 1. Run a 35B model on one laptop (Chat + OpenAI API)
 
@@ -67,37 +98,62 @@ ygaraty run ./my-hf-download-folder/ --open-chat
 On loopback (`127.0.0.1`), Ygaraty serves plain HTTP — add `--no-auth` and `--bg` for a zero-friction local OpenAI server (automatically wrapped in `caffeinate` on macOS so your laptop stays awake):
 
 ```sh
-ygaraty run unsloth/Qwen4-35B-A3B-GGUF:IQ2_S --no-auth --bg
+ygaraty run qwen3.5-0.8b --no-auth --bg
 
-ygaraty open        # open the web chat in your browser
+ygaraty ps          # wait for ready, then open chat
+ygaraty open
 ygaraty connect     # print copy-paste configs for curl, Python OpenAI SDK, Cursor, and Continue
 ygaraty ps          # see running sessions, URLs, and uptime
 ygaraty logs -f     # tail live logs
 ygaraty stop        # cleanly stop the background server & worker
 ```
 
-### 3. Pool two laptops over Wi-Fi
+### 3. Split a model across SSH workers
 
-Have a Mac and a Linux laptop on the same Wi-Fi? Split a large model across both machines with **two commands** (TLS certificates are pinned automatically inside the link — no manual cert copying):
+With [two configured profiles](docs/ssh.md#split-a-model-across-ssh-workers),
+the coordinator stays on your computer. The workers handle model storage
+and inference. The same command works with `qwen3-coder-30b`.
 
-**On Laptop 1 (host):**
 ```sh
-ygaraty launch unsloth/Qwen4-35B-A3B-GGUF:IQ2_S --workers 2 --splits auto --lan --warmup
+ygaraty run qwen3.8-27b --remote first --remote second --open-chat
+ygaraty status 8765
+ygaraty stop 8765
 ```
 
-**On Laptop 2 (join using the link printed by Laptop 1):**
+### 4. Pool two laptops over Wi-Fi
+
+Laptop 1 hosts the coordinator and runs the first worker. Laptop 2 runs
+the second worker. Both need the same model. Preview the download and disk
+requirements first.
+
+On laptop 1, start the coordinator and keep this terminal open.
+
 ```sh
-ygaraty join 'https://192.168.x.x:8765/qwen4#family=qwen4&key=...'
+ygaraty launch unsloth/Qwen4-35B-A3B-GGUF:IQ2_S --workers 2 --splits auto --lan --warmup --show-invite --open-chat
 ```
 
-*(With `--splits auto`, both machines report their RAM and bandwidth on join and Ygaraty automatically balances layers across heterogeneous GPUs. If Laptop 2 already has the GGUF folder locally, pass `--model ./my-hf-folder/` to skip downloading.)*
+In a second terminal on laptop 1, join as worker 0.
 
-### 4. Try a tiny model in your browser (no native build needed)
+```sh
+ygaraty join --runtime native --slot 0
+```
+
+On laptop 2, join as worker 1.
+
+```sh
+ygaraty join --runtime native --slot 1
+```
+
+Paste the complete contributor invitation at each hidden prompt. It includes
+the model reference and TLS certificate pin. Keep it private. When both
+workers finish loading and chat shows **Ready**, send a message on laptop 1.
+
+### 5. Try a tiny model in your browser (no native build needed)
 
 Want to test distributed WebGPU inference right in Chrome or Edge with ~1 GB of GPU memory?
 
 ```sh
-ygaraty launch --model qwen3.5-0.8b --num-workers 1 --open-chat
+ygaraty launch --model qwen3.5-0.8b --num-workers 1 --show-invite --open-chat
 ```
 
 Open the printed contributor link in Chrome or Edge and click **Accept and contribute**.
@@ -106,9 +162,12 @@ Open the printed contributor link in Chrome or Edge and click **Accept and contr
 
 ## Everyday CLI Commands
 
+See [daily use and offline chat](docs/daily-use.md) or
+[private access over SSH](docs/ssh.md).
+
 | Command | What it does |
 | --- | --- |
-| `ygaraty run [MODEL]` | Start a one-worker chat and API session. Follow the startup instructions to connect a GPU |
+| `ygaraty run [MODEL]` | Start a one-worker chat and API session. The local worker starts automatically |
 | `ygaraty launch MODEL --workers N --lan` | Start a multi-device coordinator on your LAN (`--public` for internet tunnel) |
 | `ygaraty join <URL>` | Join an existing session as a GPU worker (alias for `ygaraty contribute`) |
 | `ygaraty doctor` | Inspect GPU, RAM, Metal/Vulkan toolchain, and recommended model/quant |
@@ -116,7 +175,8 @@ Open the printed contributor link in Chrome or Edge and click **Accept and contr
 | `ygaraty models` | Compare default quantizations, download sizes and estimated RAM |
 | `ygaraty models info NAME` | Show the Hugging Face source and validation evidence |
 | `ygaraty pull / ls / rm` | Download, list, or remove locally cached GGUF models |
-| `ygaraty ps / open / logs / stop` | Manage background (`--bg`) sessions |
+| `ygaraty cache` | Inspect disk usage, partial downloads and prepared bundles |
+| `ygaraty ps / status / open / logs / stop` | Manage background (`--bg`) sessions |
 | `ygaraty connect` | Print ready-to-paste client configs for `curl`, OpenAI SDK, Cursor, Continue |
 
 ---

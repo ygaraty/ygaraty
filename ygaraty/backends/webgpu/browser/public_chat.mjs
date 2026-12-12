@@ -11,6 +11,9 @@ if ($('session-bar')) import('./session_stats_view.mjs').then(view => { barText 
 let messages = [], conversation = crypto.randomUUID(), controller = null, ready = false, network = null;
 let contextLimit = 32768, lastPromptTokens = 0, lastCompletionTokens = 0;
 let autoScroll = true;
+let apiOrigin = '';
+const peers = new Map();
+const enhanced = IS_BROWSER && !!document.addEventListener;
 
 const now = () => performance.now() / 1000;
 const sharedKey = new URLSearchParams(location.hash.slice(1)).get('key');
@@ -52,7 +55,18 @@ function formatInline(text) {
   return out;
 }
 
-function renderRich(markdown) {
+// Color only recognized tokens. All model text is escaped before insertion.
+function highlight(code, language) {
+  if (!language) return escapeHtml(code);
+  const tokens = /("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\/\/[^\n]*|#[^\n]*|\b(?:async|await|function|const|let|var|def|class|if|else|elif|for|while|in|of|import|from|return|yield|try|except|catch|throw|new|true|false|null|None|True|False|fn|pub|struct|int|void|print|select|where|order|by|as|and|or|not)\b|\b\d+(?:\.\d+)?\b)/gi;
+  return code.split(tokens).map((text, i) => {
+    if (i % 2 === 0) return escapeHtml(text);
+    const kind = /^[#\/]/.test(text) ? 'comment' : /^['"\d]/.test(text) ? 'value' : 'key';
+    return '<span class="syn-' + kind + '">' + escapeHtml(text) + '</span>';
+  }).join('');
+}
+
+function renderRich(markdown, thoughtSeconds) {
   if (!markdown) return '';
   const slots = [];
   const hold = html => {
@@ -68,7 +82,7 @@ function renderRich(markdown) {
     const trimmed = body.trim();
     if (!trimmed && close) return '';
     const openAttr = close ? '' : ' open';
-    const label = close ? 'Thought' : 'Thinking…';
+    const label = !close ? 'Thinking…' : thoughtSeconds == null ? 'Thought' : 'Thought · ' + thoughtSeconds.toFixed(1) + ' s';
     const inner = trimmed ? escapeHtml(trimmed).replace(/\n/g, '<br>') : '…';
     return hold(
       `<details class="think-block"${openAttr}><summary>${label}</summary>` +
@@ -80,11 +94,12 @@ function renderRich(markdown) {
   src = src.replace(/```([a-zA-Z0-9_+#.-]*)\n([\s\S]*?)(?:```|$)/g, (_, lang, code) => {
     const clean = code.replace(/\n$/, '');
     const label = escapeHtml(lang || 'text');
-    const encoded = encodeURIComponent(clean);
+
     return hold(
       `<div class="code-block"><div class="code-head"><span>${label}</span>` +
-      `<button type="button" class="code-copy" data-code="${encoded}">Copy</button></div>` +
-      `<pre><code>${escapeHtml(clean)}</code></pre></div>`
+      '<button type="button" class="code-copy download">Download</button>' +
+      '<button type="button" class="code-copy">Copy</button></div>' +
+      `<pre><code>${highlight(clean, lang)}</code></pre></div>`
     );
   });
 
@@ -204,9 +219,9 @@ function renderRich(markdown) {
   return rendered;
 }
 
-function setBubbleContent(bubble, text, rich = false) {
+function setBubbleContent(bubble, text, rich = false, thoughtSeconds) {
   if (IS_BROWSER && rich && 'innerHTML' in bubble) {
-    bubble.innerHTML = renderRich(text);
+    bubble.innerHTML = renderRich(text, thoughtSeconds);
   } else {
     bubble.textContent = text;
   }
@@ -240,20 +255,32 @@ function updateContextMeter(usedTokens = null) {
   $('ctx-fill').style.background = pct > 85 ? 'var(--error)' : pct > 65 ? 'var(--warn)' : 'var(--accent)';
 }
 
-let statusTimer;
+let statusTimer, wasReady = false;
+function waitingStatus(session) {
+  const workers = session.details?.workers || [];
+  if (session.details?.warmed === false && workers.length &&
+      workers.every(w => w.state === 'ready')) return 'Warming up…';
+  if (wasReady) return 'Worker disconnected. Waiting to reconnect…';
+  if (workers.some(w => ['preparing', 'loading', 'active', 'ready'].includes(w.state)))
+    return 'Loading model…';
+  if (workers.length === 1 && session.details.warmed === false) return 'Loading model…';
+  return 'Waiting for workers…';
+}
 async function refreshStatus() {
   clearTimeout(statusTimer);
+  const origin = apiOrigin;
   const credential = $('key').value;
-  if (!credential) {
+  if (!credential && !['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname)) {
     ready = false;
     setStatus('Open your private chat link or enter the API key.', 'error');
   } else {
     try {
-      const headers = {Authorization: `Bearer ${credential}`};
-      const response = await fetch('/v1/session', {headers, signal: AbortSignal.timeout(5000)});
-      if (!response.ok) throw Error(response.status === 401 ? 'API key not accepted.' : 'Server unavailable. Retrying…');
+      const headers = credential ? {Authorization: `Bearer ${credential}`} : {};
+      const response = await fetch(origin + '/v1/session', {headers, redirect: 'error', signal: AbortSignal.timeout(5000)});
+      if (response.status === 401) throw Error(credential ? 'API key not accepted.' : 'Open your private chat link or enter the API key.');
+      if (!response.ok) throw Error('Disconnected. Reconnecting…');
       const session = await response.json();
-      if (credential !== $('key').value) return;
+      if (origin !== apiOrigin || credential !== $('key').value) return;
       ready = session.state === 'ready';
       network = session.network || null;
       if (session.details?.context_tokens) {
@@ -261,15 +288,20 @@ async function refreshStatus() {
         updateContextMeter(lastPromptTokens + lastCompletionTokens || null);
       }
       if (barText && session.details) $('session-bar').textContent = barText(session.details);
-      if (!controller) setStatus(ready ? 'Ready' : 'Waiting for workers to open the contributor link…', ready ? 'ready' : '');
-      const models = await fetch('/v1/models', {headers, signal: AbortSignal.timeout(5000)});
-      if (models.ok && credential === $('key').value) {
-        $('model').value = (await models.json()).data[0]?.id || '';
+      wasReady ||= ready;
+      if (!controller) setStatus(ready ? 'Ready' : waitingStatus(session), ready ? 'ready' : '');
+      const models = await fetch(origin + '/v1/models', {headers, redirect: 'error', signal: AbortSignal.timeout(5000)});
+      if (models.ok) {
+        const info = await models.json();
+        if (origin !== apiOrigin || credential !== $('key').value) return;
+        $('model').value = info.data[0]?.id || '';
+        if (enhanced) remember(origin, credential, $('model').value);
         if ($('model-name')) $('model-name').textContent = $('model').value;
       }
     } catch (error) {
+      if (origin !== apiOrigin) return;
       ready = false;
-      if (!controller) setStatus(error.name === 'TimeoutError' ? 'Server unavailable. Retrying…' : error.message, 'error');
+      if (!controller) setStatus(['TimeoutError', 'TypeError'].includes(error.name) ? 'Disconnected. Reconnecting…' : error.message, 'error');
     }
   }
   $('send').disabled = !ready || !!controller;
@@ -289,45 +321,118 @@ function saveConversations(list) {
   if (!IS_BROWSER) return;
   try { localStorage.setItem(STORE_KEY, JSON.stringify(list.slice(0, 30))); } catch {}
 }
-function persistCurrent() {
+function persistCurrent(prefix = '') {
   if (!IS_BROWSER || !messages.length) return;
-  const list = loadConversations().filter(c => c.id !== conversation);
+  const saved = loadConversations();
+  const existing = saved.find(c => c.id === conversation);
+  const list = saved.filter(c => c.id !== conversation);
   const firstUser = messages.find(m => m.role === 'user')?.content || 'New chat';
-  list.unshift({id: conversation, title: firstUser.slice(0, 60), updated: Date.now(), messages});
+  list.unshift({id: conversation, title: existing?.title || prefix + firstUser.slice(0, 60), archived: !!existing?.archived, updated: Date.now(), messages});
   saveConversations(list);
   renderHistoryList();
 }
+let archived = false;
+const draftKey = id => STORE_KEY + '.draft.' + id;
+const activeKey = STORE_KEY + '.active';
+const welcome = $('empty')?.cloneNode?.(true);
+
+function saveDraft() {
+  if (!IS_BROWSER) return;
+  try {
+    sessionStorage.setItem(activeKey, conversation);
+    const value = $('message').value;
+    if (value) sessionStorage.setItem(draftKey(conversation), value);
+    else sessionStorage.removeItem(draftKey(conversation));
+  } catch {} // Private browsing may disable storage.
+}
+
+function draftThreads(saved) {
+  const drafts = [];
+  try {
+    const prefix = draftKey('');
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const key = sessionStorage.key(i);
+      if (!key?.startsWith(prefix)) continue;
+      const id = key.slice(prefix.length);
+      if (saved.some(c => c.id === id)) continue;
+      const title = sessionStorage.getItem(key).trim().slice(0, 60);
+      if (title) drafts.push({id, title: 'Draft · ' + title, messages: [], draft: true});
+    }
+  } catch {}
+  return drafts;
+}
+
+function openThread(item) {
+  if (controller) return;
+  conversation = item.id;
+  messages = item.messages.map(m => ({...m}));
+  lastPromptTokens = lastCompletionTokens = 0;
+  renderWholeThread();
+  if (!messages.length && welcome) $('answer').append(welcome.cloneNode(true));
+  const box = $('message');
+  box.value = '';
+  try { box.value = sessionStorage.getItem(draftKey(item.id)) || ''; } catch {}
+  box.oninput();
+  renderHistoryList();
+  updateContextMeter();
+  if (window.matchMedia?.('(max-width:760px)').matches) sidebar(false);
+  box.focus();
+}
+
+function historyButton(text, handler, className = 'msg-btn') {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = className;
+  button.textContent = text;
+  button.onclick = handler;
+  return button;
+}
+
 function renderHistoryList() {
   const host = $('history-list');
   if (!IS_BROWSER || !host) return;
-  const list = loadConversations();
+  const query = $('history-search')?.value.trim().toLowerCase() || '';
+  const saved = loadConversations();
+  const list = [...draftThreads(saved), ...saved].filter(c => !!c.archived === archived &&
+    (!query || c.title.toLowerCase().includes(query) ||
+      c.messages.some(m => m.content.toLowerCase().includes(query))));
   host.replaceChildren();
+  if (!list.length) {
+    const empty = document.createElement('p');
+    empty.className = 'hist-empty';
+    empty.textContent = query ? 'No matching chats' : archived ? 'No archived chats' : 'No conversations yet';
+    host.append(empty);
+  }
   for (const item of list) {
     const el = document.createElement('div');
     el.className = 'hist-item' + (item.id === conversation ? ' active' : '');
-    const title = document.createElement('span');
-    title.className = 'hist-title';
-    title.textContent = item.title;
-    const del = document.createElement('button');
-    del.type = 'button';
-    del.className = 'hist-del';
-    del.textContent = '✕';
-    del.title = 'Delete conversation';
-    del.onclick = e => {
-      e.stopPropagation();
+    const title = historyButton(item.title, () => openThread(item), 'hist-title');
+    title.title = item.title;
+    const menu = document.createElement('div');
+    menu.className = 'hist-menu';
+    menu.hidden = true;
+    const more = historyButton('•••', () => {
+      menu.hidden = !menu.hidden;
+      more.setAttribute('aria-expanded', String(!menu.hidden));
+    }, 'hist-action');
+    more.setAttribute('aria-label', 'Actions for ' + item.title);
+    more.setAttribute('aria-expanded', 'false');
+    const update = changes => {
+      saveConversations(loadConversations().map(c => c.id === item.id ? {...c, ...changes} : c));
+      renderHistoryList();
+    };
+    if (!item.draft) menu.append(historyButton('Rename', () => {
+      const name = window.prompt('Chat name', item.title)?.trim();
+      if (name) update({title: name.slice(0, 120)});
+    }), historyButton(archived ? 'Restore' : 'Archive', () => update({archived: !archived})));
+    menu.append(historyButton('Delete', () => {
+      if (controller || !window.confirm('Delete this conversation from this browser?')) return;
       saveConversations(loadConversations().filter(c => c.id !== item.id));
+      try { sessionStorage.removeItem(draftKey(item.id)); } catch {}
       if (item.id === conversation) startNewConversation();
       else renderHistoryList();
-    };
-    el.onclick = () => {
-      if (controller) return;
-      conversation = item.id;
-      messages = item.messages.map(m => ({...m}));
-      renderWholeThread();
-      renderHistoryList();
-      updateContextMeter();
-    };
-    el.append(title, del);
+    }));
+    el.append(title, more, menu);
     host.append(el);
   }
 }
@@ -370,19 +475,85 @@ if ($('show-key')) $('show-key').onclick = () => {
   $('key').type = hidden ? 'text' : 'password';
   $('show-key').textContent = hidden ? 'Hide' : 'Show';
 };
-if ($('toggle-settings')) $('toggle-settings').onclick = () => {
-  const d = $('settings-drawer');
-  if (d) d.hidden = !d.hidden;
-};
-if ($('toggle-sidebar')) $('toggle-sidebar').onclick = () => $('sidebar')?.classList.toggle('collapsed');
-if ($('close-sidebar')) $('close-sidebar').onclick = () => $('sidebar')?.classList.add('collapsed');
+function sidebar(open) {
+  $('sidebar').classList.toggle('collapsed', !open);
+  $('sidebar').inert = !open;
+  $('toggle-sidebar').setAttribute('aria-expanded', String(open));
+  if (window.matchMedia?.('(max-width:760px)').matches) {
+    document.querySelector('.shell').inert = open;
+  }
+  if (open) {
+    renderHistoryList();
+    $('history-search').focus();
+  }
+  else $('toggle-sidebar').focus();
+}
+function settings(open) {
+  $('settings-drawer').hidden = !open;
+  $('toggle-settings').setAttribute('aria-expanded', String(open));
+  if (!open) $('toggle-settings').focus();
+}
+if (IS_BROWSER && document.addEventListener) {
+  $('sidebar').inert = true;
+  $('toggle-settings').onclick = () => settings($('settings-drawer').hidden);
+  $('toggle-sidebar').onclick = () => sidebar($('sidebar').inert);
+  $('close-sidebar').onclick = () => sidebar(false);
+  $('history-search').oninput = renderHistoryList;
+  $('archive-view').onclick = () => {
+    archived = !archived;
+    $('archive-view').setAttribute('aria-pressed', String(archived));
+    $('archive-view').textContent = archived ? 'Active' : 'Archived';
+    renderHistoryList();
+  };
+  const metrics = $('show-metrics');
+  try { metrics.checked = localStorage.getItem('ygaraty.chat.metrics') === 'on'; } catch {}
+  metrics.onchange = () => {
+    document.body.classList.toggle('metrics', metrics.checked);
+    $('telemetry').hidden = !metrics.checked;
+    try { localStorage.setItem('ygaraty.chat.metrics', metrics.checked ? 'on' : 'off'); } catch {}
+  };
+  metrics.onchange();
+  window.matchMedia('(max-width:760px)').addEventListener('change', () => {
+    document.querySelector('.shell').inert = false;
+    sidebar(false);
+  });
+  document.addEventListener('keydown', e => {
+    if (e.isComposing) return;
+    if (e.key === 'Escape') {
+      if (!$('sidebar').inert) sidebar(false);
+      else if (!$('settings-drawer').hidden) settings(false);
+      else if (controller) controller.abort();
+      else $('message').focus();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      sidebar(true);
+    } else if ((e.ctrlKey || e.metaKey) && e.key === 'End') {
+      e.preventDefault();
+      $('jump-bottom').click();
+    }
+  });
+}
 
 // Delegate code-block copy buttons & starter chips
 if (IS_BROWSER && $('answer')) {
   $('answer').addEventListener('click', e => {
     const copyBtn = e.target?.closest?.('.code-copy');
     if (copyBtn) {
-      copyText(decodeURIComponent(copyBtn.dataset.code || ''), copyBtn);
+      const block = copyBtn.closest('.code-block');
+      const code = block.querySelector('code').textContent;
+      if (copyBtn.classList.contains('download')) {
+        const lang = block.querySelector('span').textContent.toLowerCase();
+        const extensions = new Map(Object.entries({
+          python:'py', py:'py', javascript:'js', js:'js', typescript:'ts', ts:'ts',
+          json:'json', sql:'sql', bash:'sh', sh:'sh', css:'css', html:'html',
+          rust:'rs', go:'go', java:'java', cpp:'cpp', c:'c', ruby:'rb', yaml:'yaml',
+        }));
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([code], {type:'text/plain'}));
+        a.download = 'snippet.' + (extensions.get(lang) || 'txt');
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+      } else copyText(code, copyBtn);
       return;
     }
     const starter = e.target?.closest?.('.starter');
@@ -409,7 +580,10 @@ if ($('jump-bottom')) $('jump-bottom').onclick = () => {
 
 function scrollDown(force = false) {
   const thread = $('answer');
-  if (force || autoScroll) thread.scrollTop = thread.scrollHeight;
+  if (force || autoScroll) {
+    thread.scrollTop = thread.scrollHeight;
+    if ($('jump-bottom')) $('jump-bottom').hidden = true;
+  }
 }
 
 function addMessage(role, text = '') {
@@ -446,6 +620,7 @@ function addMessageActions(row, {role, text, index, truncated = false}) {
   bar.append(copyBtn);
 
   if (role === 'assistant') {
+    if (enhanced) bar.append(historyButton('Branch', () => branch(messages.slice(0, index + 1))));
     const regen = document.createElement('button');
     regen.type = 'button';
     regen.className = 'msg-btn';
@@ -503,6 +678,12 @@ function renderWholeThread() {
 
 function startNewConversation() {
   if (controller) return;
+  if (IS_BROWSER && document.addEventListener) {
+    $('history-search').value = '';
+    if (archived) $('archive-view').click();
+    openThread({id: crypto.randomUUID(), messages: []});
+    return;
+  }
   messages = [];
   lastPromptTokens = 0;
   lastCompletionTokens = 0;
@@ -524,6 +705,7 @@ $('message').onkeydown = event => {
   }
 };
 $('message').oninput = () => {
+  saveDraft();
   const box = $('message');
   if (!box.style) return;
   box.style.height = 'auto';
@@ -535,6 +717,7 @@ $('message').oninput = () => {
 async function sendMessage(text) {
   if (controller || !ready || !text) return;
   controller = new AbortController();
+  if (enhanced) $('active-model').disabled = $('compare-model').disabled = true;
   $('send').disabled = true;
   $('stop').disabled = false;
   autoScroll = true;
@@ -566,10 +749,14 @@ async function sendMessage(text) {
   let answer = '', completed = false, finishReason = null, chunks = 0, usage = null, first = null;
   const started = now();
   try {
-    const response = await fetch('/v1/chat/completions', {
+    const comparison = enhanced && $('compare-model').value
+      ? compare(reply.row, payload, pending, controller.signal) : null;
+    const response = await fetch(apiOrigin + '/v1/chat/completions', {
+      redirect: 'error',
       method: 'POST',
       signal: controller.signal,
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${$('key').value}`},
+      headers: {'Content-Type': 'application/json',
+        ...($('key').value ? {Authorization: `Bearer ${$('key').value}`} : {})},
       body: JSON.stringify(payload),
     });
     if (!response.ok) {
@@ -578,6 +765,7 @@ async function sendMessage(text) {
       throw Error(msg);
     }
     const reader = response.body.getReader(), decoder = new TextDecoder();
+    let thoughtStart, thoughtSeconds;
     let buffered = '';
     while (true) {
       const {value, done} = await reader.read();
@@ -596,7 +784,11 @@ async function sendMessage(text) {
           first ??= now();
           chunks += 1;
           answer += part;
-          setBubbleContent(reply.bubble, answer, true);
+          if (thoughtStart == null && answer.includes('<think>')) thoughtStart = now();
+          if (thoughtStart != null && thoughtSeconds == null && answer.includes('</think>')) {
+            thoughtSeconds = now() - thoughtStart;
+          }
+          setBubbleContent(reply.bubble, answer, true, thoughtSeconds);
           scrollDown();
           if ($('live-stats') && chunks > 1) {
             const liveRate = (chunks - 1) / Math.max(now() - first, 0.001);
@@ -628,6 +820,10 @@ async function sendMessage(text) {
     });
     if (!usage) updateContextMeter();
     persistCurrent();
+    if (comparison) {
+      setStatus('Comparing…', 'busy');
+      await comparison;
+    }
     setStatus('Ready', 'ready');
     if (IS_BROWSER) refreshStatus();
   } catch (error) {
@@ -636,12 +832,36 @@ async function sendMessage(text) {
     reply.row.classList?.add('error');
     if (!answer) setBubbleContent(reply.bubble, stopped ? 'Stopped.' : error.message, false);
     addStats(reply.row, stopped ? 'Stopped · not kept in the conversation' : `Error: ${error.message} · not kept in the conversation`);
+    if (!stopped) {
+      const box = $('message');
+      if (!box.value) {
+        box.value = text;
+        box.oninput();
+      }
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'msg-btn';
+      retry.textContent = 'Retry';
+      const original = messages;
+      retry.onclick = () => {
+        if (controller || !ready || messages !== original) return;
+        if (box.value === text) { box.value = ''; box.oninput(); }
+        userRow.row.remove();
+        reply.row.remove();
+        return sendMessage(text);
+      };
+      reply.row.append(retry);
+    }
     setStatus(stopped ? 'Stopped' : error.message, stopped ? '' : 'error');
   } finally {
     reply.row.classList?.remove('pending');
     reply.row.classList?.remove('streaming');
     if ($('live-stats')) $('live-stats').textContent = '';
     controller = null;
+    if (enhanced) {
+      $('active-model').disabled = false;
+      $('compare-model').disabled = $('compare-model').options.length === 1;
+    }
     $('send').disabled = !ready;
     $('stop').disabled = true;
     $('message').focus?.();
@@ -676,3 +896,177 @@ if ($('toggle-theme') && IS_BROWSER) {
 
 renderHistoryList();
 updateContextMeter(0);
+if (IS_BROWSER && document.addEventListener) {
+  let id;
+  try { id = sessionStorage.getItem(activeKey); } catch {}
+  if (id) openThread(loadConversations().find(item => item.id === id) || {id, messages: []});
+  else $('message').focus();
+}
+
+// Credentials stay in this document. Never serialize the peer map with history.
+function remember(origin, key, model) {
+  const name = model + ' · ' + new URL(origin || location.origin).host;
+  const previous = peers.get(origin);
+  peers.set(origin, {key, name});
+  if (previous?.name !== name) updateModels();
+}
+
+function updateModels() {
+  const active = $('active-model'), other = $('compare-model');
+  const selected = other.value;
+  active.replaceChildren();
+  other.replaceChildren(new Option('Off', ''));
+  for (const [url, item] of peers) {
+    active.add(new Option(item.name, url));
+    if (url !== apiOrigin) other.add(new Option(item.name, url || location.origin));
+  }
+  active.value = apiOrigin;
+  other.value = selected;
+  if (!other.value) other.selectedIndex = 0;
+  other.disabled = !!controller || other.options.length === 1;
+  $('compare-note').hidden = !other.value;
+}
+
+function branch(turns) {
+  if (controller) return;
+  openThread({id: crypto.randomUUID(), messages: turns});
+  persistCurrent('Branch · ');
+}
+
+async function compare(primary, payload, pending, signal) {
+  const origin = $('compare-model').value;
+  const peer = peers.get(origin === location.origin ? '' : origin);
+  const pair = document.createElement('div');
+  pair.className = 'comparison';
+  primary.before(pair);
+  const alt = addMessage('assistant', 'Waiting…');
+  pair.append(primary, alt.row);
+  for (const [row, name] of [[primary, peers.get(apiOrigin)?.name], [alt.row, peer.name]]) {
+    const label = document.createElement('strong');
+    label.textContent = name;
+    row.prepend(label);
+  }
+  try {
+    const result = await fetch(origin + '/v1/chat/completions', {
+      method: 'POST', signal, redirect: 'error', credentials: 'omit',
+      headers: {'Content-Type':'application/json', Authorization:'Bearer ' + peer.key},
+      body: JSON.stringify({...payload, stream:false, conversation_id:crypto.randomUUID()}),
+    });
+    if (!result.ok) throw Error();
+    const content = (await result.json()).choices[0].message.content;
+    if (typeof content !== 'string') throw Error();
+    setBubbleContent(alt.bubble, content, true);
+    alt.row.append(historyButton('Branch with this answer', () =>
+      branch([...pending, {role:'assistant', content}])));
+  } catch {
+    alt.bubble.textContent = signal.aborted ? 'Comparison stopped.' : 'Comparison failed. Check the second session.';
+  }
+}
+
+function privateLink(value) {
+  const url = new URL(value);
+  const key = new URLSearchParams(url.hash.slice(1)).get('key');
+  if (url.protocol !== 'http:' || !['127.0.0.1','localhost','[::1]'].includes(url.hostname)
+      || url.username || url.password || url.search || url.pathname !== '/chat' || !key
+      || url.origin === location.origin || !['127.0.0.1','localhost','[::1]'].includes(location.hostname)) throw Error();
+  return {origin:url.origin, key};
+}
+
+function transcript(turns, format) {
+  const rows = turns.map(({role, content}) => ({role, content}));
+  return format === 'json' ? JSON.stringify(rows, null, 2)
+    : rows.map(m => '## ' + m.role + '\n\n' + m.content).join('\n\n');
+}
+
+async function attachment(file) {
+  if (file.size > 32768 || !/\.(txt|md|csv|json|py|js)$/i.test(file.name)) throw Error();
+  const body = new TextDecoder('utf-8', {fatal:true}).decode(await file.arrayBuffer());
+  if (body.includes('\0')) throw Error();
+  return '[' + file.name + ']\n' + body + '\n';
+}
+
+if (enhanced) {
+  navigator.serviceWorker?.register('/sw.js').catch(() => {});
+  $('compare-model').onchange = () => { $('compare-note').hidden = !$('compare-model').value; };
+  const peerFeedback = (message, invalid = false) => {
+    $('peer-note').textContent = message;
+    $('peer-note').classList.toggle('error', invalid);
+    $('peer').setAttribute('aria-invalid', String(invalid));
+  };
+  $('peer').oninput = () => peerFeedback('');
+  $('peer').onkeydown = event => {
+    if (event.key === 'Enter' && !event.isComposing) {
+      event.preventDefault();
+      $('connect').click();
+    }
+  };
+  $('copy-link').onclick = () => {
+    const key = $('key').value;
+    if (key) copyText((apiOrigin || location.origin) + '/chat#key=' + encodeURIComponent(key), $('copy-link'));
+    else peerFeedback('Connect with a private key to copy this link.');
+  };
+  $('connect').onclick = async () => {
+    const value = $('peer').value.trim();
+    $('connect').disabled = true;
+    $('connect').textContent = 'Connecting…';
+    $('peer').disabled = true;
+    peerFeedback('');
+    $('peer').value = '';
+    try {
+      const {origin, key} = privateLink(value);
+      const response = await fetch(origin + '/v1/models', {
+        headers:{Authorization:'Bearer ' + key}, signal:AbortSignal.timeout(5000),
+        credentials:'omit', redirect:'error',
+      });
+      if (!response.ok) throw Error();
+      remember(origin, key, (await response.json()).data[0].id);
+      peerFeedback('Model added for this tab. Choose it above to switch or compare.');
+    } catch {
+      peerFeedback('Use a private /chat#key=… link from another running local session.', true);
+    } finally {
+      $('connect').textContent = 'Add model';
+      $('connect').disabled = false;
+      $('peer').disabled = false;
+      if ($('peer').getAttribute('aria-invalid') === 'true') $('peer').focus();
+    }
+  };
+  $('active-model').onchange = event => {
+    if (controller) { event.target.value = apiOrigin; return; }
+    apiOrigin = event.target.value;
+    $('key').value = peers.get(apiOrigin).key;
+    $('key').type = 'password';
+    $('api-url').value = (apiOrigin || location.origin) + '/v1';
+    $('compare-model').value = '';
+    updateModels();
+    $('show-key').textContent = 'Show';
+    $('model-name').textContent = peers.get(apiOrigin).name;
+    ready = false;
+    $('send').disabled = true;
+    lastPromptTokens = lastCompletionTokens = 0;
+    refreshStatus();
+  };
+  for (const format of ['markdown','json']) {
+    $(format).onclick = () => {
+      const link = document.createElement('a');
+      link.download = 'chat.' + (format === 'json' ? 'json' : 'md');
+      link.href = URL.createObjectURL(new Blob([transcript(messages, format)], {type:'text/plain;charset=utf-8'}));
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    };
+  }
+  $('attach').onclick = () => $('file').click();
+  $('file').onchange = async () => {
+    const file = $('file').files[0], box = $('message'), id = conversation;
+    $('file').value = '';
+    if (!file) return;
+    try {
+      const text = await attachment(file);
+      if (id !== conversation) return;
+      box.value += (box.value ? '\n' : '') + text;
+      box.oninput();
+      box.focus();
+    } catch {
+      $('hint').textContent = 'Choose UTF-8 txt, md, csv, json, py or js up to 32 KiB.';
+    }
+  };
+}

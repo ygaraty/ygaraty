@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import sys
 import time
 import urllib.error
 import urllib.parse
@@ -19,7 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ...progress import stage, transfer
+from ...progress import finish_transfer, stage, transfer
+from ..storage import check_space, preparation_bytes
 from .gguf_remote import read_header
 
 SPLIT_RE = re.compile(r"^(?P<stem>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.I)
@@ -219,6 +219,56 @@ def detect_gguf_family(gguf_path: Path) -> str | None:
     return arch or None
 
 
+def _missing_shards(path):
+    match = SPLIT_RE.match(path.name)
+    if not match:
+        return []
+    count = int(match["total"])
+    expected = [path.with_name(f"{match['stem']}-{i:05d}-of-{count:05d}.gguf")
+                for i in range(1, count + 1)]
+    return [p for p in expected if not p.is_file()]
+
+
+def _cached_ngram(first):
+    """Only substitute a compatible PLE table for Qwen4's second shard."""
+    if os.getenv("YGARATY_QWEN4_NGRAM_GGUF"):
+        return Path(os.environ["YGARATY_QWEN4_NGRAM_GGUF"]).expanduser()
+    from .qwen4_ple import NgramConfig
+
+    header = read_header(first)
+    if header.architecture() != "qwen4exp":
+        return None
+    try:
+        config = NgramConfig.from_header(header)
+        key = header.tensors[f"blk.{header.get('ple.layers')[0]}.ple_key.weight"]
+    except (IndexError, KeyError, TypeError, ValueError):
+        return None
+    rows = max(o + n for o, n in zip(config.offsets, config.sizes))
+    roots = [first.parent, first.parent / "ngram",
+             Path.home() / ".cache/ygaraty/models/qwen4-35b-a3b",
+             hf_cache_root() / "unsloth--Qwen4-35B-A3B-GGUF",
+             *standard_hf_hub_dirs("unsloth/Qwen4-35B-A3B-GGUF")]
+    for root in roots:
+        for path in sorted([*root.glob("*.gguf"), *root.glob("*/*.gguf")]):
+            if path == first or not path.is_file():
+                continue
+            if root != first.parent and not ("qwen4" in path.name.lower() or "ngram" in path.name.lower()):
+                continue
+            try:
+                other = read_header(path)
+                if other.get("ple.layer_multipliers") is not None and NgramConfig.from_header(other) != config:
+                    continue
+                table = other.tensors.get("per_layer_token_embd.weight")
+                if (table and table.kind in {"IQ4_NL", "Q8_0", "BF16"}
+                        and len(table.shape) == 2 and table.shape[0] >= rows
+                        and table.shape[1] * len(config.offsets) == key.shape[-1]
+                        and table.offset + table.nbytes <= path.stat().st_size):
+                    return path.resolve()
+            except (OSError, ValueError, EOFError, TypeError):
+                continue
+    return None
+
+
 def _find_sidecars(root: Path, primary_shards: tuple[Path, ...]) -> tuple[Path | None, Path | None, Path | None]:
     """Auto-discover sibling MTP GGUF, n-gram GGUF, and DFlash2 directory."""
     primary_set = {p.resolve() for p in primary_shards}
@@ -267,6 +317,17 @@ def discover_local_gguf(path: Path, quant: str | None = None) -> LocalModelLayou
             first, shards = path, (path,)
         root = first.parent
         mtp, ngram, dflash = _find_sidecars(root, shards)
+        missing = _missing_shards(path)
+        if missing:
+            ngram = None
+            if (first.name.endswith("-00001-of-00002.gguf")
+                    and detect_gguf_family(first) == "qwen4"):
+                ngram = _cached_ngram(first)
+            if not ngram or not ngram.is_file():
+                raise ValueError(f"Missing GGUF shard {missing[0].name}. "
+                                 f"Place the complete shard set in {root} and retry.")
+        elif m:
+            ngram = None  # Never replace part of a complete split model.
         return LocalModelLayout(
             gguf=first,
             shards=shards,
@@ -285,6 +346,10 @@ def discover_local_gguf(path: Path, quant: str | None = None) -> LocalModelLayou
 
     ggufs = list(path.glob("*.gguf")) + list(path.glob("*/*.gguf"))
     candidates = _group_gguf_paths(ggufs)
+    if not candidates or (quant and not _match_quant(candidates, quant)):
+        for path in sorted(ggufs):
+            if SPLIT_RE.match(path.name) and _missing_shards(path) and (not quant or quant.lower() in path.name.lower()):
+                return discover_local_gguf(path, quant)
     if not candidates:
         raise ValueError(
             f"No .gguf model files found in {path}. "
@@ -308,6 +373,8 @@ def discover_local_gguf(path: Path, quant: str | None = None) -> LocalModelLayou
 
     label, first, shards = chosen
     mtp, ngram, dflash = _find_sidecars(path, shards)
+    if len(shards) > 1:
+        ngram = None
     return LocalModelLayout(
         gguf=first,
         shards=shards,
@@ -330,7 +397,7 @@ def _hf_headers() -> dict[str, str]:
     return headers
 
 
-def _list_hf_ggufs(repo: str, revision: str = "main", opener=None) -> list[str]:
+def _list_hf_ggufs(repo: str, revision: str = "main", opener=None, sizes=None, digests=None) -> list[str]:
     """Query Hugging Face tree API for all .gguf paths in a repo."""
     url = (
         f"https://huggingface.co/api/models/{repo}/tree/"
@@ -351,6 +418,14 @@ def _list_hf_ggufs(repo: str, revision: str = "main", opener=None) -> list[str]:
                 f"Hugging Face repo {repo!r} (revision {revision!r}) not found"
             ) from err
         raise ValueError(f"Hugging Face API error ({err.code}) for {repo!r}") from err
+    if digests is not None:
+        for item in items:
+            digest = (item.get("lfs") or {}).get("oid", "")
+            if re.fullmatch(r"[a-f0-9]{64}", digest):
+                digests[item["path"]] = digest
+    if sizes is not None:
+        sizes.update({item["path"]: item["size"] for item in items
+                      if item.get("type") == "file" and isinstance(item.get("size"), int)})
     return [
         item["path"]
         for item in items
@@ -372,15 +447,22 @@ def _select_hf_shards(
             stem = m.group("stem")
             parent = str(Path(target).parent)
             prefix = "" if parent == "." else parent + "/"
-            return sorted(
-                f for f in files
-                if f.startswith(prefix + stem + "-") and SPLIT_RE.match(Path(f).name)
-            )
+            count = int(m["total"])
+            expected = [f"{prefix}{stem}-{i:05d}-of-{count:05d}.gguf"
+                        for i in range(1, count + 1)]
+            for shard in expected:
+                if shard not in files:
+                    raise ValueError(f"Missing GGUF shard {shard} in {repo}")
+            return expected
         return [target]
 
     fake_root = Path("/_hf")
     fake_paths = [fake_root / f for f in files]
     candidates = _group_gguf_paths(fake_paths)
+    if not candidates or (quant and not _match_quant(candidates, quant)):
+        for name in files:
+            if SPLIT_RE.match(Path(name).name) and (not quant or quant.lower() in name.lower()):
+                return _select_hf_shards(repo, files, filename=name)
     if not candidates:
         raise ValueError(f"No .gguf files found in Hugging Face repo {repo!r}")
 
@@ -409,6 +491,8 @@ def _download_hf_file(
     revision: str = "main",
     opener=None,
     quiet: bool = False,
+    expected_sha256=None,
+    expected_size=None,
 ) -> Path:
     label = "Metadata" if dest.suffix == ".json" else "Weights"
     if dest.is_file() and dest.stat().st_size > 0:
@@ -429,14 +513,22 @@ def _download_hf_file(
     t0 = time.monotonic()
     with open_fn(req, timeout=60) as resp:
         status = getattr(resp, "status", 200)
+        span = resp.headers.get("Content-Range")
+        if status == 206 and span:
+            bounds = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", span)
+            if (not bounds or int(bounds[1]) != existing
+                    or int(bounds[2]) + 1 != int(bounds[3])):
+                raise ValueError("Unexpected download range. Partial download preserved.")
         mode = "ab" if (existing > 0 and status == 206) else "wb"
         if mode == "wb":
             existing = 0
         total_hdr = resp.headers.get("Content-Length")
         total = (existing + int(total_hdr)) if total_hdr and total_hdr.isdigit() else 0
+        if total:
+            check_space((dest, total - existing))
         done = existing
         action = "Resuming" if existing else "Downloading"
-        stage(label, f"{action} {dest.name}", quiet=quiet)
+        stage(label, f"{action} {dest.name}", quiet=quiet, download=True)
         last_print = None
         with open(part, mode) as out:
             while True:
@@ -450,13 +542,22 @@ def _download_hf_file(
                     rate = (done - existing) / max(now - t0, 1e-3) / 1e6
                     transfer(done, total, rate)
                     last_print = now
-        if not quiet and last_print is not None and sys.stderr.isatty():
-            print(file=sys.stderr, flush=True)
+        if not quiet and last_print is not None:
+            finish_transfer()
         if not done or (total and done != total):
             raise ValueError(f"Incomplete download of {dest.name}. Retry to resume.")
     elapsed = max(time.monotonic() - t0, 0.001)
     if label == "Weights":
         stage(label, f"{done/1e9:.2f} GB · {(done-existing)/elapsed/1e6:.1f} MB/s", quiet=quiet)
+    if expected_size is not None and done != expected_size:
+        raise ValueError("Unexpected transfer size. Partial download preserved.")
+    if expected_sha256:
+        import hashlib
+
+        with part.open("rb") as stream:
+            actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        if actual != expected_sha256:
+            raise ValueError("GGUF checksum mismatch. Move the partial file aside and retry.")
     part.replace(dest)
     return dest
 
@@ -493,6 +594,7 @@ def resolve_hf_repo(
     cache_root: Path | None = None,
     opener=None,
     quiet: bool = False,
+    workspace: Path | None = None,
 ) -> LocalModelLayout:
     """Resolve a Hugging Face GGUF repo, reusing HF_HOME or downloading into cache."""
     dest_root = (cache_root or hf_cache_root()) / repo.replace("/", "--")
@@ -502,8 +604,22 @@ def resolve_hf_repo(
         return layout
 
     # 3. Query HF API and download only the needed shard set
-    files = _list_hf_ggufs(repo, revision=revision, opener=opener)
+    sizes = {}
+    files = _list_hf_ggufs(repo, revision=revision, opener=opener, sizes=sizes)
     selected = _select_hf_shards(repo, files, quant=quant, filename=filename)
+    remaining = 0
+    for name in selected:
+        target = dest_root / name
+        part = target.with_suffix(".gguf.part")
+        size = sizes.get(name, 0)
+        if target.is_file() and target.stat().st_size:
+            if size and target.stat().st_size != size:
+                raise ValueError(f"Incomplete cached GGUF {target}. Move it aside and retry.")
+            continue
+        remaining += max(0, size - (part.stat().st_size if part.is_file() else 0))
+    total = sum(sizes.get(name, 0) for name in selected)
+    bundle = 0 if "qwen4" in repo.lower() else preparation_bytes(total, workspace)
+    check_space((dest_root, remaining), (workspace, bundle))
     stage("Source", f"{repo} · {len(selected)} GGUF file(s)", quiet=quiet)
     for rel in selected:
         _download_hf_file(
@@ -518,6 +634,7 @@ def resolve_model_source(
     cache_root: Path | None = None,
     opener=None,
     quiet: bool = False,
+    workspace: Path | None = None,
 ) -> LocalModelLayout | None:
     """Resolve a local file, local folder, HF repo, or HF-backed registry model.
 
@@ -533,6 +650,7 @@ def resolve_model_source(
             filename=parsed.filename,
             revision=parsed.revision,
             cache_root=cache_root,
+            workspace=workspace,
             opener=opener,
             quiet=quiet,
         )
@@ -547,6 +665,7 @@ def resolve_model_source(
             quant=parsed.quant or rec.hf.quant,
             revision=rec.hf.revision,
             cache_root=cache_root,
+            workspace=workspace,
             opener=opener,
             quiet=quiet,
         )

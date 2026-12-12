@@ -111,6 +111,12 @@ def _suggest(prefix, words):
             parser = sub.choices[word]
         else:
             positional.append(word)
+    if (pending and pending.dest == "remote") or (
+        command == "remote" and args and args[0] in {"check", "remove"} and not positional and not prefix.startswith("-")
+    ):
+        from .remotes import profiles
+
+        return [name for name in profiles() if name not in args]
     if pending:
         if pending.dest in {"model", "model_id"}:
             return _models()
@@ -137,7 +143,7 @@ def _suggest(prefix, words):
                 for origin, _, name, _, _ in models_cache.cached_groups()
                 if origin != "hf-hub"
             )
-        if command in {"open", "stop", "logs", "connect"}:
+        if command in {"open", "stop", "logs", "connect", "status"}:
             items.extend(
                 sid
                 for sid, row in daemon.load_sessions(prune=False).items()

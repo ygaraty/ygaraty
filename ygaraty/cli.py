@@ -24,9 +24,11 @@ HELP = """Manage models
   models info NAME     Show the source, quantization and validation
   pull MODEL           Download GGUF weights
   ls                   List cached models
+  cache                Inspect disk usage and incomplete downloads
   rm TARGET            Remove a model from Ygaraty's cache
 
 Manage sessions
+  remote               Manage SSH worker profiles
   ps                   List background sessions
   open [TARGET]        Open a background session in your browser
   logs [TARGET]        Show background session logs

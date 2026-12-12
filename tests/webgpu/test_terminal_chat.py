@@ -127,6 +127,20 @@ class TerminalChatTests(unittest.TestCase):
             network_summary(pending), "WebRTC, TURN only, links pending"
         )
 
+    def test_exit_summary_after_stream_and_reset(self):
+        lines = iter(["Question", "/reset", "/exit"])
+        output = []
+        result = asyncio.run(
+            terminal_chat(
+                "http://h", "k",
+                read=lambda _: next(lines),
+                write=lambda *a, **k: output.append(a[0] if a else ""),
+                opener=FakeAPI(sse("56", usage={"completion_tokens": 3})),
+            )
+        )
+        self.assertEqual(result, "quit")
+        self.assertIn("1 reply · 3 tokens", output[-1])
+
     def test_quit_asks_to_stop_and_eof_only_closes(self):
         def run(lines):
             it = iter(lines)
@@ -147,7 +161,7 @@ class TerminalChatTests(unittest.TestCase):
         self.assertIsNone(run([]))
 
     def test_help_lists_commands_and_sends_nothing(self):
-        lines, written = iter(["/help", "/quit"]), []
+        lines, written = iter(["/help", "/links", "/quit"]), []
 
         def read(_):
             return next(lines)
@@ -160,9 +174,12 @@ class TerminalChatTests(unittest.TestCase):
                 read=read,
                 write=lambda *a, **k: written.append(a[0] if a else ""),
                 opener=api,
+                links="private chat and API",
             )
         )
         self.assertEqual(result, "quit")
+        self.assertIn("/links", written[0])
+        self.assertEqual(written[1], "private chat and API")
         self.assertIn("/reset", written[0])
         self.assertIn("Ctrl-D", written[0])
         self.assertEqual(api.requests, [])

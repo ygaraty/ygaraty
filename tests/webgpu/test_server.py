@@ -47,6 +47,21 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             json={"messages": [{"role": "user", "content": "Hi"}], **data},
         )
 
+    async def test_chat_assets_and_cors(self):
+        for path in ("/sw.js", "/vendor/chat.webmanifest", "/vendor/chat192.png", "/vendor/chat512.png"):
+            self.assertEqual((await self.client.get(path)).status_code, 200)
+        for origin, path, allowed in [
+            ("http://127.0.0.1:8000", "/v1/models", True),
+            ("http://localhost:9000", "/v1/chat/completions", True),
+            ("http://127.0.0.1.example.org", "/v1/models", False),
+            ("http://localhost:9000", "/api/native-stage", False),
+        ]:
+            response = await self.client.options(path, headers={
+                "Origin": origin, "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "authorization,content-type",
+            })
+            self.assertEqual(response.headers.get("access-control-allow-origin"), origin if allowed else None)
+
     async def test_authentication_and_static_pages(self):
         self.assertEqual((await self.client.get("/health")).status_code, 200)
         page = await self.client.get("/")

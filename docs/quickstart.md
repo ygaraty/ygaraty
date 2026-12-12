@@ -23,58 +23,74 @@ ygaraty doctor
 
 ## 2. Run a model on one machine
 
-Point `ygaraty run` at a Hugging Face GGUF repository (`org/repo:QUANT`) or any local folder where you already downloaded `.gguf` files:
+Try Qwen3.5-0.8B first. Its quantized weights are about 530 MB. The preview
+estimates additional disk space for the download and prepared model.
 
 ```sh
-# Pull from Hugging Face (reuses HF_HOME automatically if already downloaded)
-ygaraty run unsloth/Qwen4-35B-A3B-GGUF:IQ2_S --open-chat
-
-# Or point directly at a local folder or .gguf file
-ygaraty run ./my-models/qwen4/ --open-chat
+ygaraty run qwen3.5-0.8b --dry-run
+ygaraty run qwen3.5-0.8b --open-chat
 ```
 
-On first run, Ygaraty automatically compiles and caches its native Metal (Apple Silicon) or Vulkan (Linux) compute engine in `~/.cache/ygaraty/native/`, starts the local worker, and opens the web chat.
+Wait for **Ready**, then ask **What is 7 times 8?** in the browser or
+terminal. Type `/exit` in the terminal to stop before trying another example.
+The first run downloads weights and builds the native GPU engine. Later
+runs reuse those files.
+
+For larger models, see the [Qwen4 guide](qwen4.md). You can also pass a
+local folder or a GGUF file to `ygaraty run`.
 
 ## 3. Run in the background & connect coding tools
 
 To keep Ygaraty running cleanly in the background as a local OpenAI API server (plain `http://127.0.0.1:8765/v1`, no TLS cert warnings, auto-wrapped in `caffeinate` on macOS):
 
 ```sh
-ygaraty run unsloth/Qwen4-35B-A3B-GGUF:IQ2_S --no-auth --bg
+ygaraty run qwen3.5-0.8b --no-auth --bg
 ```
 
 Then manage it from any terminal:
 
 ```sh
-ygaraty open        # open the web chat in your browser
+ygaraty ps          # wait for ready, then open chat
+ygaraty open
 ygaraty connect     # print copy-paste configs for curl, Python OpenAI SDK, Cursor, Continue
-ygaraty ps          # list running sessions and URLs
 ygaraty logs -f     # follow live logs
 ygaraty stop        # stop the background session cleanly
 ```
 
 ## 4. Pool two laptops over Wi-Fi
 
-If a model is larger than one laptop's memory, split it across two devices on your local network:
+Laptop 1 hosts the coordinator and runs the first worker. Laptop 2 runs
+the second worker. Both need the same model. Preview the download and disk
+requirements first.
 
-**On Laptop 1 (coordinator):**
+On laptop 1, start the coordinator and keep this terminal open.
+
 ```sh
-ygaraty launch unsloth/Qwen4-35B-A3B-GGUF:IQ2_S --workers 2 --splits auto --lan --warmup
+ygaraty launch unsloth/Qwen4-35B-A3B-GGUF:IQ2_S --workers 2 --splits auto --lan --warmup --show-invite --open-chat
 ```
 
-**On Laptop 2 (worker):**
+In a second terminal on laptop 1, join as worker 0.
+
 ```sh
-ygaraty join 'https://192.168.x.x:8765/qwen4#family=qwen4&key=...'
+ygaraty join --runtime native --slot 0
 ```
 
-The contributor link embeds both the model's Hugging Face reference and the server's TLS certificate pin (`tls-spki`), so Laptop 2 verifies the connection, reports its hardware capabilities, receives its automatically balanced layer split, and joins without copying certificate files.
+On laptop 2, join as worker 1.
+
+```sh
+ygaraty join --runtime native --slot 1
+```
+
+Paste the complete contributor invitation at each hidden prompt. It includes
+the model reference and TLS certificate pin. Keep it private. When both
+workers finish loading and chat shows **Ready**, send a message on laptop 1.
 
 ## 5. Try a tiny browser-only model (optional)
 
 No native toolchain or local GGUF download required — runs inside Chrome or Edge WebGPU with ~1 GB GPU memory:
 
 ```sh
-ygaraty launch --model qwen3.5-0.8b --num-workers 1 --open-chat
+ygaraty launch --model qwen3.5-0.8b --num-workers 1 --show-invite --open-chat
 ```
 
 Open the printed contributor link in Chrome or Edge and click **Accept and contribute**. See [Public bundles](public-bundles.md) for all browser-runnable models.

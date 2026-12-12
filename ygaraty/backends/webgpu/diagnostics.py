@@ -35,6 +35,29 @@ def _system_ram_gib() -> float | None:
     return None
 
 
+def _available_ram_gib():
+    """Approximate reclaimable system memory, independent of GPU limits."""
+    try:
+        if platform.system() == "Linux":
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                if line.startswith("MemAvailable:"):
+                    return round(int(line.split()[1]) / 2**20, 1)
+        elif platform.system() == "Darwin":
+            text = subprocess.check_output(
+                ["vm_stat"], text=True, stderr=subprocess.DEVNULL
+            )
+            size = int(text.split("page size of ")[1].split()[0])
+            pages = sum(
+                int(line.split(":")[1].strip().rstrip("."))
+                for line in text.splitlines()
+                if line.startswith(("Pages free:", "Pages inactive:"))
+            )
+            return round(pages * size / 2**30, 1)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def _deno_version() -> str | None:
     exe = shutil.which("deno")
     if not exe:
@@ -85,6 +108,7 @@ def collect_doctor_report() -> dict:
         os=sysname,
         arch=arch,
         python=platform.python_version(),
+        available_ram_gib=_available_ram_gib(),
         ram_gib=round(ram_gib, 1) if ram_gib is not None else None,
         deno=deno,
         metal_toolchain=metal_ok,
@@ -106,7 +130,9 @@ def run_doctor(args) -> int:
     print("Ygaraty Doctor")
     print(f"  System:   {report['os']} ({report['arch']}), Python {report['python']}")
     ram = f"{report['ram_gib']} GiB" if report["ram_gib"] is not None else "unknown"
-    print(f"  Memory:   {ram}")
+    available = report.get("available_ram_gib")
+    suffix = f" · ~{available} GiB available" if available is not None else ""
+    print(f"  Memory:   {ram}{suffix}")
     print(f"  Deno:     {report['deno'] or 'not installed (optional; native Metal/Vulkan runs without Deno)'}")
     if report["os"] == "Darwin":
         print(f"  Metal:    {'ready (clang + arm64)' if report['metal_toolchain'] else 'unavailable'}")
@@ -273,9 +299,14 @@ def run_connect(args) -> int:
     if not api_url:
         sessions = daemon.load_sessions(prune=True)
         entry = daemon._resolve_target(sessions, getattr(args, "target", None))
+        entry = daemon.current_session(entry)
         api_url = entry["api_url"]
-        if "#key=" in entry.get("chat_url", "") and not api_key:
-            api_key = entry["chat_url"].split("#key=", 1)[1]
+        if not api_url:
+            raise ValueError("Server still starting. Check ygaraty logs and retry.")
+        model = getattr(args, "model", None) or entry["model"]
+        if not entry.get("no_auth") and not api_key:
+            print(f"Use the owner key from {Path(entry['workspace']) / 'keys/owner.key'}")
+            api_key = "YOUR_OWNER_KEY"
     api_key = api_key or "local"
     print(format_connect_snippets(api_url, model=model, api_key=api_key, client=args.client))
     return 0
@@ -300,4 +331,4 @@ def add_parsers(commands):
     conn.add_argument("--client", choices=("all", "curl", "openai", "continue", "cursor"), default="all")
     conn.add_argument("--url", help="Explicit OpenAI API base URL (overrides background session lookup)")
     conn.add_argument("--model", help="Model ID (default: qwen4)")
-    conn.add_argument("--key", help="API key (default: from running session or 'local')")
+    conn.add_argument("--key", help="Insert this key into printed examples (otherwise uses a placeholder for private sessions)")

@@ -68,6 +68,7 @@ tools, images, embeddings and the Responses API are not implemented. Per-request
 `max_tokens` can reduce the output budget. These limitations apply to both
 chat and connected apps.
 
+(32k-chat-on-apple-metal)=
 ## 32K chat on Apple Metal
 
 On the Apple M5, the one-worker Q4_K_M Tape path supports a 32,768-token window for **Qwen3.5-0.8B**, **S5-nano** and **Qwen3.5-9B**. The prompt, chat history and reply share that window.

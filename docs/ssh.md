@@ -1,0 +1,149 @@
+# Private access over SSH
+
+## Manage a worker from the CLI
+
+Install Ygaraty on both hosts. Make sure a non-interactive SSH login can
+find the remote installation and that you have verified its host key.
+Use an SSH alias or replace `user@hostname` with your destination.
+
+```sh
+ygaraty remote add studio user@hostname
+ygaraty remote list
+ygaraty remote check studio
+ygaraty run qwen3.5-0.8b --remote studio --dry-run
+ygaraty run qwen3.5-0.8b --remote studio --open-chat
+ygaraty ps
+ygaraty status 8765
+ygaraty stop 8765
+```
+
+Add `--port 2222` to **remote add** for a custom SSH port. Replacing a
+name requires `--replace`. Profiles store destinations and ports in
+`$XDG_CONFIG_HOME/ygaraty/remotes.json` (default `~/.config/ygaraty`).
+SSH handles authentication. The check reports runtime, backend, memory,
+free space and cached models. A dry run shows roles without contacting SSH.
+
+With a model name, `--remote studio` runs the coordinator and one worker
+on studio. It uses studio’s cache and disk for downloads and preparation.
+Only the session files, keys and logs stay here alongside the SSH tunnel.
+Use `--coordinator local` to prepare weights here and connect the remote
+worker over a reverse tunnel. A local model path, `--bundle`, `--checkpoint`
+or `--workspace` also selects the local coordinator. Remote runs start in the background. Use the session ID
+from `ps` or the local port to inspect logs, open chat or stop the session.
+SSH transport failures trigger up to three reconnect attempts. A broken
+connection can interrupt a reply. The worker exits when its lease expires.
+
+If the remote already has a prepared model, keep both processes there and
+forward the private chat port here. Replace the example path with a bundle
+on that computer. A bare GGUF may need adjacent model metadata, especially
+on older installations.
+
+```sh
+ygaraty run qwen3.5-0.8b --remote studio --coordinator remote --remote-model /models/chat/bundle.json --open-chat
+ygaraty stop 8765
+ygaraty remote remove studio
+```
+
+Removing a profile keeps cached models and does not stop running sessions.
+
+## Split a model across SSH workers
+
+Install Ygaraty on each machine. Use one profile per physical GPU host.
+Choose two reachable SSH aliases in place of `linux-box` and `studio-mac`.
+Check each host first. The order of the profiles determines layer order.
+
+```sh
+ygaraty remote add first linux-box
+ygaraty remote add second studio-mac
+ygaraty remote check first
+ygaraty remote check second
+ygaraty run qwen3.8-27b --remote first --remote second --dry-run
+ygaraty run qwen3.8-27b --remote first --remote second --coordinator local --open-chat
+```
+
+With two or more profiles, this computer hosts an authenticated loopback
+coordinator by default. It relays FP32 activations through SSH and stores
+the tokenizer, self-tests, plan and session files. A full model copy is
+unnecessary here. The run starts in the background. Chat opens when all
+workers are ready.
+
+```sh
+ygaraty ps
+ygaraty status 8765
+ygaraty logs 8765
+ygaraty stop 8765
+```
+
+Use the selected port or session ID. Status shows the layer range and
+progress of each worker. One stop releases the coordinator, SSH tunnels
+and their workers. If SSH disconnects, a worker releases its GPU when its
+input closes or its heartbeat expires. Cached weights remain available.
+
+### Placement and transfers
+
+Split runs support the single-file Q4_K_M weights for `qwen3.8-27b` and
+`qwen3-coder-30b` with native Vulkan and Metal, one chat slot and a default
+2,048-token context. The dry run is offline. At launch, Ygaraty probes the
+workers, reads the GGUF tensor layout and chooses contiguous ranges using
+the memory estimates. Small AMD GPUs can also use a fraction of shared
+memory. Close other GPU workloads if allocation fails.
+
+Use `--splits` to choose the layer boundaries yourself. This example assigns
+layers 0–13 to the first worker and 14–63 to the second.
+
+```sh
+ygaraty run qwen3.8-27b --remote first --remote second --splits 0,14,64 --open-chat
+```
+
+Ygaraty prefers a worker with cached weights. If none has the model, it
+downloads one copy on the worker with the most free disk. Older worker
+installations may need room for a second temporary copy during preparation.
+Workers with a matching full model use it directly. Otherwise only the
+assigned tensors and GGUF header pass through the coordinator to a sparse
+file in `~/.cache/ygaraty/stages` on the receiving worker. The file’s
+logical size includes gaps. Use `ygaraty cache` on that machine to check
+allocated space. Workers verify their tensors against the bundle before
+inference. Use only trusted SSH hosts.
+
+## Manual forwarding
+
+If the model is already on another computer, run the coordinator and one
+worker there. Forward only its loopback port to your computer. This uses
+standard SSH and requires an existing SSH login.
+
+## Start the remote session
+
+On the computer with the GPU, run the following from the directory where
+you want to keep the workspace. Substitute a model that fits the machine.
+
+```sh
+ygaraty run qwen3.5-0.8b --workspace runs/ssh-chat --port 8765 --bg
+ygaraty status 8765
+```
+
+Wait for **ready**. Leave authentication enabled. Keep the owner key in
+`runs/ssh-chat/keys/owner.key` private.
+
+## Open the chat locally
+
+On your own computer, replace `user@hostname` with your SSH destination.
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 \
+  -L 127.0.0.1:18765:127.0.0.1:8765 user@hostname
+```
+
+Keep this terminal open. Visit `http://127.0.0.1:18765/chat` locally.
+Under **Settings → Connection and API key**, enter the remote owner key
+using a secure transfer method. The API base URL on your computer is
+`http://127.0.0.1:18765/v1`. No public tunnel or LAN listener is needed.
+
+If the local port is taken, change 18765 in the command and browser URL.
+If the connection drops, restart the SSH command. The remote process keeps
+running independently.
+
+## Stop both parts
+
+Close the SSH forward with Ctrl+C. On the remote computer run
+`ygaraty stop 8765` and check `ygaraty ps`. For a model split across
+two GPUs, follow the [Qwen4 guide](qwen4.md) instead.

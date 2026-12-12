@@ -1,0 +1,93 @@
+# Daily use and offline chat
+
+## Chat in a terminal
+
+Run `ygaraty run qwen3.5-0.8b`. When the model is ready, type a question.
+Use `/help` for commands, `/new` to clear the conversation and `/last` to
+inspect a reply. After a failed request, `/retry` sends the failed message
+again. Type `/exit` to see the reply count, generated tokens and elapsed
+time and stop the server. Ctrl+D leaves the server running.
+
+![A complete terminal conversation](assets/terminal.png)
+
+## Chat in a browser
+
+Add `--open-chat` to open an authenticated tab. If a reload asks for a key,
+use the private link from `/links` or run `ygaraty open` for a background
+session. Never paste the owner key into a conversation.
+
+![An answer with downloadable Python code](assets/web-chat.png)
+
+- **History** searches titles and messages. Open a chat’s menu to rename,
+  archive, restore or delete it. Archived chats are searchable in the archive.
+- **Settings** separates generation options from connection details. Turn on
+  **Performance details** to inspect context usage and generation speed.
+- **Code blocks** include copy and download controls. Review generated code
+  before running it.
+
+| Shortcut | Action |
+| --- | --- |
+| Enter / Shift+Enter | Send / insert a line break |
+| Ctrl+K or Command+K | Open conversation search |
+| Ctrl+End or Command+End | Jump to the latest message |
+| Escape | Close the active panel, stop a reply or focus the composer |
+
+Chats stay in this browser’s local storage for this origin, including its
+port. The most recent 30 conversations share that limit with archived chats.
+Drafts use tab storage and survive a reload. Anyone using the same browser
+profile can see saved conversations. Clearing site data removes them.
+
+## Manage a background session
+
+```sh
+ygaraty run qwen3.5-0.8b --bg
+ygaraty ps
+ygaraty status
+ygaraty open
+```
+
+A session can appear in the table before the model is ready. Check
+`ygaraty logs -f` for startup progress. If several sessions are running,
+select one at the prompt or pass a session ID, port or PID. For scripts,
+use an explicit target and `ygaraty ps --json`. Use `ygaraty stop 8765`
+to stop the session on the default port.
+
+## Prepare for offline use
+
+1. While online, run `ygaraty doctor` and install the required native
+   toolchain. Check available disk space with `ygaraty run MODEL --dry-run`.
+2. Run the exact model and context you plan to use. Send a message to
+   complete the first native build and check inference. Downloading weights
+   alone can leave tokenizer files or compiler dependencies missing.
+3. Run `ygaraty cache` to find incomplete transfers, native cache usage
+   and prepared bundles. It reads the configured model caches, shared
+   Hugging Face hub and workspace root. Sizes are logical file sizes.
+4. Type `/exit`, disconnect and repeat the same command from the same
+   directory. Use the same workspace and model cache. The web chat serves
+   fonts, syntax coloring and math rendering locally.
+
+Public tunnels and fetching new models still require a network connection.
+
+## Compare two sessions
+
+Start two authenticated loopback sessions on separate ports, with distinct
+workspaces. Check the combined memory budget first. In the first tab open
+**Settings → Models & export**. Paste the second session’s private chat
+link from **Copy private link** in its tab or `/links` in its terminal,
+then choose **Add model**. Only use
+sessions you trust. Keys for added sessions stay in this tab until reload.
+
+Choose an active model or enable **Compare with**. Each send includes the
+conversation and system instructions for both models. The primary reply
+stays in history. **Branch with this answer** saves the alternative in a
+new thread. **Branch** on an earlier answer also keeps the original intact.
+
+Use **+** to insert a UTF-8 text file (.txt, .md, .csv, .json, .py or .js,
+up to 32 KiB). Review the draft before sending. The text becomes part of
+history and any Markdown or JSON export. Exports include completed turns
+and omit connection settings. Treat downloaded conversations as private.
+
+On a supported browser use **Install app** from the browser menu on
+localhost or HTTPS. Reopen on the same origin and enter your key. The
+cached chat interface can display history offline. Generating replies
+requires the running coordinator.

@@ -143,6 +143,19 @@ def create_app(
         openapi_url=None,
     )
 
+    if not getattr(access, "no_auth", False):
+        from starlette.middleware.cors import CORSMiddleware
+        from .browser_assets import CHAT_ORIGIN, CHAT_API
+
+        class ChatCors(CORSMiddleware):
+            async def __call__(self, scope, receive, send):
+                if scope.get("path") in CHAT_API:
+                    return await super().__call__(scope, receive, send)
+                return await self.app(scope, receive, send)
+
+        app.add_middleware(ChatCors, allow_origin_regex=CHAT_ORIGIN,
+                           allow_methods=["GET", "POST"], allow_headers=["Authorization", "Content-Type"])
+
     def _is_owner(token):
         try:
             access.grant(token)
@@ -399,6 +412,19 @@ def create_app(
                 f'data-open-status="{str(open_status).lower()}"',
             )
         )
+
+    @app.get("/vendor/{name:path}")
+    async def chat_vendor(name: str, request: Request):
+        from .browser_assets import CHAT_VENDOR
+
+        asset = CHAT_VENDOR.get("/vendor/" + name)
+        if not asset:
+            raise HTTPException(404, "Asset not found")
+        return page_asset(request, BROWSER / asset[0], asset[1])
+
+    @app.get("/sw.js")
+    async def chat_worker(request: Request):
+        return page_asset(request, BROWSER / "sw.js", "text/javascript")
 
     @app.get("/chat")
     async def chat_page(request: Request):

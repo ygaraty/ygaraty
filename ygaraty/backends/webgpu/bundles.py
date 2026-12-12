@@ -112,7 +112,7 @@ class BundleBuilder:
 
         return chat_format(convert(template))
 
-    def prepare(self, output) -> BundleReport:
+    def prepare(self, output, *, worker_weights=False) -> BundleReport:
         """Copy pieces and publish bundle.json last; never overwrite."""
         from .checkpoints.preparation import prepare_session
 
@@ -158,7 +158,10 @@ class BundleBuilder:
         session.chat_style = style
         output.mkdir(parents=True, exist_ok=False)
         try:
-            export_bundle(session, output, self.checkpoint.tokenizer)
+            if worker_weights:
+                export_bundle(session, output, self.checkpoint.tokenizer, worker_weights=True)
+            else:
+                export_bundle(session, output, self.checkpoint.tokenizer)
             pending = output / ".bundle.pending.json"
             report = validate_bundle(pending)
             final = output / "bundle.json"

@@ -8,7 +8,7 @@ from ._legacy.chat_contract import chat_format
 from .bundle_io import file_digest, range_digest
 
 
-def export_bundle(session, output, tokenizer):
+def export_bundle(session, output, tokenizer, *, worker_weights=False):
     """Serialize prepared data; byte copies and NumPy serialization only."""
     import numpy as np
 
@@ -24,7 +24,9 @@ def export_bundle(session, output, tokenizer):
             raise ValueError("Invalid prepared weight hash")
         relative = f"pieces/{digest}.bin"
         target = output / relative
-        if target.exists():
+        if worker_weights:
+            actual = digest  # Each native worker verifies its assigned GGUF ranges.
+        elif target.exists():
             actual = range_digest(source, offset, length)
             if target.stat().st_size != length:
                 raise ValueError("Conflicting content-addressed piece length")
@@ -76,6 +78,8 @@ def export_bundle(session, output, tokenizer):
         distribution_plan=session.distribution_plan,
         artifact_digests=pins,
     )
+    if worker_weights:
+        data["storage"] = {"backend": "worker"}
     manifest = output / ".bundle.pending.json"
     payload = json.dumps(data, indent=2)
     if len(payload.encode()) > 16 << 20:

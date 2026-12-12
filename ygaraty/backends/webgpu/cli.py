@@ -80,7 +80,9 @@ def prepare_serve(args):
         args.model = args.model_id
         require_model_and_workers(args, "workers")
         if args.workspace is None:
-            args.workspace = default_workspace(args.model_id, args.workers)
+            args.workspace = default_workspace(
+                args.model_id, args.workers, prepare=not args.bundle_url
+            )
         args.workspace = Path(args.workspace).resolve()
         if args.bundle_url:
             args.bundle = fetch_public_bundle(args, args.workers, [])
@@ -145,25 +147,35 @@ def prepare_serve(args):
     return args
 
 
-def default_workspace(model, workers):
+def default_workspace(model, workers, *, prepare=False):
     """runs/MODEL/N-workers (YGARATY_WORKSPACE_ROOT replaces runs)."""
     import re
 
     name = re.sub(r"[^A-Za-z0-9_.-]", "_", model).strip(".") or "model"
-    return (
+    path = (
         Path(os.environ.get("YGARATY_WORKSPACE_ROOT", "runs"))
         / name
         / f"{workers}-workers"
     )
+
+    # Older launches saved remote bundles and keys without a bootstrap
+    # receipt. Keep that session intact and reuse a stable sibling for GGUF.
+    if (
+        prepare
+        and not (path / "bootstrap.json").exists()
+        and (path / "remote-model" / "bundle.json").is_file()
+    ):
+        return path.with_name(path.name + "-gguf")
+    return path
 
 
 def print_links(args, out=None):
     """The links serve prints at startup (launch shows its own screen)."""
     import sys
 
-    from .launch import connection_details
+    from .launch import connection_details, display_links
 
-    links = connection_details(args)
+    links = display_links(args, connection_details(args))
     try:
         from ygaraty.desktop import record_session
         record_session(args, links["api"])
@@ -422,6 +434,7 @@ def build_parser():
         diagnostics,
         launch,
         models_cache,
+        remotes,
         status_command,
     )
 
@@ -433,6 +446,7 @@ def build_parser():
     daemon.add_parsers(commands)
     diagnostics.add_parsers(commands)
     models_cache.add_parsers(commands)
+    remotes.add_parser(commands)
     init = commands.add_parser(
         "init", help="Create separate owner and contributor credentials"
     )
@@ -555,6 +569,10 @@ def main(argv=None):
         except ValueError as error:
             fail(args, error)
     try:
+        if args.command == "remote":
+            from . import remotes
+
+            return remotes.run(args)
         if args.command == "completion":
             from .completion import SCRIPTS
 
@@ -588,6 +606,17 @@ def main(argv=None):
                 if not args.model:
                     return 0
                 argv = [*argv, "--model", args.model]
+            if args.quant == "auto" and not getattr(args, "remote", None):
+                args.quant = catalog.auto_quant(
+                    args.model, args.memory_gb, offline=args.dry_run,
+                    folder=args.checkpoint, context=args.context, slots=args.slots,
+                )
+            if getattr(args, "remote", None):
+                from . import remotes
+
+                return remotes.start(argv, args)
+            if getattr(args, "remote_model", None) or getattr(args, "coordinator", "local") == "remote":
+                raise ValueError("Select an SSH worker with --remote NAME")
             if args.bg and not args.dry_run:
                 if not args.model:
                     launch.require_model_and_workers(args, "contributors")
@@ -609,6 +638,8 @@ def main(argv=None):
             return diagnostics.run_connect(args)
         if args.command == "pull":
             return models_cache.run_pull(args)
+        if args.command == "cache":
+            return models_cache.run_cache(args)
         if args.command == "ls":
             return models_cache.run_ls(args)
         if args.command == "rm":

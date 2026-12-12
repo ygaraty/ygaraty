@@ -106,10 +106,11 @@ class PreparedSession(SessionProtocol):
                         copy.deepcopy(self.stages), aligned_gates=False
                     ),
                 )
-        from ..bundle_validation import remote_base, remote_piece_path
+        from ..bundle_validation import remote_base, remote_piece_path, worker_weights
 
-        # A public HTTPS base: contributors download pieces directly.
-        self.storage = remote_base(data)
+        # Worker-local GGUF sessions share the remote delivery path but never issue URLs.
+        self.worker_weights = worker_weights(data)
+        self.storage = self.worker_weights or remote_base(data)
         self.remote_paths = {}
         self.files, self.hashes = {}, {}
         for name, file in data["files"].items():
@@ -393,7 +394,7 @@ class PreparedSession(SessionProtocol):
 
     def download(self, name):
         """Public URL descriptor for one piece (spaces_download.mjs)."""
-        if not self.storage or name not in self.files:
+        if not isinstance(self.storage, str) or not self.storage or name not in self.files:
             raise ValueError("No Spaces piece with that name")
         return {
             "url": self.storage + quote(self.remote_paths[name], safe="/"),

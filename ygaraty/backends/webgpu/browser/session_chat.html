@@ -2,12 +2,12 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/vendor/chat.webmanifest">
+<meta name="theme-color" content="#211e1a">
 <title>Ygaraty · Chat</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400..600&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
+<link rel="stylesheet" href="/vendor/ui.css">
+<link rel="stylesheet" href="/vendor/katex.min.css">
+<script defer src="/vendor/katex.min.js"></script>
 <style>
 :root{
   --bg:oklch(96.5% .014 85);
@@ -193,16 +193,59 @@ h1{font-family:var(--font-serif);font-size:1.05rem;font-weight:500;margin:0;lett
   .settings-grid{grid-template-columns:minmax(0,1fr)}
   .url-field{grid-column:auto}
 }
-#settings-drawer{container-type:inline-size}
+#settings-drawer{container-type:inline-size;overscroll-behavior:contain}
+.model-selectors{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.75rem}
+.model-link{margin-top:.75rem}
+.link-heading,.connect-row,.export-row,.export-row span{display:flex;align-items:center;gap:.5rem}
+.link-heading,.export-row{justify-content:space-between}
+#copy-link{font:500 .8rem var(--font-sans);color:var(--forest);background:none;border:0;padding:.2rem 0;cursor:pointer}
+#copy-link:hover{text-decoration:underline}
+.field .connect-row input{font-family:var(--font-sans)}
+#connect{align-self:stretch;white-space:nowrap;background:var(--text);color:var(--bg);padding-inline:1rem}
+#connect:hover{background:color-mix(in srgb,var(--text) 75%,var(--forest))}
+#connect:disabled{opacity:.65;cursor:progress}
+#peer-note{font-size:.8rem;color:var(--forest)}
+#peer-note:empty{display:none}
+#peer[aria-invalid=true]{border-color:var(--error)}
+#peer-note.error{color:var(--error)}
+.export-row{margin-top:.9rem;padding-top:.7rem;border-top:1px dashed var(--line);flex-wrap:wrap}
+.export-row span{margin-right:auto;font-size:.86rem;font-weight:500}
+.export-row svg{width:1rem;height:1rem;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+@container (max-width:34rem){
+  .model-selectors{grid-template-columns:minmax(0,1fr)}
+  .connect-row{flex-direction:column;align-items:stretch}
+  .export-row{gap:.35rem}
+  .export-row span{gap:.3rem}
+  .field input,.field select{min-height:2.5rem}
+  #copy-link{padding-block:.45rem}
+}
+
 .field label{
-  font-family:var(--font-mono);font-size:.7rem;text-transform:uppercase;
-  letter-spacing:.07em;color:var(--muted);font-weight:500;
+  font:500 .82rem/1.35 var(--font-sans);color:var(--muted);
 }
 .field input,.field select,.field textarea{
   font:13px/1.45 var(--font-mono);color:var(--text);background:var(--panel);
-  border:1px solid var(--line);border-radius:4px;padding:.42rem .6rem;width:100%;
+  border:1px solid var(--line);border-radius:8px;padding:.5rem .65rem;width:100%;min-width:0;text-overflow:ellipsis;
 }
 .field textarea{font-family:var(--font-sans);resize:vertical}
+.select-box{position:relative;min-width:0}
+.select-box select{
+  appearance:none;display:block;padding-inline-end:2.25rem;
+  white-space:nowrap;overflow:hidden;cursor:pointer;
+}
+.select-box::after{
+  content:"";position:absolute;inset-inline-end:.9rem;top:50%;
+  width:.4rem;height:.4rem;border:solid var(--muted);border-width:0 1.5px 1.5px 0;
+  transform:translateY(-75%) rotate(45deg);pointer-events:none;
+}
+.select-box select:hover:enabled{border-color:var(--accent)}
+.select-box select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.select-box select:disabled{opacity:1;color:var(--muted);background:var(--surface);cursor:default}
+.select-box:has(select:disabled)::after{opacity:.5}
+@media(forced-colors:active){
+  .select-box select{appearance:auto;padding-inline-end:.65rem}
+  .select-box::after{display:none}
+}
 .field input:focus,.field select:focus,.field textarea:focus{outline:none;border-color:var(--accent)}
 .field-row{position:relative}
 .field-row input{padding-right:2.35rem}
@@ -374,15 +417,118 @@ textarea#message:focus{outline:none}
   main#answer{padding:1.1rem .75rem 1.5rem}
   footer{padding:.5rem .75rem .75rem}
 }
+[hidden]{display:none!important}
+:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+body:not(.metrics) .message:not(.error) .stats, body:not(.metrics) #live-stats{display:none}
+#settings-drawer{max-height:56dvh;overflow:auto}
+.settings-tools,#settings-drawer details{max-width:48rem;margin:0 auto}
+.settings-tools,.history-tools{display:flex;align-items:center;justify-content:space-between;gap:.45rem}
+.settings-tools{font-size:.88rem;margin-bottom:.6rem}
+#settings-drawer summary{
+  display:flex;align-items:center;justify-content:space-between;list-style:none;
+  font-weight:600;cursor:pointer;padding:.75rem 0;border-top:1px solid var(--line)
+}
+#settings-drawer summary::-webkit-details-marker{display:none}
+#settings-drawer summary::after{
+  content:"";width:.42rem;height:.42rem;margin-right:.35rem;color:var(--muted);
+  border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg)
+}
+#settings-drawer details[open] summary::after{transform:rotate(225deg)}
+#settings-drawer details[open]{padding-bottom:1rem}
+.settings-tools label{display:flex;align-items:center;gap:.55rem;cursor:pointer}
+#show-metrics{
+  appearance:none;margin:0;width:2rem;height:1.16rem;padding:.15rem;
+  background:var(--muted);border-radius:1rem;cursor:pointer
+}
+#show-metrics::before{content:"";display:block;width:.86rem;height:.86rem;border-radius:50%;background:var(--panel)}
+#show-metrics:checked{background:var(--forest)}
+#show-metrics:not(:checked)::before{background:var(--bg)}
+#show-metrics:checked::before{transform:translateX(.84rem)}
+@media(forced-colors:active){#show-metrics{appearance:auto}#show-metrics::before{display:none}}
+.history-tools{padding:.35rem .85rem .65rem}
+#history-search{min-width:0;width:100%;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--text);padding:.55rem;font:inherit;font-size:.84rem}
+#archive-view[aria-pressed=true]{color:var(--accent);border-color:currentColor}
+.hist-title,.hist-action{border:0;background:transparent;color:inherit;font:inherit;cursor:pointer;text-align:left;padding:.3rem 0}
+.hist-action{font-size:1.05rem;min-width:1.4rem;text-align:center}
+.hist-item{flex-wrap:wrap;padding:.3rem .6rem;border-radius:9px}
+.hist-menu{width:100%;display:flex;justify-content:space-between}
+.hist-title{min-width:0}
+.hist-empty{color:var(--muted);font-size:.86rem;text-align:center}
+.top-row{padding:.85rem 1.25rem}
+.top-row h1{font-size:1.3rem}
+#model-name,#status{border:0;background:none;text-transform:none;letter-spacing:0;font-size:.8rem}
+#model-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:34vw}
+.icon-btn,#new-chat-side,#send,#stop,.code-copy,.msg-btn{font:500 .84rem var(--font-sans);text-transform:none;letter-spacing:0;border-radius:9px}
+#toggle-sidebar,#toggle-settings{border-color:transparent;background:none}
+#toggle-sidebar{font-size:1.1rem}
+#clear,#new-chat-side{background:var(--user);color:var(--user-text)}
+#empty{width:100%;max-width:44rem}
+#empty h2{font-size:clamp(2rem,4vw,2.7rem);line-height:1.2}
+.motif{font-size:2.5rem;color:var(--accent)}
+.starter{border-radius:14px;padding:1rem}
+.starter span{font-size:.95rem;color:var(--text)}
+main#answer{scroll-behavior:auto}
+.message{flex:none;min-width:0}
+.message.assistant::before{content:'✳  Ygaraty';font:500 1rem var(--font-serif);color:var(--accent-hover)}
+.message.assistant .bubble{font-size:1rem;min-width:0}
+.code-head{gap:.5rem}
+.code-head span:first-child{margin-right:auto;overflow:hidden;text-overflow:ellipsis}
+.code-block pre code{font-size:inherit;color:var(--text)}
+.syn-key{color:var(--accent-hover);font-weight:500}
+.syn-value{color:var(--forest)}
+.syn-comment{color:var(--muted);font-style:italic}
+footer{position:relative;padding-bottom:max(1rem,env(safe-area-inset-bottom))}
+#jump-bottom{bottom:calc(100% + .35rem);right:50%;transform:translateX(50%)}
+form#chat{border-radius:18px;padding:.7rem;align-items:flex-end}
+textarea#message{font-size:16px;min-width:0;padding:.4rem;max-height:min(28dvh,12rem)}
+#stop:disabled,#stop:not(:disabled)+#send{display:none}
+#send,#stop{min-height:40px}
+#send{background:var(--user);color:var(--user-text)}
+@media(max-width:760px){
+  aside#sidebar{position:fixed;inset:0 auto 0 0;box-shadow:0 0 0 100vmax #0005}
+  aside#sidebar.collapsed{box-shadow:none}
+  .top-row{padding:.5rem;gap:.2rem}
+  .top-right{gap:.15rem}
+  #status{font-size:.74rem;max-width:50vw}
+  .icon-btn{min-height:38px;padding:.4rem .5rem}
+  #model-name{max-width:28vw}
+  #empty{padding:1rem .25rem}
+  .starters{grid-template-columns:1fr}
+  .starter{padding:.7rem}
+  .settings-grid{grid-template-columns:1fr}
+  .url-field{grid-column:1}
+  .hist-title,.hist-action,.msg-btn{min-height:36px}
+  .hist-action{min-width:36px}
+  .msg-actions{opacity:1}
+  #hint{font-size:.65rem}
+  #session-bar{white-space:normal;overflow-wrap:anywhere}
+  .meta-row{gap:.35rem}
+  #telemetry .ctx-wrap{width:100%}
+}
+@media(max-width:540px){
+  .title-wrap{flex:1}
+  .top-right{width:100%}
+  #status{margin-right:auto}
+  #model-name{max-width:55vw}
+}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+.comparison{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}
+.comparison .message{min-width:0;width:100%;margin:0}
+#attach{align-self:center}
+@media(max-width:700px){.comparison{grid-template-columns:1fr}}
 </style>
 
 <aside id="sidebar" class="collapsed" aria-label="Conversations">
   <div class="side-head">
     <div class="brand"><span class="brand-dot"></span> Ygaraty</div>
-    <button type="button" id="close-sidebar" class="icon-btn" style="padding:.2rem .5rem">✕</button>
+    <button type="button" id="close-sidebar" aria-label="Close history" class="icon-btn" style="padding:.2rem .5rem">✕</button>
   </div>
   <div class="side-actions">
     <button type="button" id="new-chat-side">+ New chat</button>
+  </div>
+  <div class="history-tools">
+    <input id="history-search" type="search" aria-label="Search chats" placeholder="Search chats">
+    <button id="archive-view" class="icon-btn" aria-pressed="false">Archived</button>
   </div>
   <div id="history-list"></div>
   <div class="side-foot">Private · stored locally in browser</div>
@@ -391,19 +537,18 @@ textarea#message:focus{outline:none}
 <div class="shell">
   <header>
     <div class="top-row">
-      <button type="button" id="toggle-sidebar" class="icon-btn" title="Conversation history">☰</button>
+      <button type="button" id="toggle-sidebar" aria-expanded="false" aria-controls="sidebar" aria-label="Conversation history" class="icon-btn" title="Conversation history">☰</button>
       <div class="title-wrap">
         <h1>Ygaraty</h1>
         <span id="model-name"></span>
       </div>
       <div class="top-right">
         <span id="status" role="status">Connecting…</span>
-        <button type="button" id="toggle-theme" class="icon-btn" title="Switch light/dark theme">Dark</button>
-        <button type="button" id="toggle-settings" class="icon-btn">Settings</button>
+        <button type="button" id="toggle-settings" aria-controls="settings-drawer" aria-expanded="false" class="icon-btn">Settings</button>
         <button type="button" id="clear" class="icon-btn">New chat</button>
       </div>
     </div>
-    <div class="meta-row">
+    <div class="meta-row" hidden id="telemetry">
       <div id="session-bar" aria-label="Session status" title="Session status and worker telemetry">–</div>
       <div class="ctx-wrap" title="Estimated context window usage">
         <span id="ctx-label">0 / 32k</span>
@@ -411,27 +556,12 @@ textarea#message:focus{outline:none}
       </div>
     </div>
     <div id="settings-drawer" hidden>
+      <div class="settings-tools">
+        <label><input id="show-metrics" type="checkbox" role="switch"> Performance details</label>
+        <button type="button" id="toggle-theme" class="icon-btn" title="Switch light/dark theme">Dark</button>
+      </div>
+      <details id="connection"><summary>Connection and API key</summary>
       <div class="settings-grid">
-        <div class="field">
-          <label for="max-tokens">Max output tokens</label>
-          <select id="max-tokens">
-            <option value="512">512 tokens</option>
-            <option value="1024">1,024 tokens</option>
-            <option value="2048" selected>2,048 tokens (default)</option>
-            <option value="4096">4,096 tokens</option>
-            <option value="8192">8,192 tokens</option>
-            <option value="16384">16,384 tokens</option>
-            <option value="32768">32,768 tokens</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="temperature">Temperature (0 = greedy)</label>
-          <input id="temperature" type="number" min="0" max="2" step="0.1" value="0">
-        </div>
-        <div class="field">
-          <label for="top-p">Top-p</label>
-          <input id="top-p" type="number" min="0.05" max="1" step="0.05" value="0.95">
-        </div>
         <div class="field key-field">
           <label for="key">API key</label>
           <div class="field-row">
@@ -455,46 +585,101 @@ textarea#message:focus{outline:none}
           </div>
         </div>
       </div>
+      <p class="settings-note">Keep your API key and private chat link confidential.</p>
+      </details>
+      <details open><summary>Generation</summary>
+      <div class="settings-grid">
+        <div class="field">
+          <label for="max-tokens">Max output tokens</label>
+          <div class="select-box">
+            <select id="max-tokens">
+              <option value="" selected>Server default</option>
+              <option value="512">512 tokens</option>
+              <option value="1024">1,024 tokens</option>
+              <option value="2048">2,048 tokens</option>
+              <option value="4096">4,096 tokens</option>
+              <option value="8192">8,192 tokens</option>
+              <option value="16384">16,384 tokens</option>
+              <option value="32768">32,768 tokens</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label for="temperature">Temperature (0 = greedy)</label>
+          <input id="temperature" type="number" min="0" max="2" step="0.1" value="0">
+        </div>
+        <div class="field">
+          <label for="top-p">Top-p</label>
+          <input id="top-p" type="number" min="0.05" max="1" step="0.05" value="0.95">
+        </div>
+      </div>
       <div class="field" style="margin-top:.7rem">
         <label for="system-prompt">System prompt (optional)</label>
         <textarea id="system-prompt" rows="2" placeholder="e.g. You are a concise, technically rigorous assistant. Use LaTeX for math."></textarea>
       </div>
-      <p class="settings-note">Keep your private chat link and API key confidential. Inline LaTeX ($...$, \(...\)) and display LaTeX ($$...$$, \[...\]) render automatically.</p>
+      </details>
+      <details id="models-panel"><summary>Models &amp; export</summary>
+        <div class="model-selectors">
+          <div class="field">
+            <label for="active-model">Active model</label>
+            <div class="select-box">
+              <select id="active-model"></select>
+            </div>
+          </div>
+          <div class="field">
+            <label for="compare-model">Compare with</label>
+            <div class="select-box">
+              <select id="compare-model" aria-describedby="compare-note" disabled><option value="">Off</option></select>
+            </div>
+          </div>
+        </div>
+        <p id="compare-note" class="settings-note" hidden>Both models receive the full conversation. Branch to keep the second answer.</p>
+        <div class="field model-link">
+          <div class="link-heading">
+            <label for="peer">Private link</label>
+            <button type="button" id="copy-link">Copy private link</button>
+          </div>
+          <div class="connect-row">
+            <input id="peer" type="password" placeholder="Paste a trusted local chat link" autocomplete="off" aria-describedby="peer-note">
+            <button type="button" id="connect" class="icon-btn">Add model</button>
+          </div>
+          <span id="peer-note" role="status"></span>
+        </div>
+        <div class="export-row" role="group" aria-label="Export chat">
+          <span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>Export chat</span>
+          <button type="button" class="icon-btn" id="markdown" aria-label="Export Markdown">Markdown</button>
+          <button type="button" class="icon-btn" id="json" aria-label="Export JSON">JSON</button>
+        </div>
+      </details>
     </div>
   </header>
 
   <main id="answer" aria-live="polite">
     <div id="empty">
-      <h2>What can I help you build?</h2>
-      <p>Private sovereign inference on your own hardware — with Markdown, code blocks, and LaTeX math.</p>
+      <div class="motif" aria-hidden="true">✳</div>
+      <h2>What’s on your mind?</h2>
+      <p>Start a conversation or try a suggestion.</p>
       <div class="starters">
-        <button type="button" class="starter" data-prompt="Derive the scaled dot-product attention formula and explain the $\sqrt{d_k}$ scaling factor with an example.">
-          <strong>Math &amp; LaTeX</strong>
-          <span>Derive scaled dot-product attention with $\sqrt{d_k}$</span>
-        </button>
-        <button type="button" class="starter" data-prompt="Write a clean, well-typed Python implementation of an LRU cache with O(1) get and put, and analyze its time and space complexity.">
-          <strong>Code &amp; Algorithms</strong>
-          <span>Implement an O(1) LRU cache in Python</span>
-        </button>
-        <button type="button" class="starter" data-prompt="Compare Q8_0 KV caching with top-k sparse attention for a 32K context window in a concise markdown table.">
-          <strong>Systems Comparison</strong>
-          <span>Q8_0 KV cache vs sparse attention at 32K</span>
-        </button>
+        <button type="button" class="starter" data-prompt="Explain why the sky is blue in three sentences."><strong>Explain</strong><span>Why is the sky blue?</span></button>
+        <button type="button" class="starter" data-prompt="Write a short Python function that removes duplicates while preserving order."><strong>Code</strong><span>Remove duplicates in Python</span></button>
+        <button type="button" class="starter" data-prompt="Suggest three creative weekend projects with things I already have at home."><strong>Brainstorm</strong><span>Plan a weekend project</span></button>
       </div>
     </div>
   </main>
 
+  <footer>
   <button type="button" id="jump-bottom" hidden>↓ Jump to latest</button>
 
-  <footer>
     <div class="composer-wrap">
       <form id="chat">
-        <textarea id="message" rows="1" aria-label="Message" placeholder="Message… (Enter to send, Shift+Enter for new line)" required></textarea>
+        <button type="button" class="icon-btn" id="attach" title="Insert a text file (32 KiB max)" aria-label="Attach text file">+</button>
+        <input hidden type="file" id="file" accept=".txt,.md,.csv,.json,.py,.js">
+        <textarea id="message" rows="1" aria-label="Message" placeholder="Ask anything…" required></textarea>
         <button type="button" id="stop" disabled>Stop</button>
         <button id="send" disabled>Send →</button>
       </form>
       <div class="actions">
-        <span id="hint">Markdown &amp; LaTeX enabled · Enter to send</span>
+        <span id="hint">Enter to send · Shift + Enter for a new line</span>
         <span id="live-stats"></span>
       </div>
     </div>

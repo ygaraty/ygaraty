@@ -23,7 +23,11 @@ from urllib.parse import urlsplit
 
 import numpy as np
 
+from ..webgpu.browser_assets import CHAT_VENDOR, chat_origin
+
 CHAT_ASSETS = {
+    **CHAT_VENDOR,
+    "/sw.js": ("sw.js", "text/javascript"),
     "/chat": ("session_chat.html", "text/html"),
     "/public_chat.mjs": ("public_chat.mjs", "text/javascript"),
     "/session_stats_view.mjs": ("session_stats_view.mjs", "text/javascript"),
@@ -420,6 +424,10 @@ class Session:
                 for i, s in enumerate(self.slots)
             ],
         )
+        out["state"] = "ready" if self.warmed and all(w["ready"] for w in out["workers"]) else "unavailable"
+        for worker in out["workers"]:
+            worker["stage"] = chr(ord("A") + worker["slot"])
+            worker["state"] = "ready" if worker["ready"] else "waiting"
         if self.distributed_plan is not None:
             out["plan"] = self.distributed_plan.to_dict()
         return out
@@ -1079,6 +1087,23 @@ def handler(session):
             self.end_headers()
             self.wfile.write(body)
 
+        def chat_cors(self):
+            return not session.no_auth and chat_origin(
+                urlsplit(self.path).path, self.headers.get("Origin")
+            )
+
+        def end_headers(self):
+            if hasattr(self, "headers") and self.chat_cors():
+                self.send_header("Access-Control-Allow-Origin", self.headers["Origin"])
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST")
+            super().end_headers()
+
+        def do_OPTIONS(self):
+            self.send_response(204 if self.chat_cors() else 403)
+            self.end_headers()
+
         def do_GET(self):
             self.handle_request(False)
 
@@ -1133,7 +1158,7 @@ def handler(session):
                         200,
                         BROWSER_ROOT.joinpath(name).read_bytes(),
                         {
-                            "Content-Type": mime + "; charset=utf-8",
+                            "Content-Type": mime if mime.startswith("font/") else mime + "; charset=utf-8",
                             "Referrer-Policy": "no-referrer",
                             "X-Content-Type-Options": "nosniff",
                             "X-Frame-Options": "DENY",
@@ -1157,6 +1182,8 @@ def handler(session):
                     raise ValueError("Truncated body")
                 if path == "/v1/status" and not post:
                     result = session.status()
+                    details = session.chat_status()["details"]
+                    result.update({k: details[k] for k in ("stats", "slots", "context_tokens", "network")})
                 elif path == "/v1/session" and not post:
                     result = session.chat_status()
                 elif path == "/v1/models" and not post:

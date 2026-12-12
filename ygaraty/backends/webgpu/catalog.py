@@ -157,6 +157,12 @@ def show_info(args, out=None, opener=None):
 def add_parser(commands):
     models = commands.add_parser("models", help="Show download sizes and estimated RAM for one worker")
     operations = models.add_subparsers(dest="operation")
+    calc = operations.add_parser("fit", help="Calculate one-worker RAM and disk budgets")
+    calc.add_argument("--ram", type=float, required=True, help="System RAM in GiB")
+    calc.add_argument("--disk", type=float, help="Free disk in GiB")
+    calc.add_argument("--context", type=int)
+    calc.add_argument("--slots", type=int, default=1)
+    calc.add_argument("--json", action="store_true")
     listing = operations.add_parser("list", help="List supported models")
     info = operations.add_parser("info", help="Show model source, validation and estimated RAM for a context and slot count")
     info.add_argument("name", help="A model from 'ygaraty models'")
@@ -171,4 +177,103 @@ def add_parser(commands):
 def run(args):
     if getattr(args, "operation", None) == "info":
         return show_info(args)
+    if args.operation == "fit":
+        return calculate(args)
     return show(args.all, args.json)
+
+
+def calculate(args):
+    """Use the same per-worker estimate as models info, with a cold disk budget."""
+    import math
+    from .storage import fresh_bundle_bytes
+
+    if not math.isfinite(args.ram) or args.ram <= 0 or (
+        args.disk is not None and (not math.isfinite(args.disk) or args.disk <= 0)
+    ):
+        raise ValueError("RAM and free disk must be positive GiB values")
+    if not 1 <= args.slots <= 16 or (args.context is not None and args.context < 1):
+        raise ValueError("Use a positive context and 1–16 slots")
+    rows = []
+    for record in load_registry().models.values():
+        if not record.hf or not record.hf.download_bytes:
+            continue
+        q4 = record.family == "qwen4"
+        if q4 and (args.slots not in (1, 2, 4) or not 2048 <= (args.context or 32768) <= 131072):
+            continue
+        data = estimate(record, args.ram, args.context, args.slots)
+        size = data["download_bytes"]
+        disk = size + (0 if q4 else fresh_bundle_bytes(size))
+        fit = "low disk" if args.disk is not None and disk > args.disk * 2**30 else data["ram_fit"]
+        rows.append(dict(model=record.model_id, quant=record.hf.quant, **data,
+                         cold_disk_bytes=disk, result=fit))
+    if args.json:
+        print(json.dumps(rows, indent=2))
+    else:
+        print("  MODEL              CONTEXT      RAM       DISK    ESTIMATE")
+        for r in rows:
+            print(f"  {r['model']:<18} {r['context']:>7,}  {r['estimated_ram_bytes']/2**30:>6.2f} GiB"
+                  f"  {r['cold_disk_bytes']/2**30:>6.2f} GiB  {r['result']}")
+        print("One worker, cold cache. Check GPU limits separately.")
+    return 0
+
+
+def auto_quant(model, memory_gb=None, *, offline=False, folder=None, context=None, slots=1, registry_only=False):
+    """Prefer a complete local quant, then an online candidate fitting RAM."""
+    from pathlib import Path
+    from .checkpoints import source
+    from .diagnostics import _system_ram_gib
+
+    if not model:
+        raise ValueError("Select a model for --quant auto")
+    ref = source.parse_model_ref(model)
+    if ref.quant:
+        return ref.quant
+    records = load_registry().models
+    alias = "qwen4-35b-a3b" if model.lower() == "qwen4" else model.lower()
+    record = records.get(alias)
+    if ref.kind == "hf_repo":
+        record = next((r for r in records.values() if r.hf and r.hf.repo == ref.target), None)
+    repo = record.hf.repo if record and record.hf else ref.target if ref.kind == "hf_repo" else None
+    ram = _system_ram_gib()
+    limit = memory_gb or (ram * .75 if ram else None)
+    if ref.kind == "local_file":
+        return source._extract_quant(Path(ref.target).name)
+    if folder or ref.kind == "local_dir":
+        roots = [Path(folder or ref.target)]
+    elif repo:
+        roots = [*source.standard_hf_hub_dirs(repo),
+                 source.hf_cache_root() / repo.replace("/", "--")]
+    else:
+        raise unknown_model(model)
+    state = estimate(record, ram, context, slots)["state_bytes"] if record and record.hf else 0
+
+    def choose(candidates, sizes):
+        choices = []
+        for label, first, paths in candidates:
+            quant = source._extract_quant(f"{first.parent.name}/{label}")
+            size = sum(sizes.get(p, 0) for p in paths)
+            if not quant or not size:
+                continue
+            required = size + max(512 << 20, size // 10) + (state or 0)
+            if limit and required > limit * 2**30:
+                continue
+            choices.append((size, quant))
+        return max(choices)[1] if choices else None
+
+    for root in ([] if registry_only else roots):
+        files = [p for p in [*root.glob("*.gguf"), *root.glob("*/*.gguf")] if p.is_file()]
+        choice = choose(source._group_gguf_paths(files), {p:p.stat().st_size for p in files})
+        if choice:
+            return choice
+    if repo and not folder and not offline:
+        sizes = {}
+        names = source._list_hf_ggufs(repo, revision=ref.revision, sizes=sizes)
+        paths = [Path(name) for name in names]
+        choice = choose(source._group_gguf_paths(paths), {p:sizes.get(str(p), 0) for p in paths})
+        if choice:
+            return choice
+    if record and record.hf and offline and not folder:
+        size = estimate(record, ram, context, slots)["estimated_ram_bytes"]
+        if size and (not limit or size <= limit * 2**30):
+            return record.hf.quant
+    raise ValueError("No matching quant fits the estimated budget. Use --memory-gb or choose --quant explicitly.")

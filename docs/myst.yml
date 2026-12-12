@@ -6,27 +6,36 @@ project:
   github: https://github.com/ygaraty/ygaraty
   toc:
     - file: index.md
-    - title: Get started
+    - title: First run
       children:
         - file: quickstart.md
         - file: public-bundles.md
-        - file: contributing-gpu.md
-        - file: relay-wire-protocol.md
+    - title: Daily use
+      children:
+        - file: daily-use.md
+        - file: qwen4.md
+        - file: troubleshooting.md
+    - title: Clients
+      children:
         - file: api.md
-    - title: Inference
+        - file: python-api.md
+    - title: Multiple computers
+      children:
+        - file: contributing-gpu.md
+        - file: ssh.md
+        - file: turn.md
+    - title: Reference
       children:
         - file: commands.md
         - file: advanced.md
-        - file: kyse.md
-        - file: qwen4.md
         - file: model-bundles.md
-        - file: turn.md
-        - file: troubleshooting.md
-    - title: Training and development
+    - title: Internals and training
       children:
+        - file: architecture.md
+        - file: relay-wire-protocol.md
+        - file: kyse.md
         - file: distributed-training.md
         - file: native-training.md
-        - file: python-api.md
 site:
   template: book-theme
   title: Ygaraty

@@ -46,6 +46,10 @@ def main():
                     != hashlib.sha256(target.read_bytes()).digest()
                 ):
                     raise ValueError(f"Missing or stale wheel asset: {path}")
+        # CLI tests parse the command examples shipped in the public guides.
+        (root / "docs").mkdir()
+        for guide in (PUBLIC / "docs").glob("*.md"):
+            shutil.copyfile(guide, root / "docs" / guide.name)
         shutil.copytree(PUBLIC / "tests", root / "tests")
         shutil.copytree(PUBLIC / "research/tests", root / "tests/research")
         script = """

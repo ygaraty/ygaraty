@@ -3,7 +3,6 @@
 import argparse
 import asyncio
 import os
-import re
 import signal
 import sys
 import time
@@ -49,10 +48,31 @@ def public_origin(value, host, port):
     return f"http://{local}:{port}"
 
 
+def display_links(args, links):
+    """Keep automatic output credential-free, including redirected logs."""
+    import tempfile
+
+    display = {name: url.split("#")[0] for name, url in links.items()}
+    if getattr(args, "compact_run", False):
+        return display
+    if getattr(args, "show_invite", False) and not os.getenv("YGARATY_BACKGROUND_STATE"):
+        display["contribute"] = links["contribute"]
+    else:
+        path = args.keys / "contributor.url"
+        with tempfile.NamedTemporaryFile(mode="w", dir=args.keys, delete=False) as out:
+            out.write(links["contribute"] + "\n")
+        Path(out.name).replace(path)
+        display["contribute"] = f"Private invitation saved to {path}"
+    return display
+
+
 def connection_details(args):
     origin = public_origin(args.public_url, args.host, args.port)
     contributor = (args.keys / "contributor.key").read_text().strip()
     owner = (args.keys / "owner.key").read_text().strip()
+    chat = origin + "/chat"
+    if not getattr(args, "no_auth", False):
+        chat += "#" + urlencode({"key": owner})
     invitation = {"key": contributor}
     if tls := getattr(args, "tls", None):
         from .lan import certificate_pin
@@ -66,24 +86,38 @@ def connection_details(args):
             q4_inv["hf"] = hf_spec
         return {
             "contribute": origin + "/qwen4#" + urlencode(q4_inv),
-            "chat": origin + "/chat#" + urlencode({"key": owner}),
+            "chat": chat,
             "api": origin + "/v1",
         }
     return {
         "contribute": origin + "/#" + urlencode(invitation),
         "session": origin + "/#" + urlencode({"owner": owner}),
-        "chat": origin + "/chat#" + urlencode({"key": owner}),
+        "chat": chat,
         "api": origin + "/v1",
     }
 
 
 async def announce(session, args):
     """Run after ASGI startup: the link to share, live workers, then chat."""
-    from .launch_screen import Style, Workers, header, ready_lines
+    from .launch_screen import (
+        Style, Workers, header, ready_lines, run_links, run_ready,
+    )
 
     await asyncio.sleep(0.5)
+    from ..progress import finish_progress
+    from .daemon import publish_state
+
     links = connection_details(args)
-    header(args, links)
+    publish_state(args, links, "loading")
+    # Keep credentials available for browser handoff and explicit /links only.
+    display = display_links(args, links)
+    compact = getattr(args, "compact_run", False)
+    proc = None
+    if not compact:
+        header(args, display)
+    elif not wants_chat(args):
+        finish_progress()
+        print(run_links(args, display), flush=True)
     import subprocess
     try:
         from ygaraty.desktop import open_session, record_session, resolve_session
@@ -109,7 +143,11 @@ async def announce(session, args):
             links["contribute"],
         ]
         app = getattr(args, "_app", None)
-        proc = subprocess.Popen(worker_cmd, env=env)
+        proc = subprocess.Popen(
+            worker_cmd, env=env,
+            stdout=subprocess.DEVNULL if compact else None,
+            start_new_session=compact,
+        )
         if app is not None:
             app.state.local_worker = proc
     if args.open_chat:
@@ -118,7 +156,10 @@ async def announce(session, args):
         except webbrowser.Error:
             opened = False
         if not opened:
-            print("  Open the web chat link in your browser.", flush=True)
+            if compact and wants_chat(args):
+                print(run_links(args, display), flush=True)
+            else:
+                print("  Open the web chat link in your browser.", flush=True)
     engine = getattr(session, "engine", None)
     if engine is not None:  # session events go to session.log only
         engine.console = getattr(args, "request_log", False)
@@ -128,7 +169,7 @@ async def announce(session, args):
     )
     # In a terminal the rows are redrawn in place until the chat prompt owns
     # the screen; logs and request logging get a plain line per change.
-    live = style.tty and not getattr(args, "request_log", False)
+    live = not compact and style.tty and not getattr(args, "request_log", False)
     workers = Workers(required)
     if not live:
         workers.style.tty = False
@@ -136,22 +177,31 @@ async def announce(session, args):
     previous, chat, quitting = None, None, False
     try:
         while True:
+            if compact and proc is not None and proc.poll() is not None:
+                raise ValueError(
+                    f"Local worker exited with code {proc.returncode}. "
+                    "Retry with --request-log for details."
+                )
             state = session.snapshot().state.value
             if state != previous:
+                # A worker still loading and a lost worker both report unavailable.
+                publish_state(args, links, "loading" if previous is None and state == "unavailable" else state)
                 if state == "ready":
-                    workers.draw(engine_status(session), force=True)
-                    workers.release()
+                    if not compact:
+                        workers.draw(engine_status(session), force=True)
+                        workers.release()
                     terminal = (
                         chat is None and not quitting and wants_chat(args)
                     )
-                    summary = ready_lines(
-                        args,
-                        links,
-                        time.monotonic() - started,
-                        terminal or chat is not None,
-                        style,
-                    )
-                    print("\n".join(summary), flush=True)
+                    elapsed = time.monotonic() - started
+                    if compact:
+                        finish_progress()
+                        print(f"  {args.model_id} · " + run_ready(args, elapsed, terminal, style).strip(), flush=True)
+                    else:
+                        summary = ready_lines(
+                            args, display, elapsed, terminal or chat is not None, style
+                        )
+                        print("\n".join(summary), flush=True)
                     if terminal:
                         from .terminal_chat import (
                             local_base,
@@ -167,8 +217,9 @@ async def announce(session, args):
                                 base,
                                 owner,
                                 status=lambda: engine_status(session),
+                                links=run_links(args, links),
                                 status_bar=False
-                                if getattr(args, "no_status_bar", False)
+                                if compact or getattr(args, "no_status_bar", False)
                                 else None,
                                 **(
                                     {"opener": own_server_opener()}
@@ -179,7 +230,10 @@ async def announce(session, args):
                         )
                         live = False  # never redraw over the prompt
                 elif state == "unavailable":
-                    if previous == "ready":
+                    if previous == "ready" and compact:
+                        print(style.warn("  Local worker disconnected."), flush=True)
+                        started = time.monotonic()
+                    elif previous == "ready":
                         print(
                             "\n  "
                             + style.warn(
@@ -187,7 +241,7 @@ async def announce(session, args):
                                 "open the link again:"
                             )
                             + "\n    "
-                            + links["contribute"]
+                            + display["contribute"]
                             + "\n",
                             flush=True,
                         )
@@ -198,7 +252,7 @@ async def announce(session, args):
                 else:
                     print(f"  Session {state}.", flush=True)
                 previous = state
-            if state == "unavailable":
+            if not compact and state == "unavailable":
                 workers.draw(engine_status(session))
             if (
                 chat is not None
@@ -307,6 +361,10 @@ def add_common_arguments(parser):
     parser.add_argument(
         "--dry-run", action="store_true",
         help="Preview memory, storage, downloads and workers offline without starting",
+    )
+    parser.add_argument(
+        "--show-invite", action="store_true",
+        help="Print the private contributor invitation in the foreground",
     )
     parser.add_argument(
         "--open-status",
@@ -550,10 +608,16 @@ def add_run_parser(commands):
         description="Omit MODEL to choose interactively. Use --dry-run to preview resources.\n\n"
                     "Examples\n  ygaraty run s5-nano\n"
                     "  ygaraty run s5-nano --open-chat\n"
-                    "  ygaraty run ./model.gguf --bg",
+                    "  ygaraty run ./model.gguf --bg\n"
+                    "  ygaraty run qwen3.8-27b --remote first --remote second --open-chat",
         help="Run a model locally in one command (HF repo, local folder, or alias)",
     )
     _add_launch_arguments(sub)
+    sub.add_argument("--remote", metavar="NAME", action="append",
+                     help="SSH worker profile. Repeat in layer order for a split run with a local coordinator.")
+    sub.add_argument("--coordinator", choices=("local", "remote"),
+                     help="One remote defaults to remote coordination. Multiple remotes or local inputs use this computer.")
+    sub.add_argument("--remote-model", help="Model path on the remote (a GGUF file for a local coordinator)")
     sub.set_defaults(contributors=1, local_worker=True, warmup=True)
     return sub
 
@@ -608,6 +672,18 @@ def run(args):
             prepared = _run(args, quiet_json=True)
         print(prepared)
         return 0
+    if (
+        getattr(args, "command", None) == "run"
+        and args.contributors == 1
+        and args.local_worker
+        and not (args.lan or args.public or args.public_url)
+        and not (args.request_log or args.prepare_only)
+    ):
+        from ..progress import run_progress
+
+        args.compact_run = True
+        with run_progress(args.model):
+            return _run(args)
     return _run(args)
 
 
@@ -615,7 +691,7 @@ def _run(args, quiet_json=False):
     from types import SimpleNamespace
 
     from .bundles import inspect_checkpoint, validate_bundle
-    from .cli import ensure_keys, serve
+    from .cli import default_workspace, ensure_keys, serve
     from .networking import resolve_network
 
     args.startup_started = time.monotonic()
@@ -632,7 +708,8 @@ def _run(args, quiet_json=False):
         from .checkpoints.source import parse_model_ref, resolve_model_source
         ref = parse_model_ref(args.model, quant=getattr(args, "quant", None))
         layout = resolve_model_source(
-            args.model, quant=getattr(args, "quant", None), quiet=quiet_json
+            args.model, quant=getattr(args, "quant", None), quiet=quiet_json,
+            workspace=args.workspace or default_workspace(args.model, args.contributors, prepare=True),
         )
         if layout is None:
             from .catalog import unknown_model
@@ -675,14 +752,17 @@ def _run(args, quiet_json=False):
     contributors = args.contributors
     memory_reports = []  # the estimate per worker, for the launch screen
     if args.workspace is None:
-        name = (
-            re.sub(r"[^A-Za-z0-9_.-]", "_", args.model).strip(".") or "model"
+        args.workspace = default_workspace(
+            args.model,
+            contributors,
+            prepare=not (args.bundle or args.bundle_url),
         )
-        args.workspace = (
-            Path(os.environ.get("YGARATY_WORKSPACE_ROOT", "runs"))
-            / name
-            / f"{contributors}-workers"
-        )
+        if args.workspace.name.endswith("-workers-gguf"):
+            stage(
+                "Workspace",
+                f"Keeping the older remote session. Using {args.workspace}",
+                quiet=quiet_json,
+            )
     args.workspace = args.workspace.resolve()
     if args.checkpoint:
         from .checkpoints.kyse import launch_checkpoint
@@ -868,6 +948,7 @@ def _run(args, quiet_json=False):
     launch.no_auth = no_auth
     launch.toba = getattr(args, "toba", False)
     launch.local_worker = getattr(args, "local_worker", False)
+    launch.compact_run = getattr(args, "compact_run", False)
     launch.local_gguf = (
         str((args.checkpoint / args.gguf).resolve())
         if args.checkpoint and getattr(args, "gguf", None)
@@ -886,6 +967,7 @@ def _run(args, quiet_json=False):
 
         given = SimpleNamespace(**dict(args.given, workspace=args.workspace))
         print(f"Saved settings to {save_config(given, 'launch')}", flush=True)
+    launch.show_invite = getattr(args, "show_invite", False)
     launch.announce = True
     if args.prepare_only:
         if getattr(args, "json", False):

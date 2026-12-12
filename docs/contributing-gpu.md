@@ -25,7 +25,7 @@ see [Native training contributors](native-training.md). The commands below are
 for inference contributors.
 
 After [installing Ygaraty](quickstart.md), choose a runtime and pass the exact
-contributor link printed by `ygaraty launch`. Run this on each machine that will
+contributor link saved in `keys/contributor.url` or printed by `ygaraty launch --show-invite`. Run this on each machine that will
 contribute GPU capacity:
 
 ```sh
@@ -52,7 +52,7 @@ do not create more capacity. A worker exiting stops the rest of its group.
 | `bun` | Dawn, experimental | Bun and `webgpu@0.6.2` | Coordinator relay |
 
 Headless contributors must run as an **unprivileged user**; the launcher refuses
-root execution so Chromium's sandbox stays enabled. For `launch --lan`, copy
+root execution so Chromium's sandbox stays enabled. For `launch --lan --show-invite`, copy
 the complete, newly printed contributor link: its `tls-spki` fingerprint lets
 the launcher trust only that coordinator's self-signed certificate. Old LAN
 links without a fingerprint need to be copied again after restarting launch.
@@ -279,6 +279,7 @@ On Apple Silicon, a native worker with eligible pruned Qwen3.5-9B weights prints
 
 The terminal reports the selected execution path and layer range. For private LAN HTTPS, set `YGARATY_LAN_CERT` to the session’s CA PEM file. A private checkpoint stays on the coordinator; workers receive their assigned tensors. Both native execution paths run independently of Kyse.
 
+(qwen35-08b-native-inference-beta)=
 ### Qwen3.5-0.8B native inference beta
 
 The specialized helper accepts the BF16-derived dense 0.8B layout with FP32 metadata, FP16 KV, one slot and up to 4096 positions. Its Metal implementation needs clang and the Metal and Foundation frameworks.

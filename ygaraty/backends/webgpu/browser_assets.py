@@ -1,6 +1,15 @@
 """Transitive SDK implementation assets served alongside sdk.mjs."""
 
+import re
 from importlib.resources import files
+
+CHAT_ORIGIN = r"http://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?"
+CHAT_API = {"/v1/session", "/v1/models", "/v1/chat/completions"}
+
+
+def chat_origin(path, origin):
+    return path in CHAT_API and re.fullmatch(CHAT_ORIGIN, origin or "") is not None
+
 
 SDK_ASSETS = (
     "webgpu_kernels.mjs",
@@ -25,3 +34,19 @@ SDK_ASSETS = (
 )
 
 BROWSER_ROOT = files("ygaraty.backends.webgpu").joinpath("browser")
+
+
+# Only packaged chat assets are public. Never resolve a request path on disk.
+CHAT_VENDOR = {
+    "/vendor/chat.webmanifest": ("vendor/chat.webmanifest", "application/manifest+json"),
+    "/vendor/chat192.png": ("vendor/chat192.png", "image/png"),
+    "/vendor/chat512.png": ("vendor/chat512.png", "image/png"),
+    "/vendor/ui.css": ("vendor/ui.css", "text/css"),
+    "/vendor/katex.min.css": ("vendor/katex.min.css", "text/css"),
+    "/vendor/katex.min.js": ("vendor/katex.min.js", "text/javascript"),
+    **{
+        f"/vendor/fonts/{font.name}": (f"vendor/fonts/{font.name}", "font/woff2")
+        for font in BROWSER_ROOT.joinpath("vendor", "fonts").iterdir()
+        if font.name.endswith(".woff2")
+    },
+}
