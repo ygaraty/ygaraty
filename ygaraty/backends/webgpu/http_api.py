@@ -128,6 +128,7 @@ async def sse(handle, model):
                     )
                 ]
                 value["usage"] = usage(event.usage)
+                value["metrics"] = getattr(handle, "metrics", None)
             else:
                 value = {
                     "error": {
@@ -183,6 +184,7 @@ async def completion(handle, model):
                         )
                     ],
                     usage=usage(event.usage),
+                    metrics=getattr(handle, "metrics", None),
                 )
             elif event.kind in (EventKind.FAILED, EventKind.CANCELLED):
                 raise HTTPException(
