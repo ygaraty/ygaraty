@@ -5,6 +5,10 @@ import sys
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == "toba":
+        from ygaraty.desktop import main as desktop
+        return desktop(args[1:])
+
     if args and args[0] == "update":
         from ygaraty.update import main as update
 
@@ -27,6 +31,7 @@ def main(argv=None):
             if error.code:
                 raise
         print("\nCore commands:")
+        print("  toba       Open the macOS client with the current session (toba --help)")
         print("  update     Update Ygaraty without deleting workspaces (update --help)")
         print("  compile    Export a saved Tape plan (compile --help)")
         print("  train      DiLoCo training (train serve --help for browser contributors)")
