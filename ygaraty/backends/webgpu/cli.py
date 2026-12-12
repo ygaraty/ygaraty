@@ -146,6 +146,11 @@ def print_links(args, out=None):
     from .launch import connection_details
 
     links = connection_details(args)
+    try:
+        from ygaraty.desktop import record_session
+        record_session(args, links["api"])
+    except OSError:
+        pass  # Desktop discovery must not prevent a server from starting.
     lines = [
         f"Serving {args.model_id} ({args.workers} worker"
         + ("s" if args.workers != 1 else "")
@@ -225,6 +230,7 @@ def serve(args):
         (args.keys / "contributor.key").read_text().strip(),
         args.slots,
         clock,
+        no_auth=getattr(args, "no_auth", False),
     )
     services = RuntimeServices(clock, access, MemoryLedger(spec))
     factory = WebGPUFactory(

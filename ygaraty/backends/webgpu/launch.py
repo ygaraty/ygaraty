@@ -82,6 +82,15 @@ async def announce(session, args):
     await asyncio.sleep(0.5)
     links = connection_details(args)
     header(args, links)
+    import subprocess
+    try:
+        from ygaraty.desktop import open_session, record_session, resolve_session
+        record_session(args, links["api"])
+        if getattr(args, "toba", False):
+            url, key = resolve_session(args.workspace)
+            await asyncio.to_thread(open_session, url, key, probe=False)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"  Desktop handoff unavailable: {error}", flush=True)
     if args.open_chat:
         try:
             opened = await asyncio.to_thread(webbrowser.open, links["chat"])
@@ -295,6 +304,7 @@ def add_common_arguments(parser):
 
 
 def _add_launch_arguments(parser):
+    parser.add_argument("--toba", action="store_true", help="Open the macOS Tobá app attached to this session")
     from .networking import add_network_arguments
 
     add_network_arguments(parser)
@@ -783,6 +793,18 @@ def _run(args, quiet_json=False):
     launch.memory_reports = memory_reports
     launch.workers = contributors
     launch.share = getattr(args, "public", False)
+    no_auth = getattr(args, "no_auth", False)
+    if no_auth and (
+        getattr(args, "lan", None)
+        or getattr(args, "public", False)
+        or args.public_url
+        or args.host not in ("127.0.0.1", "localhost", "::1")
+    ):
+        raise ValueError(
+            "--no-auth is only allowed on loopback (127.0.0.1 / localhost)"
+        )
+    launch.no_auth = no_auth
+    launch.toba = getattr(args, "toba", False)
     launch.public_url = args.public_url
     launch.open_chat = args.open_chat
     launch.request_log = getattr(args, "request_log", False)
