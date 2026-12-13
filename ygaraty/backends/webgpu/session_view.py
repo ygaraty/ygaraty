@@ -112,11 +112,22 @@ def workers_view(status, now=None):
     return workers
 
 
+def worker_status(worker):
+    """Older native servers report slot and readiness instead of stage and state."""
+    stage, state = worker.get("stage"), worker.get("state")
+    slot = worker.get("slot")
+    if stage is None and type(slot) is int and slot >= 0:
+        stage = _letter(slot)
+    if not state and "ready" in worker:
+        state = "failed" if worker.get("failed") else "ready" if worker["ready"] else "not ready"
+    return stage if stage is not None else "?", state or "?"
+
+
 def workers_text(workers):
     """Compact form for status bars: 'A ready, B 45%'."""
     parts = []
     for worker in workers or []:
-        state = worker.get("state")
+        stage, state = worker_status(worker)
         if state == "ready":
             text = "ready"
         elif state == "downloading":
@@ -125,5 +136,5 @@ def workers_text(workers):
             text = state or "?"
         if worker.get("coordinator") == "late":
             text += " (late)"
-        parts.append(f"{worker['stage']} {text}")
+        parts.append(f"{stage} {text}")
     return ", ".join(parts)

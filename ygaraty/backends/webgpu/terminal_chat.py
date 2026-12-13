@@ -17,7 +17,7 @@ import uuid
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from .session_view import workers_text
+from .session_view import worker_status, workers_text
 
 HELP = """Type a message and press Enter. Commands:
   /new     start a new conversation (also /reset)
@@ -334,12 +334,12 @@ def stats_text(details):
 
 def worker_line(worker):
     """'Worker B: downloading 45%; coordinator connected; A: direct udp'."""
-    state = worker.get("state") or "?"
+    stage, state = worker_status(worker)
     if state == "downloading":
         state += f" {worker.get('percent', 0):.0f}%"
     elif state == "waiting":
         state = "waiting for someone to open the link"
-    text = f"Worker {worker.get('stage', '?')}: {state}"
+    text = f"Worker {stage}: {state}"
     if worker.get("coordinator") == "late":
         text += (
             "; coordinator late (last heard "

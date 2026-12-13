@@ -217,6 +217,28 @@ class PolishTests(unittest.TestCase):
             fetch.assert_called_once()
         self.assertNotIn("private-key", out.getvalue())
 
+    def test_native_status_with_slots_and_no_stage(self):
+        args = SimpleNamespace(url="http://localhost:8765", key="test", insecure=False, json=False)
+        worker = dict(slot=0, ready=False, failed=False, layers=[0, 40])
+        status = dict(model="qwen4", workers=[worker])
+        with patch.object(status_command, "fetch_status", return_value=status):
+            def check(code, label):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    self.assertEqual(status_command.run(args), code)
+                self.assertIn(label, out.getvalue())
+
+            check(3, "Worker A: not ready")
+            worker.update(ready=True)
+            check(0, "Worker A: ready")
+            status["workers"].append(dict(slot=1, ready=False, failed=True))
+            check(3, "Worker B: failed")
+            status.update(state="unavailable")
+            worker.update(stage="X", state="loading")
+            check(3, "workers X loading, B failed")
+            args.json = True
+            check(3, '"slot": 1')
+
     def test_choose_session_only_interactively(self):
         sessions = {x: {"id": x} for x in ("demo", "second")}
         with patch("sys.stdin.isatty", return_value=False):

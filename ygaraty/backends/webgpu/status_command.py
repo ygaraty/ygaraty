@@ -97,7 +97,8 @@ def print_stages(stages):
 
 def run(args, opener=urlopen):
     from . import daemon
-    from .terminal_chat import stats_text
+    from .session_view import worker_status
+    from .terminal_chat import stats_text, worker_line
 
     stages = []
     url, key = args.url, resolve_key(args)
@@ -120,11 +121,22 @@ def run(args, opener=urlopen):
             key = (Path(entry["workspace"]) / "keys/owner.key").read_text().strip()
     url = url or "http://127.0.0.1:8765"
     status = fetch_status(url, key, args.insecure, opener=opener)
+    workers = status.get("workers") or []
+    legacy = not status.get("state") and workers and all("ready" in w for w in workers)
+    ready = status.get("state") == "ready"
+    if legacy:
+        ready = all(worker_status(w)[1] == "ready" for w in workers)
     if stages:
         status["stages"] = stages
     if args.json:
         print(json.dumps(status, indent=2))
     else:
-        print(stats_text(status))
+        if legacy:
+            state = "workers ready" if ready else "workers not ready"
+            print(f"Ygaraty {status.get('model', '')} · {state}")
+            for worker in workers:
+                print("  " + worker_line(worker))
+        else:
+            print(stats_text(status))
         print_stages(stages)
-    return 0 if status.get("state") == "ready" else NOT_READY
+    return 0 if ready else NOT_READY
