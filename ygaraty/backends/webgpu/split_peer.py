@@ -15,6 +15,11 @@ def find_model(job, download=False):
     from ygaraty.backends.webgpu.checkpoints import source
 
     repo, quant = job["repo"], job["quant"]
+    if hasattr(source, "cached_layout"):
+        layout = source.cached_layout(repo, quant)
+        if (layout and len(layout.shards) == 1
+                and layout.gguf.stat().st_size == job["size"]):
+            return layout.gguf
     for row in models_cache.list_cached_models():
         if row["name"].lower() not in (
             repo.lower(),
@@ -113,15 +118,21 @@ def blocks(stream, n):
         yield part
 
 
-def send_stage(path, ranges):
+def stage_digest(path, ranges, output=None):
     digest = hashlib.sha256()
     with path.open("rb") as src:
         for offset, size in ranges:
             src.seek(offset)
             for block in blocks(src, size):
                 digest.update(block)
-                sys.stdout.buffer.write(block)
-    sys.stdout.buffer.write(digest.digest())
+                if output is not None:
+                    output.write(block)
+    return digest.digest()
+
+
+def send_stage(path, ranges):
+    digest = stage_digest(path, ranges, sys.stdout.buffer)
+    sys.stdout.buffer.write(digest)
 
 
 def stage_path(job):
@@ -132,13 +143,18 @@ def stage_path(job):
     return Path.home() / ".cache/ygaraty/stages" / (name + ".gguf")
 
 
+def stage_space(job):
+    folder = stage_path(job).parent
+    folder.mkdir(parents=True, exist_ok=True)
+    required = sum(n for _, n in job["ranges"]) + (64 << 20)
+    return required, shutil.disk_usage(folder).free
+
+
 def receive_stage(job, stream):
     path = stage_path(job)
-    path.parent.mkdir(parents=True, exist_ok=True)
     ranges = job["ranges"]
-    if shutil.disk_usage(path.parent).free < sum(n for _, n in ranges) + (
-        64 << 20
-    ):
+    required, free = stage_space(job)
+    if required > free:
         raise ValueError("Insufficient free disk for assigned stage")
     digest = hashlib.sha256()
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
@@ -162,6 +178,18 @@ def cached(job):
         return str(path)
 
 
+def candidate(job):
+    """Try one larger sparse stage, without trusting file size as identity."""
+    folder = stage_path(job).parent
+    required = sum(n for _, n in job["ranges"])
+    for path in folder.glob("*.gguf"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        stat = path.stat()
+        if stat.st_size == job["size"] and stat.st_blocks * 512 >= required:
+            return dict(path=str(path), digest=stage_digest(path, job["ranges"]).hex())
+
+
 def main():
     os.umask(0o077)
     job = json.loads(sys.stdin.buffer.readline())
@@ -170,8 +198,15 @@ def main():
         print(json.dumps(describe(job)))
     elif action == "prepare":
         prepare(job)
-    elif action == "cached":
-        print(json.dumps(cached(job)))
+    elif action == "preflight":
+        path = cached(job)
+        print(json.dumps(dict(
+            path=path,
+            space=None if path else stage_space(job),
+            candidate=None if path else candidate(job),
+        )))
+    elif action == "digest":
+        print(json.dumps(stage_digest(Path(job["path"]), job["ranges"]).hex()))
     elif action == "send":
         send_stage(Path(job["path"]), job["ranges"])
     elif action == "receive":

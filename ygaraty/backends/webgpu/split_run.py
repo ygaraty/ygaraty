@@ -99,12 +99,27 @@ def source_index(reports, model):
         if any(
             row["name"].lower() in names
             and model["quant"] in row["quants"]
-            and row["size_bytes"] >= model["size"]
+            and (
+                row["quant_bytes"].get(model["quant"]) == model["size"]
+                if "quant_bytes" in row
+                else row["size_bytes"] >= model["size"]
+            )
             for row in report["cached"]
         ):
             return i
-    index = max(range(len(reports)), key=lambda i: reports[i]["free_bytes"])
-    if reports[index]["free_bytes"] < model["size"] + (256 << 20):
+
+    def capacity(i):
+        report = reports[i]
+        free = report["free_bytes"]
+        cache = report.get("cache_free_bytes", free)
+        # Keep space for metadata on the workspace volume.
+        reserve = 256 << 20
+        if report.get("shared_disk", True):
+            return min(cache, free) - reserve
+        return cache if free >= reserve else 0
+
+    index = max(range(len(reports)), key=capacity)
+    if capacity(index) < model["size"]:
         raise ValueError("No worker has space to fetch the source GGUF")
     return index
 
@@ -115,23 +130,40 @@ def budget(report, limit):
         raise ValueError(
             "GPU memory unavailable. Specify --memory-gb per worker."
         )
-    # Allow a conservative fraction of AMD host-visible memory for small APUs.
-    shared = 0
-    if gpu and gpu <= 4 and report["backend"] == "vulkan":
-        shared = report.get("shared_gib", 0) / 8
-        gpu += shared
     available = report.get("available_gib")
-    if gpu and available is not None:
-        # The planner already reserves 12% of the budget and 256 MiB scratch.
-        gpu = min(gpu, (available + shared) / 0.88)
+    small_apu = gpu and gpu <= 4 and report["backend"] == "vulkan"
+    shared = report.get("shared_gib", 0)
+    free = report.get("shared_free_gib")
+    ram = report.get("available_ram_gib")
+    if small_apu and shared > gpu and free is not None and ram is not None:
+        # agent/vulkan_device.cpp allocates from the largest coherent heap.
+        # Budget that heap alone. VRAM and GTT are not one contiguous pool.
+        gpu = min(free * 0.60, ram * 0.35)
+    else:
+        extra = shared / 8 if small_apu else 0
+        if free is not None:
+            extra = min(extra, free / 3)
+        if ram is not None:
+            extra = min(extra, ram / 4)
+        if gpu:
+            gpu += extra
+            if available is not None:
+                # The planner also reserves 12% and 256 MiB scratch.
+                gpu = min(gpu, (available + extra) / 0.88)
     if limit is not None:
         if limit < 1:
             raise ValueError("--memory-gb must be positive")
         gpu = limit if gpu is None else min(gpu, limit)
+    if not gpu:
+        raise ValueError("No GPU memory available. Free GPU memory and retry.")
     return int(gpu * (1 << 30))
 
 
-def placement(header, model, budgets):
+class PlacementError(ValueError):
+    """The layer layout is valid but current worker budgets are too small."""
+
+
+def placement(header, model, budgets, previous=None):
     from ygaraty.compiler.gguf_planner import (
         WorkerProfile,
         evaluate_stage,
@@ -159,9 +191,27 @@ def placement(header, model, budgets):
     workers = [WorkerProfile(value) for value in budgets]
     bounds = model["bounds"]
     if bounds is None:
+        # Keep cached stages on restart when they still fit current budgets.
+        if previous and len(previous) == len(workers):
+            candidate = [0]
+            for i, pair in enumerate(previous):
+                if not isinstance(pair, list) or len(pair) != 2:
+                    break
+                first, last = pair
+                if not all(type(value) is int for value in pair):
+                    break
+                if first != candidate[-1] or not first < last <= profile.num_layers:
+                    break
+                stage = evaluate_stage(profile, workers[i], i, first, last)
+                if not stage.fits_memory:
+                    break
+                candidate.append(last)
+            else:
+                if candidate[-1] == profile.num_layers:
+                    return candidate
         plan = plan_distributed_stages(profile, workers)
         if not plan.fits_all:
-            raise ValueError(
+            raise PlacementError(
                 "No layer split fits the current GPU budgets. Free GPU memory, "
                 "reduce --context or add another --remote."
             )
@@ -169,7 +219,7 @@ def placement(header, model, budgets):
     for i, worker in enumerate(workers):
         stage = evaluate_stage(profile, worker, i, bounds[i], bounds[i + 1])
         if not stage.fits_memory:
-            raise ValueError(
+            raise PlacementError(
                 f"Stage {chr(65 + i)} exceeds its GPU budget. Reduce context or adjust --splits."
             )
     return bounds
@@ -273,24 +323,37 @@ def prepare(profile, job, root):
     return data
 
 
+def preflight(profile, name, request, src):
+    check = query(profile, "preflight", request)
+    if check["path"]:
+        return check["path"]
+    candidate = check.get("candidate")
+    if candidate and candidate["digest"] == query(src, "digest", request):
+        return candidate["path"]
+    required, free = check["space"]
+    if required > free:
+        raise ValueError(
+            f"{name} needs {required / 2**30:.2f} GiB for its stage, "
+            f"{free / 2**30:.2f} GiB free. Free space or adjust --splits."
+        )
+
+
 def distribute(src, dst, job, progress):
-    cached = query(dst, "cached", job)
-    if cached:
-        progress("cached")
-        return cached
     total = sum(n for _, n in job["ranges"])
-    progress("transferring 0%")
+    progress(f"transferring 0% of {total / 2**30:.2f} GiB")
     with (
         peer(dst, "receive", job) as receiver,
         peer(src, "send", job) as sender,
     ):
         done = percent = 0
+        last = time.monotonic()
         for data in blocks(sender.stdout, total):
             receiver.stdin.write(data)
             done += len(data)
-            if done * 100 // total >= percent + 5:
+            if done * 100 // total >= percent + 5 or time.monotonic() - last >= 15:
                 percent = done * 100 // total
-                progress(f"transferring {percent}%")
+                last = time.monotonic()
+                progress(f"transferring {percent}% · {done >> 20}/{total >> 20} MiB")
         receiver.stdin.write(sender.stdout.read(32))
         receiver.stdin.close()
         response = receiver.stdout.readline(8192)
@@ -370,7 +433,12 @@ def start_split(argv, args):
         args,
         remote_job=dict(
             profiles=profiles,
+            restarting=bool(restart),
             budgets=budgets,
+            previous=(
+                json.loads(os.environ.pop("YGARATY_SPLIT_RANGES", "null"))
+                if restart else None
+            ),
             source=index,
             workspace=str(args.workspace),
         ),
@@ -488,9 +556,12 @@ def host(args, model, root, profiles, paths, progress, bundle):
         deadline = time.monotonic() + 300
         while coordinator.poll() is None:
             if requested():
+                progress.publish("reconnecting")
                 close_workers(children)
                 children = [None] * len(paths)
                 retries = [0] * len(paths)
+                retry_at = [0.0] * len(paths)
+                healthy_since = None
                 deadline = time.monotonic() + 180
                 for index in range(len(paths)):
                     progress.update(index, "reconnecting")
@@ -551,7 +622,12 @@ def host(args, model, root, profiles, paths, progress, bundle):
                 progress.update(i, worker["state"])
                 if worker["state"] != "ready":
                     break
-            ready = info["state"] == "ready" and all(children)
+            ready = (
+                info["state"] == "ready"
+                and len(workers) == len(children)
+                and all(children)
+                and all(worker["state"] == "ready" for worker in workers)
+            )
             if any(child is None for child in children) and any(retries):
                 progress.publish("reconnecting")
             else:
@@ -562,6 +638,8 @@ def host(args, model, root, profiles, paths, progress, bundle):
                 healthy_since = healthy_since or time.monotonic()
                 if time.monotonic() - healthy_since > 60:
                     retries = [0] * len(paths)
+                retry_at = [0.0] * len(paths)
+                healthy_since = None
                 deadline = time.monotonic() + 180
                 if args.open_chat and not opened:
                     opened = True
@@ -586,6 +664,20 @@ def host(args, model, root, profiles, paths, progress, bundle):
                 coordinator.wait()
 
 
+def resolve_bounds(header, model, job, limit):
+    budgets = job["budgets"]
+    try:
+        return placement(header, model, budgets, job.get("previous"))
+    except PlacementError:
+        if not job.get("restarting"):
+            raise
+    # SSH shutdown can return before the driver releases the prior allocations.
+    print("  Waiting for GPU memory · rechecking worker budgets", flush=True)
+    time.sleep(5)
+    budgets = [budget(remotes.probe(p), limit) for p in job["profiles"]]
+    return placement(header, model, budgets, job.get("previous"))
+
+
 def supervise(args, model, job):
     def stop(*_):
         raise SystemExit(0)
@@ -597,7 +689,7 @@ def supervise(args, model, job):
     progress = Progress(args, root)
     progress.update(src, "resolving weights")
     header = query(profiles[src], "describe", model)
-    bounds = placement(header, model, job["budgets"])
+    bounds = resolve_bounds(header, model, job, args.memory_gb)
     model.update(path=header["path"], bounds=bounds)
     for i, stage in enumerate(progress.state.stages):
         stage["layers"] = bounds[i : i + 2]
@@ -609,11 +701,12 @@ def supervise(args, model, job):
     with tempfile.TemporaryDirectory(dir=root) as folder:
         bundle = Path(folder)
         data = prepare(profiles[src], model, bundle)
-        paths = []
+        paths = [None] * len(profiles)
+        pending = {}
         for i, stage in enumerate(data["stages"]):
             if i == src:
                 progress.update(i, "weights available")
-                paths.append(header["path"])
+                paths[i] = header["path"]
                 continue
             progress.update(i, "checking cache")
             request = dict(
@@ -623,13 +716,17 @@ def supervise(args, model, job):
                 ),
                 ranges=ranges(header, *stage["layers"], model["size"]),
             )
-            paths.append(
-                distribute(
-                    profiles[src],
-                    profiles[i],
-                    request,
-                    lambda phase: progress.update(i, phase),
-                )
+            paths[i] = preflight(
+                profiles[i], args.remote[i], request, profiles[src]
+            )
+            if paths[i]:
+                progress.update(i, "cached")
+            else:
+                pending[i] = request
+        for i, request in pending.items():
+            paths[i] = distribute(
+                profiles[src], profiles[i], request,
+                lambda phase: progress.update(i, phase),
             )
         host(
             args,

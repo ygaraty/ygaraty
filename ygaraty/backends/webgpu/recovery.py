@@ -97,6 +97,9 @@ def restart(entry, live):
     env = os.environ.copy()
     if len(names) > 1:
         env["YGARATY_SPLIT_RESTART"] = entry["workspace"]
+        stages = daemon.current_session(entry).get("stages", [])
+        if len(stages) == len(names) and all(stage.get("layers") for stage in stages):
+            env["YGARATY_SPLIT_RANGES"] = json.dumps([stage["layers"] for stage in stages])
     if live:
         if not entry.get("identity"):
             raise ValueError(

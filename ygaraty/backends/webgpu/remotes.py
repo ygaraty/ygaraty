@@ -295,7 +295,7 @@ def run(args):
 
 
 def remote_resources(args, report, tag, compact):
-    """Report estimates only for the selected worker and matching registry quant."""
+    """Use complete worker weights or the selected registry default."""
     from . import catalog, model_registry
     from .storage import fresh_bundle_bytes
 
@@ -305,21 +305,32 @@ def remote_resources(args, report, tag, compact):
         return
     hf = record.hf
     quant = "IQ2_S" if compact else args.quant or hf.quant
-    if not hf.download_bytes or not quant or quant.upper() != (hf.quant or "").upper():
+    if not quant:
         return
-    cached = compact or any(
-        item["name"].lower() in (record.model_id.lower(), hf.repo.lower())
-        and quant.upper() in [q.upper() for q in item["quants"]]
-        for item in report.get("cached", [])
+    quant = quant.upper()
+    default = quant == (hf.quant or "").upper()
+    matches = [
+        item for item in report.get("cached", [])
+        if item["name"].lower() in (record.model_id.lower(), hf.repo.lower())
+    ]
+    measured = next((size for item in matches
+                     for q, size in item.get("quant_bytes", {}).items()
+                     if q.upper() == quant and size), None)
+    size = measured or (hf.download_bytes if default else None)
+    if not size:
+        return
+    cached = compact or measured or any(
+        "quant_bytes" not in item and quant in [q.upper() for q in item["quants"]]
+        for item in matches
     )
-    download = 0 if cached else hf.download_bytes
+    download = 0 if cached else size
     prepare = 0
     if record.family != "qwen4":
         if args.coordinator == "local":
             # Other native workers receive stage data from the local coordinator.
             return
         if tag not in report.get("prepared", []):
-            prepare = fresh_bundle_bytes(hf.download_bytes)
+            prepare = fresh_bundle_bytes(size)
     free = report["free_bytes"]
     cache_free = report.get("cache_free_bytes", free)
     shortage = (download + prepare > free if report.get("shared_disk", True)
@@ -332,7 +343,10 @@ def remote_resources(args, report, tag, compact):
               "Check the remote cache and available space.")
     if record.family != "qwen4":
         estimate = catalog.estimate(record, None, args.context, args.slots)
-        memory_hint(estimate["estimated_ram_bytes"], report.get("available_gib"))
+        required = estimate["estimated_ram_bytes"]
+        if measured and measured != hf.download_bytes:
+            required = measured + max(512 << 20, measured // 10) + (estimate["state_bytes"] or 0)
+        memory_hint(required, report.get("available_gib"))
 
 
 def memory_hint(required, available):
@@ -453,6 +467,7 @@ def start(argv, args):
             slots=args.slots,
             folder=args.checkpoint,
             registry_only=args.coordinator == "remote" or lightweight(args),
+            worker_cache=report.get("cached", []),
         )
         print(f"Selected {args.quant}")
     if args.coordinator == "local" and not lightweight(args):

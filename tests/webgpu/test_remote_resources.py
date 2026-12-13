@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 from ygaraty.backends.native.qwen4_native_host import NativeStageFFI
 from ygaraty.backends.native.qwen4_session import Session
-from ygaraty.backends.webgpu import remotes
+from ygaraty.backends.webgpu import catalog, remotes
 from ygaraty.backends.webgpu.terminal_chat import worker_line
 
 
@@ -42,6 +42,21 @@ class RemoteResourcesTests(unittest.TestCase):
         self.assertIn("exceeds free space", self.estimate(cached=cache))
         self.args.quant = "Q8_0"
         self.assertEqual(self.estimate(), "")
+
+    def test_auto_quant_prefers_complete_worker_weights_offline(self):
+        cache = [dict(name="unsloth/Qwen3.5-0.8B-GGUF", quants=["Q8_0", "Q4_K_M"],
+                      quant_bytes={"Q8_0": 2 << 30, "Q4_K_M": 512 << 20})]
+        def choose(limit):
+            return catalog.auto_quant(self.args.model, limit, offline=True,
+                                      registry_only=True, worker_cache=cache)
+
+        self.assertEqual(choose(4), "Q8_0")
+        self.assertEqual(choose(2), "Q4_K_M")
+        self.args.quant = "Q8_0"
+        text = self.estimate(cached=cache)
+        self.assertIn("0.00 GiB download", text)
+        self.assertIn("2.20 GiB preparation", text)
+        self.assertIn("may not fit", text)
 
     def test_explicit_worker_path_and_other_local_inputs(self):
         self.args.remote_model = "/weights/model.gguf"

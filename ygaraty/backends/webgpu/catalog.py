@@ -217,7 +217,7 @@ def calculate(args):
     return 0
 
 
-def auto_quant(model, memory_gb=None, *, offline=False, folder=None, context=None, slots=1, registry_only=False):
+def auto_quant(model, memory_gb=None, *, offline=False, folder=None, context=None, slots=1, registry_only=False, worker_cache=()):
     """Prefer a complete local quant, then an online candidate fitting RAM."""
     from pathlib import Path
     from .checkpoints import source
@@ -247,6 +247,20 @@ def auto_quant(model, memory_gb=None, *, offline=False, folder=None, context=Non
         raise unknown_model(model)
     state = estimate(record, ram, context, slots)["state_bytes"] if record and record.hf else 0
 
+    def fits(size):
+        required = size + max(512 << 20, size // 10) + (state or 0)
+        return not limit or required <= limit * 2**30
+
+    if registry_only and repo:
+        cached = [
+            (size, quant)
+            for item in worker_cache if item["name"].lower() == repo.lower()
+            for quant, size in item.get("quant_bytes", {}).items()
+            if size > 0 and fits(size)
+        ]
+        if cached:
+            return max(cached)[1]
+
     def choose(candidates, sizes):
         choices = []
         for label, first, paths in candidates:
@@ -254,8 +268,7 @@ def auto_quant(model, memory_gb=None, *, offline=False, folder=None, context=Non
             size = sum(sizes.get(p, 0) for p in paths)
             if not quant or not size:
                 continue
-            required = size + max(512 << 20, size // 10) + (state or 0)
-            if limit and required > limit * 2**30:
+            if not fits(size):
                 continue
             choices.append((size, quant))
         return max(choices)[1] if choices else None

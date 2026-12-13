@@ -86,6 +86,7 @@ def check():
                 if re.fullmatch("[a-f0-9]{20}", p.parent.name)]
     memory = None
     shared = 0
+    shared_free = None
     available = None
     if report["os"] == "Darwin" and report["arch"] == "arm64":
         memory = report["ram_gib"]
@@ -116,6 +117,14 @@ def check():
             gtt = device / "mem_info_gtt_total"
             if gtt.is_file():
                 shared = int(gtt.read_text()) / 2**30
+                used = device / "mem_info_gtt_used"
+                if used.is_file():
+                    shared_free = max(0, shared - int(used.read_text()) / 2**30)
+                if report.get("available_ram_gib") is None:
+                    for line in Path("/proc/meminfo").read_text().splitlines():
+                        if line.startswith("MemAvailable:"):
+                            report["available_ram_gib"] = int(line.split()[1]) / 2**20
+                            break
         elif shutil.which("nvidia-smi"):
             result = subprocess.run(
                 [
@@ -135,10 +144,18 @@ def check():
                 if values:
                     total, free = max(values)
                     memory, available = total / 1024, free / 1024
-    cached = [
-        {k: row[k] for k in ("name", "quants", "size_bytes")}
-        for row in models_cache.list_cached_models()
-    ]
+    cached = []
+    for row in models_cache.list_cached_models():
+        item = {k: row[k] for k in ("name", "quants", "size_bytes")}
+        # Folder sizes include other quants, sidecars and partial downloads.
+        if hasattr(source, "cached_layout") and "/" in row["name"]:
+            sizes = {}
+            for quant in row["quants"]:
+                layout = source.cached_layout(row["name"], quant)
+                if layout:
+                    sizes[quant] = sum(p.stat().st_size for p in layout.shards)
+            item["quant_bytes"] = sizes
+        cached.append(item)
     version = subprocess.check_output(
         [sys.executable, "-m", "ygaraty", "--version"], text=True
     ).strip()
@@ -200,6 +217,7 @@ def check():
                 gpu_gib=memory,
                 available_gib=available,
                 shared_gib=shared,
+                shared_free_gib=shared_free,
                 free_bytes=shutil.disk_usage(root).free,
                 cache_free_bytes=shutil.disk_usage(cache).free,
                 shared_disk=cache.stat().st_dev == root.stat().st_dev,

@@ -1,6 +1,6 @@
-"""Qwen3.5 WebGPU allocation estimates from prepared stage manifests.
+"""Qwen3.5 and Qwen3-MoE WebGPU allocation estimates from prepared stage manifests.
 
-Mirrors Stage.load in browser/qwen35_gpu.mjs, plus resident snapshots and
+Mirrors Stage.load in qwen35_gpu.mjs and kolibri_gpu.mjs, plus resident snapshots and
 20% + 256 MiB headroom. This is a planning estimate, not a measured peak.
 """
 
@@ -38,15 +38,17 @@ def estimate_memory(data, context=None, slots=1):
     for stage in data["stages"]:
         m, f = stage["manifest"], stage["fixture"]
         config = m.get("config", {})
-        if (
+        moe = config.get("family") == "qwen3moe"
+        types = {"full"} if moe else {"linear", "full"}
+        if (not moe and (
             config.get("family", "qwen35") != "qwen35"
             or config.get("layers", 32) % 4
-        ) or any(
-            layer.get("type") not in {"linear", "full"}
+        )) or any(
+            layer.get("type") not in types
             for layer in m["layers"]
         ):
             raise ValueError(
-                "Automatic memory estimation requires a Qwen3.5 bundle"
+                "Automatic memory estimation requires a Qwen3.5 bundle or Qwen3-MoE bundle"
             )
         if f.get("repack") or f.get("draft"):
             raise ValueError(
@@ -61,8 +63,12 @@ def estimate_memory(data, context=None, slots=1):
             )
         tokens = f["max_tokens"]
         hidden, intermediate = config["hidden"], config["intermediate"]
-        g = qwen_geometry(config)
-        scratch_width = max(hidden, g["attention"], g["value"])
+        if moe:
+            dim = config["head_dim"]
+            g = dict(heads=config["heads"], attention=config["heads"] * dim,
+                     kv=config["kv_heads"] * dim)
+        else:
+            g = qwen_geometry(config)
 
         def align(n):
             return max(16, (n + 15) // 16 * 16)
@@ -87,7 +93,7 @@ def estimate_memory(data, context=None, slots=1):
             weights += size(head["norm"])
             if not (head.get("shared_embedding") and m.get("embed")):
                 weights += sum(size(t) for t in head["chunks"])
-        recurrent = (
+        recurrent = 0 if moe else (
             len(linear)
             * slots
             * (
@@ -98,24 +104,36 @@ def estimate_memory(data, context=None, slots=1):
         state = recurrent + full * slots * 2 * align(
             capacity * g["kv"] * (2 if f["kv"] == "f16" else 4)
         )
-        # Stage.load's activation buffers, in order: ids, x, h, big, big2,
-        # mid, z, ab, k, kn, v, f1, f2.
-        widths = [
-            1,
-            hidden,
-            scratch_width,
-            max(g["conv"], 2 * g["attention"]),
-            g["conv"],
-            scratch_width,
-            g["value"],
-            gate_stride(g["linear_v"]),
-            g["kv"],
-            g["kv"],
-            g["kv"],
-            intermediate,
-            intermediate,
-        ]
+        if moe:
+            # Expert matrices stay resident. Only routed activations scale by K.
+            k = config["top_k"]
+            routed = k * config["expert_ffn"]
+            widths = (
+                [1] + [hidden] * 3 + [g["attention"]] * 3 + [g["kv"]] * 3
+                + [1, 1, config["experts"], k, k, 2 * routed, routed, k * hidden]
+            )
+        else:
+            scratch_width = max(hidden, g["attention"], g["value"])
+            # Stage.load's activation buffers, in order: ids, x, h, big, big2,
+            # mid, z, ab, k, kn, v, f1, f2.
+            widths = [
+                1,
+                hidden,
+                scratch_width,
+                max(g["conv"], 2 * g["attention"]),
+                g["conv"],
+                scratch_width,
+                g["value"],
+                gate_stride(g["linear_v"]),
+                g["kv"],
+                g["kv"],
+                g["kv"],
+                intermediate,
+                intermediate,
+            ]
         scratch = 128 + sum(align(tokens * width * 4) for width in widths)
+        if moe:
+            scratch += align(dim // 2 * 4)
         if full:
             splits = math.ceil(capacity / 512)
             scratch += align(tokens * splits * g["attention"] * 4) + align(

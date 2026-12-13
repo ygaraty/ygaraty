@@ -90,6 +90,28 @@ def bundle(workers=2, geometry=None, max_positions=4096):
 
 
 class MemoryTests(unittest.TestCase):
+    def test_qwen3moe_prepared_split(self):
+        data = bundle(2, dict(family="qwen3moe", layers=48, hidden=2048,
+                              heads=32, kv_heads=4, head_dim=128, experts=128,
+                              top_k=8, expert_ffn=768, intermediate=12288))
+        for stage in data["stages"]:
+            for layer in stage["manifest"]["layers"]:
+                layer["type"] = "full"
+                name = f"w{layer['index']}"
+                layer["tensors"] = {"ffn_up_exps.0": dict(file=name)}
+                data["files"][name]["length"] = 128 << 20
+        rows = []
+        report_memory(data, 2, context=512, reports_out=rows, verbose=False)
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertGreaterEqual(row["weights"], 24 * (128 << 20))
+            self.assertEqual(row["state"], 24 * 2 * 512 * 4 * 128 * 2)
+            self.assertEqual(row["snapshots"], 0)
+        data["stages"][0]["manifest"]["config"]["top_k"] = 4
+        reduced = estimate_memory(data, 512)[0]
+        self.assertEqual(rows[0]["weights"], reduced["weights"])
+        self.assertGreater(rows[0]["scratch"], reduced["scratch"])
+
     @unittest.skipUnless(
         shutil.which("node"), "Node required for browser allocation oracle"
     )

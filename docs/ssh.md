@@ -53,7 +53,17 @@ For a known model and quantization, the estimates account for cached weights,
 prepared workspaces and whether the download and workspace share a disk.
 An estimate can exceed the remaining download when there is a partial file.
 The transfer checks the selected files before downloading. Custom paths and
-unregistered quantizations may have no estimate.
+uncached non-default quantizations may have no estimate.
+
+For a named model hosted on the worker, `--quant auto` first considers
+complete quantizations in that worker’s repository cache. It chooses the
+largest one that fits the estimated budget before looking online. A worker
+that cannot report individual shard sizes may still need an online lookup.
+Use `--memory-gb` to cap the budget or `--quant Q4_K_M` to pin the format.
+
+```sh
+ygaraty run qwen3.5-0.8b --remote studio --quant auto
+```
 
 For lightweight Qwen4, check `ygaraty logs PORT` after the worker reads its
 model. The estimate uses the tensor sizes and requested context and slots.
@@ -121,6 +131,13 @@ A remote coordinator runs under the SSH lease and
 restarts with its worker. The private remote port can change while the local
 URL and workspace stay the same. Check status before retrying a prompt.
 
+For a split, `reconnect` rejoins workers in layer order. A full `restart`
+rechecks memory and retries a failed placement once after five seconds.
+It tries to reuse the previous automatic layer boundaries
+so cached stages remain useful. If the ranges no longer fit, automatic
+placement can choose new boundaries and transfer new stages. Explicit
+`--splits` remain fixed and fail if the new budgets are too small.
+
 After an unexpected exit, use the session ID or port to read the log and
 restart. Reconnecting an exited SSH session also starts it again. The failed
 list keeps the last failure per session ID until a successful relaunch.
@@ -180,7 +197,21 @@ Split runs support the single-file Q4_K_M weights for `qwen3.8-27b` and
 2,048-token context. The dry run is offline. At launch, Ygaraty probes the
 workers, reads the GGUF tensor layout and chooses contiguous ranges using
 the memory estimates. Small AMD GPUs can also use a fraction of shared
-memory. Close other GPU workloads if allocation fails.
+memory. On AMD Vulkan devices with up to 4 GiB of VRAM and a larger
+host-visible heap, the native allocator prefers the larger heap. When
+both readings are available the planner budgets up to 60% of free shared
+GPU memory, capped at 35% of available system RAM. It counts that heap
+once. The planner also reserves scratch space and headroom. Close competing
+GPU workloads if allocation fails.
+
+For Qwen3-Coder-30B, try a short context first. The planner includes all
+resident experts even though each token uses only a subset.
+
+```sh
+ygaraty run qwen3-coder-30b --remote first --remote second --context 512 --port 8894
+ygaraty status 8894
+ygaraty open 8894
+```
 
 Use `--splits` to choose the layer boundaries yourself. This example assigns
 layers 0–13 to the first worker and 14–63 to the second.
@@ -190,9 +221,15 @@ ygaraty run qwen3.8-27b --remote first --remote second --splits 0,14,64 --open-c
 ```
 
 Ygaraty prefers a worker with cached weights. If none has the model, it
-downloads one copy on the worker with the most free disk. Older worker
+downloads one copy on the worker with the most usable model-cache space,
+reserving room for metadata on the workspace volume. Ygaraty checks the
+free space for all missing stages before sending the first one. Follow
+large transfers with `ygaraty status PORT` to see MiB and percent. Older worker
 installations may need room for a second temporary copy during preparation.
-Workers with a matching full model use it directly. Otherwise only the
+Workers with a matching full model or exact cached stage use it directly.
+For a smaller assignment, a worker can also reuse a larger sparse stage
+when the SHA-256 digest of the required byte ranges matches the source.
+This reads both disks and avoids retransmitting the weights. Otherwise only the
 assigned tensors and GGUF header pass through the coordinator to a sparse
 file in `~/.cache/ygaraty/stages` on the receiving worker. The file’s
 logical size includes gaps. Use `ygaraty cache` on that machine to check

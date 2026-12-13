@@ -115,6 +115,60 @@ class SplitTests(unittest.TestCase):
             [p["destination"] for p in job["profiles"]], ["first", "second"]
         )
 
+    def test_source_checks_cache_volume_and_specific_quant(self):
+        model = split_run.validate(self.args())
+        full = dict(name=model["repo"], quants=[model["quant"]],
+                    size_bytes=2 * model["size"],
+                    quant_bytes={model["quant"]: 1})
+        small = dict(free_bytes=100 << 30, cached=[full], shared_disk=False,
+                     cache_free_bytes=1 << 30)
+        other = dict(free_bytes=1 << 30, cached=[], shared_disk=False,
+                     cache_free_bytes=25 << 30)
+        self.assertEqual(split_run.source_index([small, other], model), 1)
+        with self.assertRaisesRegex(ValueError, "No worker"):
+            split_run.source_index([small], model)
+        full["quant_bytes"][model["quant"]] = model["size"]
+        self.assertEqual(split_run.source_index([small, other], model), 0)
+
+    def test_free_shared_memory_and_host_limit(self):
+        report = dict(backend="vulkan", gpu_gib=3, shared_gib=16,
+                      shared_free_gib=12, available_ram_gib=24)
+        self.assertEqual(split_run.budget(report, None), int(7.2 * 2**30))
+        self.assertEqual(split_run.budget(report, 5), 5 << 30)
+        report["available_ram_gib"] = 4
+        self.assertEqual(split_run.budget(report, None), int(1.4 * 2**30))
+        report["shared_free_gib"] = 0
+        with self.assertRaisesRegex(ValueError, "No GPU memory"):
+            split_run.budget(report, None)
+        del report["shared_free_gib"]
+        self.assertEqual(split_run.budget(report, None), 4 << 30)
+
+    def test_restart_rechecks_transient_pressure_only_once(self):
+        job = dict(budgets=[1 << 30] * 2, restarting=True, profiles=["a", "b"])
+        report = dict(gpu_gib=12, backend="metal")
+        with (
+            patch.object(split_run.time, "sleep"),
+            patch.object(remotes, "probe", return_value=report) as probe,
+            patch.object(split_run, "placement", side_effect=[
+                split_run.PlacementError("busy"), [0, 17, 48],
+            ]) as plan,
+        ):
+            self.assertEqual(split_run.resolve_bounds({}, {}, job, 8), [0, 17, 48])
+            self.assertEqual(plan.call_args.args[2], [8 << 30] * 2)
+            self.assertEqual(probe.call_count, 2)
+            plan.side_effect = split_run.PlacementError("still busy")
+            with self.assertRaisesRegex(ValueError, "still busy"):
+                split_run.resolve_bounds({}, {}, job, 8)
+            self.assertEqual(probe.call_count, 4)
+
+    def test_stage_space_checked_before_transfer(self):
+        check = dict(path=None, space=[2 << 30, 1 << 30])
+        with patch.object(split_run, "query", return_value=check):
+            with self.assertRaisesRegex(ValueError, "second needs 2.00 GiB"):
+                split_run.preflight({}, "second", {}, {})
+            check["space"][1] = 3 << 30
+            self.assertIsNone(split_run.preflight({}, "second", {}, {}))
+
     def test_fit_and_manual_budget(self):
         header = {
             "config": {"layers": 8, "hidden": 64},
@@ -122,6 +176,13 @@ class SplitTests(unittest.TestCase):
         }
         model = dict(layers=8, context=128, bounds=None)
         bounds = split_run.placement(header, model, [1 << 30, 4 << 30])
+        previous = [[0, 5], [5, 8]]
+        self.assertEqual(
+            split_run.placement(header, model, [4 << 30] * 2, previous), [0, 5, 8]
+        )
+        self.assertEqual(
+            split_run.placement(header, model, [1 << 30, 4 << 30], previous), bounds
+        )
         self.assertLess(bounds[1], 4)
         self.assertEqual(bounds[::2], [0, 8])
         with self.assertRaisesRegex(ValueError, "GPU budget"):
@@ -181,12 +242,27 @@ class SplitTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), b"a\0\0de")
         self.assertNotEqual(split_peer.stage_path(dict(job, pins=["b"])), path)
         with (
-            patch.object(split_run, "query", return_value=str(path)),
+            patch.object(split_run, "query", return_value=dict(path=str(path))),
             patch.object(split_run, "peer", side_effect=AssertionError),
         ):
             self.assertEqual(
-                split_run.distribute({}, {}, job, Mock()), str(path)
+                split_run.preflight({}, "worker", job, {}), str(path)
             )
+
+    def test_smaller_stage_reuses_only_verified_ranges(self):
+        job = dict(model="example", pins=["a"], size=6, ranges=[(0, 2), (4, 1)])
+        folder = split_peer.stage_path(job).parent
+        folder.mkdir(parents=True)
+        path = folder / "larger.gguf"
+        path.write_bytes(b"abcdef")
+        match = split_peer.candidate(job)
+        self.assertEqual(match["digest"], hashlib.sha256(b"abe").hexdigest())
+        check = dict(path=None, space=[100, 0], candidate=match)
+        with patch.object(split_run, "query", side_effect=[check, match["digest"]]):
+            self.assertEqual(split_run.preflight({}, "first", job, {}), str(path))
+        with patch.object(split_run, "query", side_effect=[check, "different"]):
+            with self.assertRaisesRegex(ValueError, "first needs"):
+                split_run.preflight({}, "first", job, {})
 
     def test_early_status_has_per_worker_progress(self):
         args = self.args()

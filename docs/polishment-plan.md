@@ -56,8 +56,8 @@ ygaraty remote remove studio
   roles before starting. Forward loopback traffic over SSH.
 - Track ownership of processes and tunnels. Reconnect safely and stop only
   resources created for that session. Removing a profile keeps cached models.
-- Add automatic quantization selection, resumable transfer management and
-  cache cleanup previews.
+- Select a fitting cached quantization on the worker before querying the
+  registry. Support resumable downloads and cache cleanup previews.
 - Add model switching, comparisons, conversation branches, supported local
   attachments, Markdown and JSON export, and installable web chat.
 - Build a hardware calculator, test documented commands in CI and publish
@@ -71,7 +71,8 @@ See [split inference over SSH](ssh.md#split-a-model-across-ssh-workers).
   from GPU budgets and the actual GGUF layout, or accept explicit splits.
 - Keep the coordinator lightweight. Reuse an existing full model and send
   only missing stage weights to workers. Use FP32 between native stages.
-- Report preparation, transfer and readiness for each worker. Stop the
+- Check cache and stage volumes separately. Report preparation, transfer
+  progress in MiB and readiness for each worker. Stop the
   coordinator, owned workers and SSH forwards with one session selector.
 
 ## P4 · Reliability and recovery
@@ -82,6 +83,8 @@ See [split inference over SSH](ssh.md#split-a-model-across-ssh-workers).
   Wait for successful warmup before reporting readiness.
 - Recover from SSH loss with fresh remote ports and bounded retries.
   Support manual reconnect and restart with the original session settings.
+  Reuse automatic layer ranges on restart when they still fit. Check
+  matching byte ranges before reusing a larger cached stage.
 - Verify a real chat request before and after reconnect and restart.
   See [recovery procedures](ssh.md#recover-a-session).
 
@@ -124,10 +127,28 @@ See [split inference over SSH](ssh.md#split-a-model-across-ssh-workers).
 | Scope | Checks and remaining limits |
 | --- | --- |
 | P0–P1 | Installed the runtime wheel in a new environment. Downloaded Qwen3.5-0.8B into an empty cache, opened web chat and recorded a terminal reply on a warm relaunch. Tested loopback authentication boundaries. |
-| P2–P3 | Checked SSH profiles, placement, transfer and shutdown tests. The earlier live split covered Qwen3.8-27B. Qwen3-Coder-30B still needs a live split on hosts with sufficient memory. |
-| P4–P5 | Verified Qwen4 streaming after manual reconnect, a full restart and loss of the SSH tunnel. Checked status, worker diagnostics, logs and completion tests. |
+| P2–P3 | Checked worker cache sizes, disk placement, transfers and shutdown. Live splits covered Qwen3.8-27B and Qwen3-Coder-30B. The 30B run used a 512-token context. Automatic placement reused a verified subset of the cached 17-layer Vulkan stage, first for 15 layers and then for 14 on restart. Metal ran the remaining layers. |
+| P4–P5 | Verified Qwen4 streaming after manual reconnect, a full restart and loss of the SSH tunnel. The 30B split also streamed the expected reply before and after reconnect and restart. Checked status, worker diagnostics, logs and completion tests. |
 | P6–P7 | Compared local Qwen3.5-0.8B and remote Qwen4 in Chrome. Verified both streams, performance, exports, mobile layout and continuing with B. Single-worker Qwen4 kept its weights on the worker. |
 | P8 | Verified allocation reporting on a native Metal worker. The Vulkan counter passed a compile check. A hardware run on Vulkan remains unverified. |
 
 These checks cover the development branch. They do not establish throughput
 guarantees or support for other model layouts.
+
+## P9 · Split planning and recovery (proposed)
+
+- Add an optional live preview that shows per-worker layer ranges, memory
+  headroom, cache hits and transfer sizes. Keep the default dry run offline.
+- Explain failed placements with required and available memory per worker
+  and suggest a smaller context or a feasible split when one exists.
+- Resume interrupted stage transfers from verified chunks and show the
+  remaining bytes. Test SSH loss during transfer and during generation.
+
+## P10 · Web chat and hardware validation (proposed)
+
+- Show worker readiness, layer ranges and recovery progress in chat. Keep
+  interrupted prompts available for an explicit retry.
+- Verify Qwen4 allocation reporting on a physical Vulkan worker.
+- Test the 30B split at 2,048 and 8,192 tokens where memory permits.
+  Compare replies with a reference and record latency, throughput and peak
+  memory separately for cold and warm runs.

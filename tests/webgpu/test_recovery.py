@@ -100,6 +100,25 @@ class RecoveryTests(unittest.TestCase):
                 recovery.restart(self.row, True)
             stop.assert_not_called()
 
+    def test_split_restart_captures_ranges_before_unregister(self):
+        profiles = [dict(destination=name) for name in ("first", "second")]
+        state = self.root / "startup.json"
+        ranges = [[0, 17], [17, 48]]
+        state.write_text(json.dumps(dict(stages=[dict(layers=x) for x in ranges])))
+        self.row.update(remote="first,second", state_file=str(state),
+                        restart=recovery.recipe(self.argv, dict(profiles=profiles)))
+        with (
+            patch.object(remotes, "lookup", side_effect=profiles),
+            patch.object(remotes, "probe", return_value=dict(native=True)),
+            patch.object(daemon, "_stop_entry"),
+            patch.object(daemon, "unregister_session", side_effect=lambda _: state.unlink()),
+            patch.object(recovery.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run,
+        ):
+            recovery.restart(self.row, True)
+        env = run.call_args.kwargs["env"]
+        self.assertEqual(json.loads(env["YGARATY_SPLIT_RANGES"]), ranges)
+        self.assertEqual(env["YGARATY_SPLIT_RESTART"], str(self.root))
+
     def test_reconnect_request_is_consumed_once(self):
         state = self.root / "startup.json"
         self.row.update(remote="studio", state_file=str(state))
