@@ -335,6 +335,35 @@ for entry, bindings, push in (
         push_bytes=push,
     )
 
+for entry, threads, bindings, push in (
+    ("ink_embed_q8_0", 128, 4, 16),
+    ("ink_mix", 128, 3, 48),
+    ("ink_ctrl_down", 128, 4, 32),
+    ("ink_ctrl_mix", 128, 6, 32),
+    ("ink_rms_norm", 128, 3, 16),
+    ("ink_conv_step", 128, 5, 32),
+    ("ink_qkv_prep", 128, 7, 48),
+    ("ink_rel_table", 128, 4, 16),
+    ("ink_attention_tile", 32, 4, 32),
+    ("ink_attention_merge", 128, 2, 32),
+    ("ink_gate_mul", 128, 2, 16),
+    ("ink_router_topk", 128, 5, 32),
+    ("ink_fgu_iq4nl", 128, 4, 32),
+    ("ink_fgu_q8_0", 128, 4, 32),
+    ("ink_down_iq4nl", 128, 5, 32),
+    ("ink_down_q8_0", 128, 5, 32),
+    ("ink_stream_op", 128, 2, 16),
+    ("ink_softcap", 128, 1, 16),
+    ("ink_dense_gemv_iq4nl", 128, 3, 32),
+):
+    KERNEL_REGISTRY[entry] = KernelSpec(
+        entry, entry, "SHADER_" + entry, metal_threads=(threads, 1, 1),
+        vulkan_bindings=("storage",) * bindings,
+        metal_source=METAL_PACKED_DIR / "inkling2_decode.metal",
+        vulkan_source=VULKAN_QWEN35_SOURCE.parent / "inkling2_vulkan.comp",
+        push_bytes=push,
+    )
+
 KERNEL_REGISTRY["q35_prefill_q4k"] = KernelSpec(
     "q35_prefill_q4k", "q35_prefill_q4k", "SHADER_q35_prefill_q4k",
     metal_threads=(128, 1, 1), vulkan_bindings=("storage",) * 3,
@@ -377,6 +406,7 @@ for kind in ("IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0", "Q4_0", "BF16", "F32"):
         vulkan_source=VULKAN_QWEN35_SOURCE,
         push_bytes=32,
     )
+DENSE_GEMV["IQ4_NL"] = "ink_dense_gemv_iq4nl"
 
 
 def _file_sha256(path: Path) -> str:

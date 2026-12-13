@@ -108,15 +108,4 @@ def load():
 
 def worker_runtime(model, family=None):
     """Choose the same contributor runtime for local and managed SSH workers."""
-    if family is None and model:
-        from .checkpoints.source import parse_model_ref
-
-        ref = parse_model_ref(model)
-        records = load().models
-        record = records.get(ref.target.lower())
-        if ref.kind == "hf_repo":
-            record = next(
-                (r for r in records.values() if r.hf and r.hf.repo == ref.target), None
-            )
-        family = record.family if record else None
-    return "deno" if family == "inkling2" else "native"
+    return "native"
