@@ -125,7 +125,11 @@ class Bootstrap:
 
         args = self.serve_arguments()
         receipt = self.workspace / "bootstrap.json"
-        if self.workspace.exists():
+        if self.workspace.exists() and (
+            receipt.exists()
+            or not self.workspace.is_dir()
+            or not {p.name for p in self.workspace.iterdir()} <= {".lan"}
+        ):
             if not receipt.is_file() or receipt.stat().st_size > 16384:
                 raise ValueError(
                     "Workspace is incomplete or unrelated; "

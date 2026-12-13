@@ -88,7 +88,7 @@ def compile_session_image(recipe, *, backend="metal", projection_tile=None, tens
     for layer in manifest["layers"]:
         grouped_exps = {}
         for name, info in layer["tensors"].items():
-            if cfg.get("family") == "qwen3moe" and name.startswith(("ffn_gate_exps.", "ffn_up_exps.", "ffn_down_exps.")):
+            if cfg.get("family") in ("qwen3moe", "kolibri1", "bienenelfe1") and name.startswith(("ffn_gate_exps.", "ffn_up_exps.", "ffn_down_exps.")):
                 parts_tok = name.split(".")
                 if len(parts_tok) == 3 and parts_tok[1].isdigit() and parts_tok[2] == "weight":
                     grouped_exps.setdefault(parts_tok[0], []).append((int(parts_tok[1]), info))
@@ -102,8 +102,32 @@ def compile_session_image(recipe, *, backend="metal", projection_tile=None, tens
             experts = int(cfg["experts"])
             tensors[full_name]["shape"] = [experts, flat_rows // experts, cols]
 
+    is_bienenelfe = cfg.get("family") in ("kolibri1", "bienenelfe1")
     is_moe = cfg.get("family") == "qwen3moe"
-    if is_moe:
+    if is_bienenelfe:
+        from ygaraty.models.bienenelfe_tape import build_bienenelfe_tape
+        config = dict(
+            cfg,
+            family="bienenelfe1",
+            hc=1,
+            rope_base=float(cfg.get("rope_theta", cfg.get("rope_base", 2000.0))),
+            rotary=int(cfg.get("rotary", cfg.get("head_dim", 128))),
+            tied_embeddings=bool(head_info.get("shared_embedding", cfg.get("tied_embeddings", False))),
+            recurrent=[False] * total_layers,
+        )
+        model = dict(config=config, tensors=tensors)
+        capacity = fixture["max_positions"]
+        can_tensor = False
+        tile_width = None
+        tape = build_bienenelfe_tape(
+            model,
+            first,
+            last,
+            context=capacity,
+            fold_rms_norm=True,
+        )
+        v_drafts = 0
+    elif is_moe:
         from ygaraty.models.qwen import build_qwen3moe_tape
         config = dict(
             cfg,
