@@ -46,6 +46,11 @@ def main():
                     != hashlib.sha256(target.read_bytes()).digest()
                 ):
                     raise ValueError(f"Missing or stale wheel asset: {path}")
+        # CLI and registry tests check guide examples and research references.
+        for folder in ("docs", "research"):
+            (root / folder).mkdir()
+            for guide in (PUBLIC / folder).glob("*.md"):
+                shutil.copyfile(guide, root / folder / guide.name)
         shutil.copytree(PUBLIC / "tests", root / "tests")
         shutil.copytree(PUBLIC / "research/tests", root / "tests/research")
         script = """

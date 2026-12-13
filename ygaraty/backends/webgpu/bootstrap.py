@@ -125,10 +125,16 @@ class Bootstrap:
 
         args = self.serve_arguments()
         receipt = self.workspace / "bootstrap.json"
+        # LAN setup and background logging can both precede preparation.
         if self.workspace.exists() and (
-            receipt.exists()
-            or not self.workspace.is_dir()
-            or not {p.name for p in self.workspace.iterdir()} <= {".lan"}
+            not self.workspace.is_dir()
+            or any(
+                not (
+                    (item.name == ".lan" and item.is_dir())
+                    or (item.name == "ygaraty.log" and item.is_file())
+                )
+                for item in self.workspace.iterdir()
+            )
         ):
             if not receipt.is_file() or receipt.stat().st_size > 16384:
                 raise ValueError(
@@ -157,6 +163,10 @@ class Bootstrap:
                 )
             return args
         gguf = self.checkpoint / self.gguf_name
+        if gguf.is_file():
+            from .storage import check_space, preparation_bytes
+
+            check_space((self.workspace, preparation_bytes(gguf.stat().st_size, self.workspace)))
         config, tokenizer = checkpoint_metadata(
             self.checkpoint, self.metadata_repo, quiet=self.quiet
         )

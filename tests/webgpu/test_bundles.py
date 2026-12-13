@@ -115,6 +115,17 @@ class BundleTests(unittest.TestCase):
                 self.output
             )
 
+    def test_worker_bundle_keeps_only_metadata_on_coordinator(self):
+        with self.preparation():
+            result = BundleBuilder(self.checkpoint, context_tokens=1024).prepare(
+                self.output, worker_weights=True
+            )
+        data = json.loads(result.path.read_bytes())
+        self.assertEqual(data["storage"], {"backend": "worker"})
+        self.assertEqual(list((self.output / "pieces").iterdir()), [])
+        self.assertTrue(result.artifacts_pinned)
+        self.assertEqual(validate_bundle(result.path), result)
+
     def test_prepare_reload_and_verify_detached_copies(self):
         report = self.build()
         self.assertTrue(report.artifacts_pinned)

@@ -344,6 +344,10 @@ def fetch_bundle(
     data = json_object(raw)
     records = inventory(data)
     check_contribution_budget(data, contributors, memory_gb)
+    if weights:
+        from .storage import check_space
+
+        check_space((output, sum(size or 0 for size, _ in records.values())))
     if on_manifest:
         on_manifest(data)
     base = url.rsplit("/", 1)[0] + "/"

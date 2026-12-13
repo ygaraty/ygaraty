@@ -24,6 +24,11 @@ class BundleReport:
     artifacts_pinned: bool
 
 
+def worker_weights(data):
+    """Native workers verify their own local GGUF against pinned ranges."""
+    return data.get("storage") == {"backend": "worker"}
+
+
 def remote_base(data):
     """Return the public HTTPS weight base URL, or None for local weights.
 
@@ -32,7 +37,7 @@ def remote_base(data):
     """
     storage = data.get("storage", {})
     backend = storage.get("backend", "local")
-    if backend == "local":
+    if backend == "local" or worker_weights(data):
         return None
     if backend != "url":
         raise ValueError("Unsupported bundle storage backend")
@@ -73,7 +78,7 @@ def validate_bundle(path) -> BundleReport:
     """
     path = local_input(path, limit=16 << 20)
     data = read_json(path)
-    remote = remote_base(data) is not None
+    remote = worker_weights(data) or remote_base(data) is not None
     if not data.get("files"):
         raise ValueError("Bundle has no weight ranges")
     total = 0

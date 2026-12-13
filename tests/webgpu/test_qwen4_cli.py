@@ -30,6 +30,28 @@ class Qwen4StandardCliTests(unittest.TestCase):
         self.assertEqual(args.mtp_drafts, 2)
         self.assertIsNone(args.contributors)
 
+    def test_no_auth_allows_only_unshared_loopback(self):
+        from unittest.mock import patch
+        from ygaraty.backends.native import qwen4_launch
+
+        parser = launch.add_parser(argparse.ArgumentParser().add_subparsers())
+        with tempfile.TemporaryDirectory() as root:
+            checkpoint = Path(root) / "model.gguf"
+            checkpoint.touch()
+            flags = ["qwen4", "--workers", "1", "--no-auth", "--prepare-only", "--workspace", root]
+            with (
+                patch.object(qwen4_launch, "_resolve_qwen4_gguf", return_value=(checkpoint, None)),
+                patch.object(qwen4_launch, "load_session") as load,
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(qwen4_launch.run(parser.parse_args(flags)), 0)
+                self.assertTrue(load.call_args.kwargs["no_auth"])
+                for extra in (["--public"], ["--lan"], ["--public-url", "https://example.com"],
+                              ["--host", "0.0.0.0"]):
+                    with self.assertRaisesRegex(ValueError, "loopback"):
+                        qwen4_launch.run(parser.parse_args(flags + extra))
+                load.assert_called_once()
+
     def test_contribute_builds_native_qwen4_command(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

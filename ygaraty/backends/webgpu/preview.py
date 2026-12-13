@@ -71,7 +71,7 @@ def _weights(args, name):
         layout = source.discover_local_gguf(path, quant)
         return None, layout, layout.quant, 0
     record, repo, quant, layout = _identity(name, quant)
-    if qwen4 and _legacy_qwen4().is_file():
+    if qwen4 and (not quant or quant.upper() == "Q4_K_M") and _legacy_qwen4().is_file():
         layout = source.discover_local_gguf(_legacy_qwen4())
     if repo and not layout:
         layout = source.cached_layout(repo, quant)
@@ -128,6 +128,7 @@ def plan(args):
     name_for_workspace = name
     backend = detect_backend(getattr(args, "backend", "auto"))
     notes = []
+    qwen4 = False
     if args.bundle:
         per_worker, context, size = _bundle(args.bundle, context, args.slots)
         if workers is not None and workers != len(per_worker):
@@ -236,15 +237,26 @@ def plan(args):
                 else name
             )
     workspace = args.workspace or default_workspace(
-        name if serve else name_for_workspace, workers
+        name if serve else name_for_workspace,
+        workers,
+        prepare=not (
+            args.bundle or args.bundle_url or name_for_workspace == "qwen4"
+        ),
     )
     free = _available(source.hf_cache_root() if download != 0 else workspace)
-    if not (args.bundle or args.bundle_url) and origin != "local checkpoint":
-        notes.append(
-            "Storage excludes bundles, kernels and temporary files."
-        )
+    from .storage import preparation_bytes, check_space
+
+    extra = 0
+    if size and not (qwen4 or args.bundle or args.bundle_url):
+        extra = preparation_bytes(size, workspace)
+    required = download + extra if download is not None else None
     if download and download > free:
         notes.append("Insufficient free space for the weight download.")
+    else:
+        try:
+            check_space((source.hf_cache_root(), download), (workspace, extra))
+        except ValueError as error:
+            notes.append(str(error))
     if per_worker and ram and max(per_worker) > ram * 2**30:
         notes.append(
             "Estimated worker RAM exceeds this computer's physical RAM."
@@ -271,6 +283,7 @@ def plan(args):
         weights_bytes=size,
         download_bytes=download,
         free_disk_bytes=free,
+        additional_disk_bytes=required,
         workspace=str(workspace.resolve()),
         notes=notes,
     )
@@ -314,6 +327,7 @@ def preview(args):
     )
     unit = "" if "bundle" in data["source"] else " · GGUF only"
     print(f"  Download        {size(data['download_bytes'], 'GB')}{unit}")
+    print(f"  Extra disk      {size(data['additional_disk_bytes'])} estimated incl. preparation")
     print(f"  Free disk       {size(data['free_disk_bytes'])}")
     print(f"  Workspace       {data['workspace']}")
     for note in data["notes"]:

@@ -36,6 +36,11 @@ Every number below comes from a run, its log or its report. A dash (—) means
 
 Measured runs on the unified Native Metal & Vulkan `StageImageV2` Tape pipeline (`qwen35`, `qwen3moe`) and Native Metal/Vulkan Qwen4-35B-A3B MoE stages. Full per-prompt parity and `llama.cpp` comparisons live in [docs/model-review.md](docs/model-review.md), [docs/qwen4.md](docs/qwen4.md), and [research/qwen4-hybrid-moe-mtp-32k.md](research/qwen4-hybrid-moe-mtp-32k.md).
 
+The [managed SSH split check](research/qwen3-coder-ssh-recovery.md) also
+ran Qwen3-Coder-30B-A3B on two physical workers with a 512-token context.
+The same short streaming request returned the expected answer before and
+after reconnect and restart.
+
 ### Sparse MoE (~3B Active Parameters)
 
 | Model | Hardware | Workers, backend | Context | TTFT / Prefill | Decode (tok/s) | Check |

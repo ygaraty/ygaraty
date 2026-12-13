@@ -23,7 +23,11 @@ from urllib.parse import urlsplit
 
 import numpy as np
 
+from ..webgpu.browser_assets import CHAT_VENDOR, chat_origin
+
 CHAT_ASSETS = {
+    **CHAT_VENDOR,
+    "/sw.js": ("sw.js", "text/javascript"),
     "/chat": ("session_chat.html", "text/html"),
     "/public_chat.mjs": ("public_chat.mjs", "text/javascript"),
     "/session_stats_view.mjs": ("session_stats_view.mjs", "text/javascript"),
@@ -39,6 +43,10 @@ def model_identity(manifest):
     for name in manifest["paths"]:
         with open(name, "rb") as source:
             hashes.append(hashlib.file_digest(source, "sha256").hexdigest())
+    return manifest_identity(manifest, hashes)
+
+
+def manifest_identity(manifest, hashes):
     metadata = {k: v for k, v in manifest.items() if k != "paths"}
     metadata["shards"] = hashes
     return hashlib.sha256(
@@ -253,6 +261,7 @@ class Session:
         self.warmup_enabled = bool(warmup)
         self.warmed = not self.warmup_enabled
         self._warmup_started = False
+        self.warmup_failed = False
         self.available = set(range(max_chats))
         self.prefix_flights = {}
         self.warm_slots = {}  # Idle slot -> (conversation, prefill settings, consumed IDs), oldest first.
@@ -420,6 +429,16 @@ class Session:
                 for i, s in enumerate(self.slots)
             ],
         )
+        out["state"] = "ready" if self.warmed and all(w["ready"] for w in out["workers"]) else "unavailable"
+        for worker in out["workers"]:
+            worker["stage"] = chr(ord("A") + worker["slot"])
+            worker["state"] = "failed" if worker["failed"] else "ready" if worker["ready"] else "waiting"
+            caps = self.slots[worker["slot"]].capabilities or {}
+            budget = caps.get("memory_budget_bytes")
+            if type(budget) is int and 0 < budget < 2**53:
+                worker["memory_budget_bytes"] = budget
+            if caps.get("backend") in ("metal", "vulkan"):
+                worker["backend"] = caps["backend"]
         if self.distributed_plan is not None:
             out["plan"] = self.distributed_plan.to_dict()
         return out
@@ -453,7 +472,9 @@ class Session:
                 },
                 "workers": [
                     {"stage": chr(ord("A") + w["slot"]),
-                     "state": "ready" if w["ready"] else "waiting"}
+                     "state": w["state"],
+                     "gpu_peak_bytes": w["gpuPeakBytes"], "layers": w["layers"],
+                     "memory_budget_bytes": w.get("memory_budget_bytes"), "backend": w.get("backend")}
                     for w in workers
                 ],
             },
@@ -489,8 +510,9 @@ class Session:
                 with self.chat_lock:
                     self.warm_slots.clear()
             except Exception as err:
-                print(f"Qwen4 warmup warning: {err}", flush=True)
-            finally:
+                self.warmup_failed = True
+                print(f"Qwen4 warmup error: {err}", flush=True)
+            else:
                 self.warmed = True
 
         threading.Thread(target=_run, name="qwen4-warmup", daemon=True).start()
@@ -1079,6 +1101,23 @@ def handler(session):
             self.end_headers()
             self.wfile.write(body)
 
+        def chat_cors(self):
+            return not session.no_auth and chat_origin(
+                urlsplit(self.path).path, self.headers.get("Origin")
+            )
+
+        def end_headers(self):
+            if hasattr(self, "headers") and self.chat_cors():
+                self.send_header("Access-Control-Allow-Origin", self.headers["Origin"])
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST")
+            super().end_headers()
+
+        def do_OPTIONS(self):
+            self.send_response(204 if self.chat_cors() else 403)
+            self.end_headers()
+
         def do_GET(self):
             self.handle_request(False)
 
@@ -1133,7 +1172,7 @@ def handler(session):
                         200,
                         BROWSER_ROOT.joinpath(name).read_bytes(),
                         {
-                            "Content-Type": mime + "; charset=utf-8",
+                            "Content-Type": mime if mime.startswith("font/") else mime + "; charset=utf-8",
                             "Referrer-Policy": "no-referrer",
                             "X-Content-Type-Options": "nosniff",
                             "X-Frame-Options": "DENY",
@@ -1155,8 +1194,16 @@ def handler(session):
                 body = self.rfile.read(size)
                 if len(body) != size:
                     raise ValueError("Truncated body")
-                if path == "/v1/status" and not post:
+                if path == "/v1/local-sessions" and not post:
+                    from ..webgpu import daemon
+
+                    if session.no_auth:
+                        return self.send(403)
+                    result = daemon.local_sessions(self.headers.get("Host"), self.client_address[0])
+                elif path == "/v1/status" and not post:
                     result = session.status()
+                    details = session.chat_status()["details"]
+                    result.update({k: details[k] for k in ("stats", "slots", "context_tokens", "network")})
                 elif path == "/v1/session" and not post:
                     result = session.chat_status()
                 elif path == "/v1/models" and not post:
@@ -1272,6 +1319,29 @@ def add_parser(commands):
     return p
 
 
+def remote_inputs(metadata):
+    """Decode a trusted SSH snapshot without opening any worker paths."""
+    from ..webgpu.checkpoints.gguf_remote import Header
+    from ..webgpu.checkpoints.qwen4_tokenizer import TextTokenizer
+
+    try:
+        manifest = metadata["manifest"]
+        hashes = metadata["shards"]
+        vocab = metadata["vocab"]
+        if (metadata["version"] != 1
+                or set(manifest) != {"config", "tensors", "ngram"}
+                or manifest["config"]["layers"] != 40
+                or manifest["tensors"]["token_embd.weight"]["shape"][0] != 248320
+                or not isinstance(hashes, list) or not hashes
+                or any(len(h) != 64 or len(bytes.fromhex(h)) != 32 for h in hashes)
+                or not isinstance(vocab["tokenizer.ggml.tokens"], list)):
+            raise ValueError
+        tokenizer = TextTokenizer(Header(version=3, metadata=vocab))
+        return manifest, manifest_identity(manifest, hashes), tokenizer
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
+        raise ValueError("Invalid Qwen4 metadata from SSH worker") from error
+
+
 def load_session(
     gguf,
     workers,
@@ -1285,6 +1355,7 @@ def load_session(
     mtp_drafts=1,
     no_auth=False,
     auto_plan=False,
+    metadata=None,
 ):
     from ..webgpu.checkpoints.qwen4_gguf import Model
     from ..webgpu.checkpoints.qwen4_tokenizer import TextTokenizer
@@ -1293,9 +1364,15 @@ def load_session(
         raise ValueError(
             "Use distinct contributor and API keys of 32+ characters"
         )
-    with Model(gguf) as model:
-        manifest = model.manifest()
-    identity = model_identity(manifest)
+    if metadata is not None:
+        if gguf is not None or workers != 1:
+            raise ValueError("SSH metadata requires one remote Qwen4 worker")
+        manifest, identity, tokenizer = remote_inputs(metadata)
+    else:
+        with Model(gguf) as model:
+            manifest = model.manifest()
+        identity = model_identity(manifest)
+        tokenizer = TextTokenizer.from_gguf(gguf)
     if context is not None:
         if not isinstance(context, int) or not 1 <= context <= 131072:
             raise ValueError("Context must be between 1 and 131072")
@@ -1303,7 +1380,7 @@ def load_session(
     return Session(
         manifest,
         identity,
-        TextTokenizer.from_gguf(gguf),
+        tokenizer,
         workers,
         split,
         key,

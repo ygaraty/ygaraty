@@ -429,6 +429,69 @@ class LaunchTests(unittest.TestCase):
 
 
 class AnnouncementTests(unittest.IsolatedAsyncioTestCase):
+    async def test_single_run_has_one_summary_and_on_demand_links(self):
+        session = Mock()
+        session.snapshot.side_effect = [
+            SimpleNamespace(state=SessionState.UNAVAILABLE),
+            SimpleNamespace(state=SessionState.READY),
+        ]
+        args = SimpleNamespace(
+            compact_run=True, local_worker=True, open_chat=False,
+            model_id="test", context=4096, host="127.0.0.1", port=8765,
+            workspace=Path("test"), keys=Path("keys"),
+        )
+        output = io.StringIO()
+        with (
+            patch("ygaraty.backends.webgpu.launch.asyncio.sleep",
+                  side_effect=[None, None, asyncio.CancelledError()]),
+            patch("ygaraty.backends.webgpu.launch.connection_details",
+                  return_value=dict(chat="private", contribute="invite", api="api/v1")),
+            patch("ygaraty.backends.webgpu.launch.wants_chat", return_value=True),
+            patch("ygaraty.backends.webgpu.terminal_chat.terminal_chat") as chat,
+            patch("ygaraty.desktop.record_session"),
+            patch("subprocess.Popen") as popen,
+            patch.object(Path, "read_text", return_value="key"),
+            contextlib.redirect_stdout(output),
+        ):
+            popen.return_value.poll.return_value = None
+            with self.assertRaises(asyncio.CancelledError):
+                await announce(session, args)
+        text = output.getvalue()
+        self.assertEqual(len(text.splitlines()), 1)
+        self.assertIn("Ready in", text)
+        self.assertIn("4,096-token context", text)
+        self.assertIn("/links", text)
+        for hidden in ("Workers", "invite", "private", "api/v1"):
+            self.assertNotIn(hidden, text)
+        self.assertFalse(chat.call_args.kwargs["status_bar"])
+        self.assertIn("private", chat.call_args.kwargs["links"])
+
+    def test_only_local_run_uses_compact_progress(self):
+        from ygaraty.backends.progress import stage
+
+        def start(args):
+            stage("Workspace", "Checking bundle")
+            stage("Weights", "Downloading model", download=True)
+            return 0
+
+        for command, compact in (
+            (["run", "demo"], True),
+            (["run", "demo", "--workers", "2"], False),
+            (["run", "demo", "--lan"], False),
+            (["run", "demo", "--request-log"], False),
+            (["launch", "demo", "--workers", "1"], False),
+        ):
+            with (
+                self.subTest(command=command),
+                patch("ygaraty.backends.webgpu.launch._run", side_effect=start),
+                contextlib.redirect_stderr(io.StringIO()) as output,
+            ):
+                self.assertEqual(main(command), 0)
+                text = output.getvalue()
+                self.assertEqual("Loading demo" in text, compact)
+                self.assertEqual("Checking bundle" in text, not compact)
+                self.assertIn("Downloading model", text)
+
     async def test_wait_ready_and_contributor_loss_are_reported_once(self):
         session = Mock()
         states = [
@@ -450,6 +513,7 @@ class AnnouncementTests(unittest.IsolatedAsyncioTestCase):
 
         args = SimpleNamespace(
             public_url="https://ai.example.com",
+            show_invite=True,
             open_chat=False,
             model_id="model",
             keys=Path("keys"),

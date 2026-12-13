@@ -17,7 +17,7 @@ import uuid
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from .session_view import workers_text
+from .session_view import worker_status, workers_text
 
 HELP = """Type a message and press Enter. Commands:
   /new     start a new conversation (also /reset)
@@ -25,6 +25,7 @@ HELP = """Type a message and press Enter. Commands:
   /retry   resend the last failed or interrupted message
   /last    show detailed timing and token counts for the last answer
   /metrics toggle the summary after each answer
+  /links   show the private web chat link and API details
   /stats   show this session's tokens, speed and chats
   /net     show the links between workers (WebRTC or relay)
   /quit    stop the server (also /exit)
@@ -333,12 +334,18 @@ def stats_text(details):
 
 def worker_line(worker):
     """'Worker B: downloading 45%; coordinator connected; A: direct udp'."""
-    state = worker.get("state") or "?"
+    stage, state = worker_status(worker)
     if state == "downloading":
         state += f" {worker.get('percent', 0):.0f}%"
     elif state == "waiting":
         state = "waiting for someone to open the link"
-    text = f"Worker {worker.get('stage', '?')}: {state}"
+    text = f"Worker {stage}: {state}"
+    peak = worker.get("gpuPeakBytes") or worker.get("gpu_peak_bytes")
+    budget = worker.get("memory_budget_bytes")
+    if peak:
+        text += f" · {peak / 2**30:.2f} GiB peak GPU allocation"
+    elif budget:
+        text += f" · {budget / 2**30:.2f} GiB worker budget"
     if worker.get("coordinator") == "late":
         text += (
             "; coordinator late (last heard "
@@ -478,6 +485,7 @@ async def terminal_chat(
     opener=urlopen,
     status=None,
     status_bar=None,
+    links=None,
 ):
     """Prompt, send each line, stream the answer; keep one conversation.
 
@@ -503,7 +511,7 @@ async def terminal_chat(
             )
     try:
         return await _chat_loop(
-            base, key, read, write, opener, status, dim, messages, conversation
+            base, key, read, write, opener, status, dim, messages, conversation, links
         )
     finally:
         if keeper is not None:
@@ -584,21 +592,32 @@ async def _reply(base, key, pending, conversation, write, opener, interactive):
 
 
 async def _chat_loop(
-    base, key, read, write, opener, status, dim, messages, conversation
+    base, key, read, write, opener, status, dim, messages, conversation, links
 ):
+    started = time.monotonic()
+    replies = generated = 0
+
+    def exit_summary():
+        elapsed = int(time.monotonic() - started)
+        noun = "reply" if replies == 1 else "replies"
+        return f"{replies} {noun} · {generated:,} tokens · {elapsed // 60}m {elapsed % 60}s"
+
     retry = last = None
     metrics = True
     while True:
         try:
             line = await in_daemon_thread(read, "\n› " if dim else "> ")
         except EOFError:
-            write("\nTerminal chat closed; the server keeps running.")
+            write("\n" + exit_summary() + " · Terminal chat closed; the server keeps running.")
             return
         text = line.strip()
         if not text:
             continue
         if text in ("/help", "/?"):
             write(HELP)
+            continue
+        if text == "/links":
+            write(links or "Session links unavailable.")
             continue
         if text == "/metrics":
             metrics = not metrics
@@ -628,7 +647,7 @@ async def _chat_loop(
             write("New conversation.")
             continue
         if text in ("/quit", "/exit"):
-            write("Stopping the server…")
+            write(exit_summary() + " · Stopping the server…")
             return "quit"
         if text == "/stats":
             write(
@@ -660,6 +679,8 @@ async def _chat_loop(
             write("\nReply interrupted. Use /retry to try again.")
             continue
         answer, stats = result
+        replies += 1
+        generated += stats.get("tokens") or 0
         last, retry = stats, None
         messages = [*pending, {"role": "assistant", "content": answer}]
         if not metrics:

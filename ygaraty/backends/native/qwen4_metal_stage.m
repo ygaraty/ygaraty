@@ -1020,6 +1020,13 @@ int qwen4_metal_stage_commit_verify(void *handle, uint32_t accepted) {
     }
 }
 
+// Sample the worker's Metal allocations between tasks, including shared buffers.
+uint64_t qwen4_metal_stage_allocated_bytes(void *handle) {
+    if (!handle) return 0;
+    MetalStageCtx *ctx = (__bridge MetalStageCtx *)handle;
+    return ctx->device.currentAllocatedSize;
+}
+
 void qwen4_metal_stage_reset(void *handle) {
     if (!handle) return;
     @autoreleasepool {

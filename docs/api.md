@@ -6,11 +6,11 @@ After [installing Ygaraty](quickstart.md), launch a session:
 
 ```sh
 ygaraty launch --model qwen3.5-9b --num-workers 2 \
-  --workspace runs/api-session --public --open-chat
+  --workspace runs/api-session --public --show-invite --open-chat
 ```
 
-Launch prints the RAM required per worker, a contributor link, your private chat
-link and the OpenAI-compatible URL ending in `/v1`. Public sharing requires
+Launch opens the authenticated chat and prints the RAM per worker, a contributor
+invitation and the API URL ending in `/v1`. Public sharing requires
 `cloudflared` ([setup](advanced.md)); omit `--public` for local-only access.
 Open the contributor link yourself or share it with others, and wait for both
 workers to load their weights. Keep the server and contributors running.

@@ -1,0 +1,9 @@
+{
+  "name": "Ygaraty Chat", "short_name": "Ygaraty",
+  "start_url": "/chat", "scope": "/chat", "display": "standalone",
+  "background_color": "#faf6ec", "theme_color": "#211e1a",
+  "icons": [
+    {"src": "chat192.png", "sizes": "192x192", "type": "image/png"},
+    {"src": "chat512.png", "sizes": "512x512", "type": "image/png"}
+  ]
+}

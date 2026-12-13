@@ -11,6 +11,11 @@ You get a built-in web chat (with Markdown, code blocks, LaTeX math, and collaps
 3. **[Connect Your Apps](api.md)** — Use `ygaraty connect` to wire Ygaraty into `curl`, Python (`openai`), Cursor, Cline, or Continue.
 4. **[Share GPUs Across Devices](contributing-gpu.md)** — Pool multiple laptops over `--lan` or `--public`, or invite browser WebGPU contributors with one link.
 
+## Everyday use
+
+- [Manage chats, sessions and cached models](daily-use.md)
+- [Open a remote chat through SSH](ssh.md)
+
 ## Go Deeper
 
 - **Architecture:** [Compiler, Distributed Planner, Kernel Registry & Zero-Python Contributors](architecture.md)

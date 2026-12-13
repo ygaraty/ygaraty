@@ -96,6 +96,10 @@ def list_cached_models() -> list[dict]:
 
 
 def run_pull(args) -> int:
+    if getattr(args, "quant", None) == "auto":
+        from .catalog import auto_quant
+
+        args.quant = auto_quant(args.model)
     layout = source.resolve_model_source(args.model, quant=getattr(args, "quant", None))
     if layout is None:
         from .catalog import unknown_model
@@ -155,12 +159,91 @@ def run_rm(args) -> int:
             "(run 'ygaraty ls' to see cached models; HF_HOME entries are never deleted)"
         )
     for name, path in matches:
+        if getattr(args, "dry_run", False):
+            print(f"Would remove {name} · {_dir_size(path)/2**30:.2f} GiB · {path}")
+            continue
         shutil.rmtree(path)
         print(f"Removed {name} ({path})")
     return 0
 
 
+def cache_inventory():
+    """Count regular files once. Never follow links outside a cache."""
+    roots = _ygaraty_cache_roots() + [
+        ("native", Path.home() / ".cache/ygaraty/native"),
+        ("stages", Path.home() / ".cache/ygaraty/stages"),
+        ("workspace", Path(os.getenv("YGARATY_WORKSPACE_ROOT", "runs"))),
+    ]
+    seen = set()
+    for kind, root in roots:
+        if not root.is_dir():
+            continue
+        size = 0
+        partials, bundles = [], []
+        for parent, _, names in os.walk(root):
+            for name in names:
+                path = Path(parent) / name
+                try:
+                    if path.is_symlink() or not path.is_file():
+                        continue
+                    info = path.stat()
+                except OSError:
+                    continue
+                identity = (info.st_dev, info.st_ino)
+                if identity not in seen:
+                    seen.add(identity)
+                    size += info.st_blocks * 512 if kind == "stages" and hasattr(info, "st_blocks") else info.st_size
+                if name.endswith((".part", ".incomplete")):
+                    partials.append(str(path))
+                if name == "bundle.json":
+                    bundles.append(str(path))
+        yield dict(kind=kind, path=str(root), bytes=size,
+                   partials=sorted(partials), bundles=sorted(bundles))
+
+
+def run_cache(args):
+    if getattr(args, "resume", None):
+        part = args.resume.expanduser().resolve()
+        root = source.hf_cache_root().resolve()
+        if not part.is_relative_to(root) or not part.is_file() or not part.name.endswith(".gguf.part"):
+            raise ValueError("Choose a .gguf.part file in the Ygaraty HF cache")
+        folder, *names = part.relative_to(root).parts
+        repo = folder.replace("--", "/", 1)
+        if not names or not source.HF_REPO_RE.fullmatch(repo):
+            raise ValueError("Cannot determine the HF repository from this path")
+        target = part.with_suffix("")
+        if target.exists() or target.is_symlink():
+            raise ValueError("Destination already exists. Inspect the cache first.")
+        relative = "/".join(names).removesuffix(".part")
+        sizes, digests = {}, {}
+        files = source._list_hf_ggufs(repo, sizes=sizes, digests=digests)
+        if relative not in files or not sizes.get(relative):
+            raise ValueError("Cannot verify the remote GGUF size")
+        source._download_hf_file(
+            repo, relative, target, quiet=args.json,
+            expected_size=sizes[relative], expected_sha256=digests.get(relative),
+        )
+        print(json.dumps({"path": str(target)}) if args.json else f"Ready: {target}")
+        return 0
+    rows = list(cache_inventory())
+    total = sum(row["bytes"] for row in rows)
+    if args.json:
+        print(json.dumps(dict(total_bytes=total, locations=rows), indent=2))
+        return 0
+    print(f"Cache inventory · {total / 2**30:.2f} GiB")
+    for row in rows:
+        print(f"  {row['kind']:<16} {row['bytes'] / 2**30:>6.2f} GiB  {row['path']}")
+        for item in row["partials"]:
+            print(f"    Incomplete  {item}")
+        for item in row["bundles"]:
+            print(f"    Bundle      {item}")
+    return 0
+
+
 def add_parsers(commands):
+    cache = commands.add_parser("cache", help="Inspect cache and workspace disk usage")
+    cache.add_argument("--resume", metavar="PART", type=Path, help="Resume a Ygaraty GGUF .part download")
+    cache.add_argument("--json", action="store_true", help="Print the inventory as JSON")
     pull = commands.add_parser("pull", help="Download a Hugging Face GGUF model into the local cache")
     pull.add_argument("model", help="HF repo (org/repo[:QUANT]) or registry alias")
     pull.add_argument("--quant", help="Quantization selector (e.g. IQ2_S, Q4_K_M)")
@@ -169,4 +252,5 @@ def add_parsers(commands):
     ls.add_argument("--json", action="store_true", help="Output as JSON")
 
     rm = commands.add_parser("rm", help="Remove a model from Ygaraty's local cache")
+    rm.add_argument("--dry-run", action="store_true", help="Preview the exact cache directory and size without deleting")
     rm.add_argument("target", help="Model name or cache directory name from 'ygaraty ls'")

@@ -375,10 +375,11 @@ class CliAdditionTests(unittest.TestCase):
             keys = path / "fixture" / f"{stages}-workers" / "keys"
             contributor = (keys / "contributor.key").read_text().strip()
             text = out.getvalue()
-            self.assertIn(f"/#key={contributor}", text)
-            self.assertIn(
-                "Session page (private): http://127.0.0.1:8765/#owner=", text
-            )
+            self.assertNotIn(contributor, text)
+            self.assertNotIn((keys / "owner.key").read_text().strip(), text)
+            invite = keys / "contributor.url"
+            self.assertIn(f"/#key={contributor}", invite.read_text())
+            self.assertEqual(invite.stat().st_mode & 0o777, 0o600)
 
     def test_serve_rejects_a_worker_count_the_bundle_cannot_run(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -22,18 +22,19 @@ class Node {
   focus() {}
 }
 
-function browser({key = 'owner-key', state = 'unavailable', authorized = true, network = 'relay', stream} = {}) {
+function browser({hostname = 'ai.example.com', key = 'owner-key', state = 'unavailable', authorized = true, network = 'relay', stream} = {}) {
   const elements = Object.fromEntries(IDS.map(id => [id, new Node(id)]));
   elements.answer.append(elements.empty);
   elements.chat.requestSubmit = () => elements.chat.onsubmit({preventDefault() {}});
   const requests = [], timers = [], history = [], copied = [];
   const fixture = {state, authorized, network};
   let clock = 0;
-  runInNewContext(source, {
+  const helpers = runInNewContext(source + '\n;({attachment,transcript,privateLink,comparisonJSON,differences,chatTurns})', {
+    URL,
     document: {getElementById: id => elements[id], createElement: () => new Node(), execCommand: () => true},
     navigator: {clipboard: {writeText: async text => copied.push(text)}},
     performance: {now: () => (clock += 250)},
-    location: {hash: key ? '#key=' + encodeURIComponent(key) : '', origin: 'https://ai.example.com', pathname: '/chat', search: ''},
+    location: {hostname, hash: key ? '#key=' + encodeURIComponent(key) : '', origin: 'https://' + hostname, pathname: '/chat', search: ''},
     history: {replaceState: (...args) => history.push(args)},
     crypto: {randomUUID}, URLSearchParams, AbortController, AbortSignal, TextDecoder,
     setTimeout: callback => { timers.push(callback); return timers.length; },
@@ -41,7 +42,7 @@ function browser({key = 'owner-key', state = 'unavailable', authorized = true, n
     fetch: async (url, options) => {
       requests.push({url, options});
       if (!fixture.authorized) return new Response('{}', {status: 401});
-      if (url === '/v1/session') return Response.json({state: fixture.state, network: fixture.network});
+      if (url === '/v1/session') return Response.json({state: fixture.state, details: fixture.details, network: fixture.network});
       if (url === '/v1/models') return Response.json({data: [{id: 'test-model'}]});
       if (stream) return stream(options);
       return new Response('data: {"choices":[{"delta":{"content":"Hel"}}]}\n\ndata: {"choices":[{"delta":{"content":"lo"}}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}\n\ndata: [DONE]\n\n');
@@ -53,7 +54,7 @@ function browser({key = 'owner-key', state = 'unavailable', authorized = true, n
     stats: row.children[1]?.textContent,
     error: row.classList.contains('error'),
   }));
-  return {elements, requests, timers, history, fixture, copied, thread};
+  return {elements, requests, timers, history, fixture, copied, thread, helpers};
 }
 
 test('private link supplies key, removes fragment, waits then enables chat', async () => {
@@ -131,6 +132,7 @@ test('failed replies are marked and left out of the history', async () => {
   b.elements.message.value = 'Hi';
   await b.elements.chat.onsubmit({preventDefault() {}});
   const [, reply] = b.thread();
+  assert.equal(b.elements.message.value, 'Hi');
   assert.equal(reply.text, 'Par');
   assert.ok(reply.error);
   assert.match(reply.stats, /Response interrupted · not kept/);
@@ -203,8 +205,8 @@ test('collapsible <think> blocks render closed, streaming-open, and strip empty 
   };
   dom.answer = new Node('answer');
   dom.answer.addEventListener = () => {};
-  const [closed, streaming, empty] = runInNewContext(
-    source + '\n;[renderRich("<think>step 1\\nstep 2</think>\\n\\nFinal answer."), renderRich("<think>still working"), renderRich("<think>\\n\\n</think>\\n\\nHello!")]',
+  const [closed, streaming, empty, timed, code] = runInNewContext(
+    source + '\n;[renderRich("<think>step 1\\nstep 2</think>\\n\\nFinal answer."), renderRich("<think>still working"), renderRich("<think>\\n\\n</think>\\n\\nHello!"), renderRich("<think>work</think>", 1.25), highlight("return 42 <script>", "py")]',
     ctx,
   );
   assert.match(closed, /<details class="think-block"><summary>Thought<\/summary>/);
@@ -213,4 +215,106 @@ test('collapsible <think> blocks render closed, streaming-open, and strip empty 
   assert.match(streaming, /<details class="think-block" open><summary>Thinking…<\/summary>/);
   assert.doesNotMatch(empty, /think-block/);
   assert.match(empty, /Hello!/);
+  assert.match(timed, /Thought · 1.3 s/);
+  assert.match(code, /class="syn-key">return/);
+  assert.match(code, /class="syn-value">42/);
+  assert.doesNotMatch(code, /<script>/);
+});
+
+test('loopback trusts server auth policy and reports warmup and recovery', async () => {
+  const b = browser({hostname: 'localhost', key: '', state: 'ready'});
+  await settle();
+  assert.equal(b.elements.send.disabled, false);
+  assert.ok(b.requests.every(r => !r.options.headers.Authorization));
+  b.fixture.state = 'unavailable';
+  b.fixture.details = {warmed: false, workers: [{state: 'ready'}]};
+  await b.timers.at(-1)();
+  assert.match(b.elements.status.textContent, /Warming/);
+  b.fixture.details = {};
+  await b.timers.at(-1)();
+  assert.match(b.elements.status.textContent, /disconnected/);
+  b.fixture.state = 'ready';
+  await b.timers.at(-1)();
+  assert.equal(b.elements.status.textContent, 'Ready');
+  const denied = browser({hostname: '127.0.0.1', key: '', authorized: false});
+  await settle();
+  assert.equal(denied.elements.send.disabled, true);
+});
+
+test('retry resends one failed turn and keeps a newer draft', async () => {
+  const b = browser({state: 'ready', stream: () => new Response('', {status: 409})});
+  await settle();
+  b.elements.message.value = 'hello';
+  await b.elements.chat.onsubmit({preventDefault() {}});
+  b.elements.message.value = 'draft';
+  await b.elements.answer.children[1].children.at(-1).onclick();
+  assert.equal(b.elements.message.value, 'draft');
+  assert.equal(b.requests.filter(r => r.url === '/v1/chat/completions').length, 2);
+  assert.equal(b.thread().length, 2);
+});
+
+test('model links stay local and exports contain only visible turns', () => {
+  const {helpers} = browser({hostname:'localhost'});
+  assert.equal(helpers.privateLink('http://127.0.0.1:8000/chat#key=abc').key, 'abc');
+  for (const link of ['http://localhost.evil/chat#key=abc', 'http://user@localhost/chat#key=abc', 'http://localhost/chat']) {
+    assert.throws(() => helpers.privateLink(link));
+  }
+  const turns = [{role:'assistant',content:'hi',key:'secret'}];
+  assert.equal(helpers.transcript(turns, 'markdown'), '## assistant\n\nhi');
+  assert.deepEqual(JSON.parse(helpers.transcript(turns,'json')), [{role:'assistant',content:'hi'}]);
+});
+
+test('attachments require small UTF-8 text files', async () => {
+  const {helpers} = browser();
+  const file = {name:'test.md', size:2, arrayBuffer:async()=>Buffer.from('hi')};
+  assert.equal(await helpers.attachment(file), '[test.md]\nhi\n');
+  await assert.rejects(helpers.attachment({...file, size:32769}));
+  await assert.rejects(helpers.attachment({...file, name:'test.exe'}));
+  await assert.rejects(helpers.attachment({...file, arrayBuffer:async()=>Buffer.from([0])}));
+});
+
+test('comparison aligns fenced and raw JSON without rounding numbers or changing strings', () => {
+  const {comparisonJSON} = browser().helpers;
+  const raw = '{"id":9007199254740993,"text":"[ 1,2 ]","rejected":[2,3]}';
+  const formatted = comparisonJSON(raw);
+  assert.equal(comparisonJSON('```json\n' + raw + '\n```'), formatted);
+  assert.match(formatted, /9007199254740993/);
+  assert.ok(formatted.includes('"[ 1,2 ]"'));
+  assert.ok(formatted.includes('"rejected": [2, 3]'));
+  assert.equal(comparisonJSON('{"bad":}'), null);
+  assert.equal(comparisonJSON('Here is some prose'), null);
+});
+
+test('differences skip common tokens and bound large comparisons', () => {
+  const {differences} = browser().helpers;
+  const [a, b] = differences(['balance','0','rejected','2'], ['balance','1','rejected']);
+  assert.deepEqual([...a], [1,3]);
+  assert.deepEqual([...b], [1]);
+  assert.equal(differences(Array(1000), Array(1000)), null);
+});
+
+test('only the selected reply enters follow-up requests', () => {
+  const {chatTurns} = browser().helpers;
+  const turn = {role:'assistant', content:'B', comparison:{alternate:'A', chosen:1, names:['one','two']}};
+  assert.equal(JSON.stringify(chatTurns([turn])), '[{"role":"assistant","content":"B"}]');
+});
+
+test('both replies export in model order while only the chosen answer continues', () => {
+  const {helpers} = browser();
+  for (const chosen of [0, 1]) {
+    const answers = ['first', 'second'];
+    const turns = [{role:'assistant', content:answers[chosen], comparison:{
+      names:['large','small'], stats:['slow','fast'], chosen,
+      alternate:answers[1-chosen], key:'secret'
+    }}];
+    const json = helpers.transcript(turns, 'json');
+    const markdown = helpers.transcript(turns, 'markdown');
+    assert.doesNotMatch(json + markdown, /secret/);
+    const [row] = JSON.parse(json);
+    assert.equal(row.comparison.selected, chosen ? 'B' : 'A');
+    assert.deepEqual(row.comparison.answers.map(a => a.content), answers);
+    assert.match(markdown, /A · large.*slow.*first.*B · small.*fast.*second/s);
+    assert.deepEqual(JSON.parse(JSON.stringify(helpers.chatTurns(turns))),
+      [{role:'assistant', content:answers[chosen]}]);
+  }
 });

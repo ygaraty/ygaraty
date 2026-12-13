@@ -626,6 +626,10 @@ class SessionProtocol:
             if self.state != "waiting":
                 return decline("Session is not accepting contributors")
             eligible = None
+            if getattr(self, "worker_weights", False):
+                caps = body.get("capabilities")
+                if not isinstance(caps, dict) or not caps.get("native_tape"):
+                    return decline("This session requires native workers with local GGUF weights")
             if "capabilities" not in body and any(
                     stage["fixture"].get("metal_tape_only") for stage in self.stages):
                 return decline("This context window requires one native Metal Tape contributor")

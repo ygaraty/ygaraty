@@ -43,8 +43,11 @@ does not contact Hugging Face, write a workspace, generate keys, compile
 kernels or start processes, even with `--bg` or `--save-config`.
 
 A complete local cache hit needs zero additional GGUF bytes. Otherwise
-the download estimate uses the full registered weight size. It excludes
-tokenizers, prepared bundles, build artifacts and temporary files.
+the download estimate uses the full registered weight size. **Extra disk**
+also includes a new prepared bundle where needed, plus an allowance of
+10% of its weight size or 128 MiB, whichever is larger, for temporary
+files and metadata. Disk use can vary. When the source reports sizes,
+startup checks remaining downloads and preparation on each filesystem.
 Unknown sizes appear as `unknown` or JSON `null`. Free space refers to
 the weights cache for downloads and to the workspace for local weights.
 
@@ -80,21 +83,33 @@ ygaraty completion fish | source
 ```
 
 Try Tab after `ygaraty run s5`, `ygaraty launch --wo` or `ygaraty logs `.
-Session suggestions use live background session IDs. Completion reads local
-state without pruning sessions or printing chat links and credentials.
+Try `ygaraty doctor --remote ` for saved profiles. Completion suggests live
+session IDs and ports. Logs, restart and reconnect can also suggest failed
+session IDs. Completion reads local state without pruning sessions or
+printing chat links and credentials.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `ygaraty doctor` | Check hardware and recommended settings. |
+| `ygaraty doctor [--remote NAME]` | Check local or remote hardware and recommended settings. |
 | `ygaraty completion SHELL` | Generate a Bash, Zsh or Fish completion script. |
 | `ygaraty run [MODEL]` | Start local chat and the API. Add `--bg` for a background session. |
 | `ygaraty pull MODEL` | Download GGUF weights to the cache. |
+| `ygaraty run qwen4-35b-a3b --remote NAME` | [Serve chat locally with Qwen4 weights on the worker](ssh.md#lightweight-qwen4-coordinator). |
+| `ygaraty run MODEL --remote FIRST --remote SECOND` | [Split a model across SSH workers](ssh.md#split-a-model-across-ssh-workers) with a local coordinator. |
+| `ygaraty remote update NAME [--ref REF] [--dry-run]` | Update an installer-managed SSH worker from the public repository. |
+| `ygaraty remote add/list/check/remove` | [Manage SSH profiles](ssh.md) for one or more remote workers. |
+| `ygaraty models fit` | Estimate RAM and cold-cache disk requirements. |
+| `ygaraty cache [--resume PART] [--json]` | Inspect cache and workspace sizes, partial transfers and prepared bundles. |
 | `ygaraty ls` | List cached models. |
-| `ygaraty rm TARGET` | Remove a model from Ygaraty’s cache. |
-| `ygaraty ps` | List background sessions and their IDs. |
-| `ygaraty open [TARGET]` | Open a background session’s web chat. |
+| `ygaraty rm TARGET [--dry-run]` | Remove a model from Ygaraty’s cache. |
+| `ygaraty ps` | List background sessions, state and IDs. A starting session may still be downloading weights. |
+| `ygaraty ps --watch` | Refresh every two seconds. With `--json`, print one JSON array per line. |
+| `ygaraty ps --failed` | List unexpected exits and log paths. Use `ygaraty logs TARGET` after a crash. |
+| `ygaraty restart TARGET` | Repeat a managed launch by ID or port. Use `--all` for running sessions only. |
+| `ygaraty reconnect TARGET` | Ask a managed SSH session to rebuild its connections. A failed session relaunches. |
+| `ygaraty open [TARGET] [--copy \| --with TARGET]` | Open web chat, copy its private link or authorize a second trusted loopback session in the same tab. Authenticated links include the owner key. |
 | `ygaraty logs [TARGET]` | Read background logs. Add `--follow` to stream them. |
 | `ygaraty stop [TARGET]` | Stop a background session by ID, port or PID. |
 | `ygaraty connect [TARGET]` | Print API client examples for a session. |
@@ -123,7 +138,7 @@ session page and API. They differ in what they do around it.
 `launch` is for a person at a terminal. It prepares the model (from a supported
 model name, a public bundle, a local bundle or a checkpoint), creates keys,
 can share the links on your network (`--lan`) or the internet (`--public`,
-through a Cloudflare tunnel), shows the link to share and one live row per
+through a Cloudflare tunnel), shows the invitation file and one live row per
 worker while they load, and then opens a chat prompt with a status line pinned
 to the top of the terminal. Press Ctrl-C at the prompt to stop the server.
 
@@ -146,11 +161,11 @@ own HTTPS proxy and pass that address as `--public-url`.
 Options with the same name mean the same thing in both: `--model`,
 `--num-workers`, `--workspace`, `--context`, `--memory-gb`, `--slots`,
 `--host`, `--port`, `--route`, `--turn-host`, `--turn-secret-file`,
-`--public-url`, `--open-status`, `--config` and `--save-config`.
+`--public-url`, `--show-invite`, `--open-status`, `--config` and `--save-config`.
 
 ```sh
 # A person trying a model with two GPUs on the same network:
-ygaraty launch --model s5-nano --num-workers 2 --lan
+ygaraty launch --model s5-nano --num-workers 2 --lan --show-invite
 
 # The same model as a service, behind your own HTTPS proxy:
 ygaraty serve --model s5-nano --num-workers 2 --host 127.0.0.1 --port 8765 \
@@ -194,14 +209,20 @@ name apps use in API requests.
 
 ## Startup and terminal chat
 
-Startup reports weight resolution, downloads or cache reuse, preparation
-and worker readiness. In a terminal, downloads show speed and, when size
+A local `ygaraty run` shows the model name, readiness time and context
+size before the chat prompt. Use `/links` for connection details or
+`--request-log` for detailed startup and request logs. With terminal chat
+disabled, the server prints the links automatically. Shared sessions,
+multiple workers and `launch` keep the detailed worker display.
+
+In a terminal, downloads show speed and, when size
 is known, percentage and estimated time remaining. Redirected logs use
 plain lines. The first ready time includes preparation and worker startup.
 
 | Input | Effect |
 | --- | --- |
 | `/help` | List commands. |
+| `/links` | Show the private web chat link and API connection details. |
 | `/new` or `/reset` | Start a new conversation. |
 | `/undo` | Remove the last exchange from the history sent with the next message. |
 | `/retry` | Resend a failed or interrupted message. |
@@ -222,25 +243,37 @@ Every server has a session page at `/`. It shows:
 - how workers are linked: the relay, or WebRTC direct or through TURN;
 - statistics: tokens, speed, time to first token, chats and answers.
 
-It needs a key by default. The links `launch` and `serve` print carry one: the
-contributor link (`/#key=…`) and the session page link (`/#owner=…`, which also
-shows the contributor link to copy). Start with `--open-status` to show the
+It needs a key by default. The coordinator saves the private contributor
+invitation in `keys/contributor.url` inside the workspace. Add `--show-invite`
+to print it in the foreground. Use `--open-chat` for authenticated browser
+access or `ygaraty open` for a background session. Start with `--open-status` to show the
 status to anyone, without a key. It never shows keys or addresses.
 
-The web chat and the terminal chat show a one-line summary. To check a
+Enable **Performance details** in web chat settings for a one-line summary. To check a
 running server from a terminal:
 
 ```sh
-ygaraty status                                   # http://127.0.0.1:8765
+ygaraty status                                   # discover a background session
+ygaraty status 8765                              # choose a registered port
 ygaraty status --workspace runs/s5-nano/2-workers
 ygaraty status https://ai.example.com --key-file owner.key --json
 ygaraty status https://192.168.1.20:8765 --workspace W --insecure   # --lan
 ```
 
 `status` takes the key from `--key`, `--key-file`, `--workspace` or
-`YGARATY_KEY`.
+`YGARATY_KEY`. With no arguments it discovers a registered background
+session and reads its workspace key when needed. With no registered
+sessions it tries `http://127.0.0.1:8765`. For multiple sessions, specify
+a port, PID or ID in scripts. Interactive terminals offer a numbered menu.
 
 ## Save settings and restart
+
+If the default workspace contains a legacy remote bundle, Ygaraty keeps
+that session and its keys intact. Local GGUF preparation uses a sibling
+directory such as `runs/qwen3.5-0.8b/1-workers-gguf` with its own keys.
+Use `--dry-run` to see the selected path. An explicit `--workspace` always
+selects the directory you specify.
+
 
 `--save-config` writes the command's settings to `WORKSPACE/ygaraty.toml`.
 Afterwards the same session starts with:
@@ -290,7 +323,7 @@ For `ygaraty model prepare`, the equivalent reply option is `--generate`.
 | 2 | Invalid command line (unknown option, missing value) |
 | 3 | `status` only: the server answers but the session is not ready |
 
-`models`, `models list`, `models info`, `status`, `doctor`, `bench`, `ls`,
+`models`, `models list`, `models info`, `status`, `doctor`, `bench`, `cache`, `ls`,
 `ps`, `launch --prepare-only` and previews with `--dry-run` accept `--json`. The `model` subcommands
 always print JSON results. With `--json`, runtime errors are printed as `{"error": "..."}` on standard output
 as well as on standard error, and progress lines go to standard error.
@@ -299,3 +332,26 @@ as well as on standard error, and progress lines go to standard error.
 `ygaraty bootstrap` is deprecated: use `ygaraty launch --checkpoint DIR
 --model NAME --num-workers N`, with `--prepare-only` to prepare without
 starting.
+
+## Plan hardware and manage transfers
+
+```sh
+ygaraty models fit --ram 16 --disk 20 --context 8192 --slots 1
+ygaraty run qwen3.5-0.8b --quant auto --dry-run
+ygaraty cache
+ygaraty rm qwen3.5-0.8b --dry-run
+```
+
+Enter RAM and free disk in GiB. The calculator estimates a single worker
+with a cold cache. Context and simultaneous slots affect state memory.
+Treat tight fits cautiously, especially on shared-memory GPUs.
+
+`--quant auto` prefers complete local GGUF sets, then considers repository
+file sizes. Specify `--memory-gb` to override the memory budget. Offline
+previews can fall back to registry defaults, so the final selection may
+differ. An explicit remote model path already selects its weights.
+
+Retry a pull to resume transfers or use `ygaraty cache --resume PATH` for
+a .gguf.part file in the Ygaraty Hugging Face cache on the main revision.
+Use the exact path from the cache listing. Preview removal with the name
+or path from `ygaraty ls`. Omitting `--dry-run` deletes matching entries.

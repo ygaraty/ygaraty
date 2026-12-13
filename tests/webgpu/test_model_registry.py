@@ -3,6 +3,7 @@
 import tomllib
 import unittest
 from importlib.resources import files
+from pathlib import Path
 
 from ygaraty.backends.webgpu import model_registry
 from ygaraty.backends.webgpu.bootstrap import PROFILES
@@ -19,6 +20,12 @@ class ModelRegistryTests(unittest.TestCase):
         self.assertEqual(set(PROFILES), set(registry.models))
         self.assertTrue(all(record.hf for record in model_registry.load().models.values()))
         self.assertEqual(model_registry.load().models["s5-nano"].hf.repo, "maritaca-ai/S5-nano-GGUF")
+
+    def test_evidence_paths_resolve(self):
+        root = Path(__file__).resolve().parents[2]
+        for record in model_registry.load().models.values():
+            with self.subTest(model=record.model_id):
+                self.assertTrue((root / record.evidence).is_file(), record.evidence)
 
     def test_unknown_or_missing_keys_are_rejected(self):
         data = raw()

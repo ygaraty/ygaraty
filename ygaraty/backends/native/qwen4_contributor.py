@@ -149,7 +149,8 @@ def main(argv=None):
     if layout and layout.ngram_gguf and not os.environ.get("YGARATY_QWEN4_NGRAM_GGUF"):
         os.environ["YGARATY_QWEN4_NGRAM_GGUF"] = str(layout.ngram_gguf)
 
-    artifact = ensure_native_stage(args.backend)
+    compact = os.environ.get("YGARATY_COMPACT_RUN") == "1"
+    artifact = ensure_native_stage(args.backend, quiet=compact)
     native_lib = args.native_library
     if native_lib is None:
         if artifact is not None:
@@ -289,7 +290,7 @@ def main(argv=None):
             if host_mode in ("auto", "c"):
                 from .native_build import ensure_qwen4_worker_binary
 
-                worker_bin = ensure_qwen4_worker_binary(quiet=False)
+                worker_bin = ensure_qwen4_worker_binary(quiet=compact)
                 if worker_bin is not None:
                     cmd = [
                         str(worker_bin),

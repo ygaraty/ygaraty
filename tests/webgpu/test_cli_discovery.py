@@ -74,6 +74,22 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(result, code, err.getvalue())
         return out.getvalue()
 
+    def test_remote_session_kept_separate_from_default_gguf_run(self):
+        model = "qwen3.5-0.8b"
+        old = self.root.resolve() / "runs" / model / "1-workers"
+        new = old.with_name("1-workers-gguf")
+        (old / "remote-model").mkdir(parents=True)
+        marker = old / "remote-model" / "bundle.json"
+        marker.write_text("original")
+        args = ["run", model, "--dry-run", "--json"]
+        self.assertEqual(json.loads(self.invoke(*args))["workspace"], str(new))
+        explicit = self.invoke(*args, "--workspace", str(old))
+        self.assertEqual(json.loads(explicit)["workspace"], str(old))
+        self.assertFalse(new.exists())
+        self.assertEqual(marker.read_text(), "original")
+        (old / "bootstrap.json").write_text("{}")
+        self.assertEqual(json.loads(self.invoke(*args))["workspace"], str(old))
+
     def test_preview_precedes_all_launch_side_effects(self):
         for command in ("run", "launch", "serve"):
             extra = (

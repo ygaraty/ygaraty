@@ -35,6 +35,29 @@ def _system_ram_gib() -> float | None:
     return None
 
 
+def _available_ram_gib():
+    """Approximate reclaimable system memory, independent of GPU limits."""
+    try:
+        if platform.system() == "Linux":
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                if line.startswith("MemAvailable:"):
+                    return round(int(line.split()[1]) / 2**20, 1)
+        elif platform.system() == "Darwin":
+            text = subprocess.check_output(
+                ["vm_stat"], text=True, stderr=subprocess.DEVNULL
+            )
+            size = int(text.split("page size of ")[1].split()[0])
+            pages = sum(
+                int(line.split(":")[1].strip().rstrip("."))
+                for line in text.splitlines()
+                if line.startswith(("Pages free:", "Pages inactive:"))
+            )
+            return round(pages * size / 2**30, 1)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def _deno_version() -> str | None:
     exe = shutil.which("deno")
     if not exe:
@@ -85,6 +108,7 @@ def collect_doctor_report() -> dict:
         os=sysname,
         arch=arch,
         python=platform.python_version(),
+        available_ram_gib=_available_ram_gib(),
         ram_gib=round(ram_gib, 1) if ram_gib is not None else None,
         deno=deno,
         metal_toolchain=metal_ok,
@@ -98,7 +122,44 @@ def collect_doctor_report() -> dict:
     )
 
 
+def remote_doctor(name, as_json):
+    from . import remotes
+
+    report = remotes.probe(remotes.lookup(name))
+    issues = []
+    for command in ("run", "join"):
+        try:
+            remotes.check_runtime(report, command)
+        except ValueError as error:
+            issues.append(f"{error} Try ygaraty remote update {name} --dry-run.")
+    if not report["native"] and not report.get("deno"):
+        issues.append("Check native GPU drivers and build tools on the remote host.")
+    if report["free_bytes"] < 128 << 20:
+        issues.append("Free space on the remote cache volume before starting a model.")
+    if as_json:
+        print(json.dumps(dict(report, remote=name, issues=issues), indent=2))
+    else:
+        print(f"Ygaraty Doctor · {name}")
+        print(f"  System   {report.get('system') or '?'} ({report.get('arch') or '?'})")
+        print(f"  Runtime  {report['version']} · Python {report['python']}")
+        print(f"  Native   {report['backend']} · {'ready' if report['native'] else 'unavailable'}")
+        print(f"  Deno     {report.get('deno') or 'not installed'}")
+        memory = report.get("available_gib")
+        suffix = f" · ~{memory:.1f} GiB available" if memory is not None else ""
+        print(f"  GPU RAM  {report.get('gpu_gib') or '?'} GiB{suffix}")
+        print(f"  Cache    {report['free_bytes'] / 2**30:.1f} GiB free · {len(report['cached'])} models")
+        if report.get("compact_qwen4"):
+            print("  Qwen4    Compatible IQ2_S weights cached")
+        for issue in issues:
+            print(f"  Action   {issue}")
+        if not issues and report["native"] and report.get("recommended_model"):
+            print(f"  By RAM   ygaraty run {report['recommended_model']} --remote {name}")
+    return int(bool(issues))
+
+
 def run_doctor(args) -> int:
+    if getattr(args, "remote", None):
+        return remote_doctor(args.remote, args.json)
     report = collect_doctor_report()
     if getattr(args, "json", False):
         print(json.dumps(report, indent=2))
@@ -106,13 +167,15 @@ def run_doctor(args) -> int:
     print("Ygaraty Doctor")
     print(f"  System:   {report['os']} ({report['arch']}), Python {report['python']}")
     ram = f"{report['ram_gib']} GiB" if report["ram_gib"] is not None else "unknown"
-    print(f"  Memory:   {ram}")
+    available = report.get("available_ram_gib")
+    suffix = f" · ~{available} GiB available" if available is not None else ""
+    print(f"  Memory:   {ram}{suffix}")
     print(f"  Deno:     {report['deno'] or 'not installed (optional; native Metal/Vulkan runs without Deno)'}")
     if report["os"] == "Darwin":
         print(f"  Metal:    {'ready (clang + arm64)' if report['metal_toolchain'] else 'unavailable'}")
     elif report["os"] == "Linux":
         print(f"  Vulkan:   {'ready (glslc + gcc + libvulkan)' if report['vulkan_toolchain'] else 'incomplete (need glslc, gcc, libvulkan)'}")
-    print(f"  Backend:  {report['recommended_backend']} (cached: {', '.join(report['cached_stages']) or 'none yet'})")
+    print(f"  Backend:  {report['recommended_backend']} · {len(report['cached_stages'])} cached stages")
     if report["recommended_model"]:
         print(f"  By RAM:   ygaraty run {report['recommended_model']}")
     else:
@@ -273,9 +336,14 @@ def run_connect(args) -> int:
     if not api_url:
         sessions = daemon.load_sessions(prune=True)
         entry = daemon._resolve_target(sessions, getattr(args, "target", None))
+        entry = daemon.current_session(entry)
         api_url = entry["api_url"]
-        if "#key=" in entry.get("chat_url", "") and not api_key:
-            api_key = entry["chat_url"].split("#key=", 1)[1]
+        if not api_url:
+            raise ValueError("Server still starting. Check ygaraty logs and retry.")
+        model = getattr(args, "model", None) or entry["model"]
+        if not entry.get("no_auth") and not api_key:
+            print(f"Use the owner key from {Path(entry['workspace']) / 'keys/owner.key'}")
+            api_key = "YOUR_OWNER_KEY"
     api_key = api_key or "local"
     print(format_connect_snippets(api_url, model=model, api_key=api_key, client=args.client))
     return 0
@@ -283,6 +351,7 @@ def run_connect(args) -> int:
 
 def add_parsers(commands):
     doc = commands.add_parser("doctor", help="Check GPU, toolchain, RAM, and recommended settings")
+    doc.add_argument("--remote", metavar="NAME", help="Check a configured SSH worker")
     doc.add_argument("--json", action="store_true", help="Output diagnostics as JSON")
 
     bench = commands.add_parser("bench", help="Run a quick local decode benchmark on a model")
@@ -300,4 +369,4 @@ def add_parsers(commands):
     conn.add_argument("--client", choices=("all", "curl", "openai", "continue", "cursor"), default="all")
     conn.add_argument("--url", help="Explicit OpenAI API base URL (overrides background session lookup)")
     conn.add_argument("--model", help="Model ID (default: qwen4)")
-    conn.add_argument("--key", help="API key (default: from running session or 'local')")
+    conn.add_argument("--key", help="Insert this key into printed examples (otherwise uses a placeholder for private sessions)")

@@ -125,6 +125,7 @@ typedef struct {
     // Track all allocated VkBufs for clean destruction
     VkBuf *owned;
     uint32_t ownedCount, ownedCap;
+    uint64_t allocatedBytes;
 } VkStageCtx;
 
 static float bf16_to_f32(uint16_t h) {
@@ -198,6 +199,8 @@ static bool vk_alloc_buf(VkStageCtx *ctx, VkBuf *out, uint64_t size, bool prefer
         .buffer = out->buf,
     };
     out->addr = vkGetBufferDeviceAddress(ctx->dev, &bdai);
+    // Stage buffers (including host-visible allocations) live until stage destruction.
+    ctx->allocatedBytes += mai.allocationSize;
     out->size = padded;
     if (hostMap) {
         if (vkMapMemory(ctx->dev, out->mem, 0, VK_WHOLE_SIZE, 0, &out->mapped) != VK_SUCCESS) return false;
@@ -1128,6 +1131,10 @@ void qwen4_vulkan_stage_reset(void *handle) {
         }
     }
     if (ctx->pleHistory.mapped) memset(ctx->pleHistory.mapped, 0, ctx->pleHistory.size);
+}
+
+uint64_t qwen4_vulkan_stage_allocated_bytes(void *handle) {
+    return handle ? ((VkStageCtx *)handle)->allocatedBytes : 0;
 }
 
 void qwen4_vulkan_stage_destroy(void *handle) {

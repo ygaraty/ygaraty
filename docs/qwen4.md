@@ -32,17 +32,31 @@ If you place any of these next to your GGUF shards in the same folder, Ygaraty d
 
 ## Split Across 2 Laptops Over Wi-Fi
 
-**Host (e.g., Apple M5):**
+Laptop 1 hosts the coordinator and runs the first worker. Laptop 2 runs
+the second worker. Both need the same model. Preview the download and disk
+requirements first.
+
+On laptop 1, start the coordinator and keep this terminal open.
+
 ```sh
-ygaraty launch unsloth/Qwen4-35B-A3B-GGUF:IQ2_S --workers 2 --splits auto --lan --warmup
+ygaraty launch unsloth/Qwen4-35B-A3B-GGUF:IQ2_S --workers 2 --splits auto --lan --warmup --show-invite --open-chat
 ```
 
-**Worker 0 & Worker 1:**
+In a second terminal on laptop 1, join as worker 0.
+
 ```sh
-# Joins automatically using the pinned TLS certificate, advertised HF repo, and auto-split planner
-ygaraty join 'https://192.168.x.x:8765/qwen4#family=qwen4&key=...' --slot 0
-ygaraty join 'https://192.168.x.x:8765/qwen4#family=qwen4&key=...' --slot 1
+ygaraty join --runtime native --slot 0
 ```
+
+On laptop 2, join as worker 1.
+
+```sh
+ygaraty join --runtime native --slot 1
+```
+
+Paste the complete contributor invitation at each hidden prompt. It includes
+the model reference and TLS certificate pin. Keep it private. When both
+workers finish loading and chat shows **Ready**, send a message on laptop 1.
 
 Pass `--model ./local-folder/` on `ygaraty join` if the weights are already on disk, `--splits 0,16,40` to override `--splits auto`, or `--backend metal|vulkan|webgpu` to override auto-detection.
 

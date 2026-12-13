@@ -32,7 +32,8 @@ SHARD = "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
 class NativeServer:
     """Expose the native HTTP listener through the launch lifecycle."""
 
-    def __init__(self, http, local_worker=None):
+    def __init__(self, http, local_worker=None, session=None):
+        self.session = session
         self.local_worker = local_worker
         self.http = http
         self.started = self.should_exit = False
@@ -41,6 +42,8 @@ class NativeServer:
         self.http.timeout = 0.2
         self.started = True
         while not self.should_exit:
+            if self.session and self.session.warmup_failed:
+                raise ValueError("Qwen4 warmup failed. Check worker diagnostics before restarting.")
             if self.local_worker is not None and self.local_worker.poll() is not None:
                 raise ValueError(f"Local Qwen4 worker exited with code {self.local_worker.returncode}. See worker output above.")
             await asyncio.to_thread(self.http.handle_request)
@@ -107,7 +110,7 @@ def _resolve_qwen4_gguf(args, resolved=None):
         / REVISION
         / SHARD
     )
-    if legacy.is_file():
+    if legacy.is_file() and (not quant or quant.upper() == "Q4_K_M"):
         return legacy, discover_local_gguf(legacy, quant=quant)
     # Fall back to HF / local HF cache via models.toml
     model_ref = getattr(args, "model", None) or "qwen4-35b-a3b"
@@ -125,6 +128,10 @@ def run(args, resolved=None):
     from ..webgpu.cli import ensure_keys
     from ..webgpu.config import save_config
 
+    # Check user-selected sharing before synthesizing the loopback chat URL.
+    no_auth = getattr(args, "no_auth", False)
+    if no_auth and (args.lan or args.public or args.public_url or args.host not in ("127.0.0.1", "localhost", "::1")):
+        raise ValueError("--no-auth is only allowed on loopback (127.0.0.1 / localhost)")
     args.workers = args.contributors
     if args.workers not in (1, 2) or args.slots not in (1, 2, 4):
         raise ValueError(
@@ -167,8 +174,17 @@ def run(args, resolved=None):
         raise ValueError(
             "Qwen4 --splits must span 0 to 40 with one interval per worker (or 'auto')"
         )
-    gguf, layout = _resolve_qwen4_gguf(args, resolved=resolved)
-    if not gguf.is_file():
+    metadata = None
+    if os.environ.pop("YGARATY_QWEN4_SSH_METADATA", None) == "1":
+        if args.workers != 1 or args.prepare_only or getattr(args, "local_worker", False):
+            raise ValueError("Expected one remote Qwen4 worker")
+        metadata = json.load(sys.stdin.buffer)
+        if not isinstance(metadata, dict):
+            raise ValueError("Missing Qwen4 SSH metadata")
+        gguf = layout = None
+    else:
+        gguf, layout = _resolve_qwen4_gguf(args, resolved=resolved)
+    if metadata is None and not gguf.is_file():
         raise ValueError(
             f"Missing Qwen4 checkpoint {gguf}. "
             "Pass --checkpoint FIRST_SHARD.gguf or a local HF folder"
@@ -220,9 +236,6 @@ def run(args, resolved=None):
             args.tls = None
     if args.share and args.host not in ("127.0.0.1", "localhost"):
         raise ValueError("Use a loopback --host for the public Qwen4 tunnel")
-    no_auth = getattr(args, "no_auth", False)
-    if no_auth and (args.lan or args.public or args.public_url or args.host not in ("127.0.0.1", "localhost", "::1")):
-        raise ValueError("--no-auth is only allowed on loopback (127.0.0.1 / localhost)")
     ensure_keys(args.keys)
     mtp_drafts = getattr(args, "mtp_drafts", 1)
     if getattr(args, "speculative", "auto") == "off":
@@ -240,6 +253,7 @@ def run(args, resolved=None):
         mtp_drafts=mtp_drafts,
         no_auth=no_auth,
         auto_plan=auto_splits,
+        metadata=metadata,
     )
     if auto_splits and session.model_profile is not None:
         import platform
@@ -334,9 +348,15 @@ def run(args, resolved=None):
             if drafter and Path(drafter).is_dir():
                 worker_cmd += ["--dflash", str(Path(drafter).resolve())]
             stage("Worker", f"Starting local GPU worker · {args.backend}")
-            local_proc = subprocess.Popen(worker_cmd, env=env, start_new_session=True)
+            compact = getattr(args, "compact_run", False)
+            if compact:
+                env["YGARATY_COMPACT_RUN"] = "1"
+            local_proc = subprocess.Popen(
+                worker_cmd, env=env, start_new_session=True,
+                stdout=subprocess.DEVNULL if compact else None,
+            )
         try:
-            asyncio.run(serve_launch(NativeServer(http, local_proc), app, args))
+            asyncio.run(serve_launch(NativeServer(http, local_proc, session), app, args))
         except KeyboardInterrupt:
             pass
         finally:

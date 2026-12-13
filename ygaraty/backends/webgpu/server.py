@@ -143,6 +143,19 @@ def create_app(
         openapi_url=None,
     )
 
+    if not getattr(access, "no_auth", False):
+        from starlette.middleware.cors import CORSMiddleware
+        from .browser_assets import CHAT_ORIGIN, CHAT_API
+
+        class ChatCors(CORSMiddleware):
+            async def __call__(self, scope, receive, send):
+                if scope.get("path") in CHAT_API:
+                    return await super().__call__(scope, receive, send)
+                return await self.app(scope, receive, send)
+
+        app.add_middleware(ChatCors, allow_origin_regex=CHAT_ORIGIN,
+                           allow_methods=["GET", "POST"], allow_headers=["Authorization", "Content-Type"])
+
     def _is_owner(token):
         try:
             access.grant(token)
@@ -174,6 +187,18 @@ def create_app(
             raise HTTPException(409, str(error)) from error
         return {"boundaries": bounds}
 
+    @app.get("/v1/local-sessions")
+    def local_sessions(request: Request):
+        from . import daemon
+
+        owner(request)
+        if getattr(access, "no_auth", False):
+            raise HTTPException(403, "Authentication required")
+        host = request.headers.get("host")
+        client = request.client.host if request.client else None
+        return JSONResponse(daemon.local_sessions(host, client),
+                            headers={"Cache-Control": "no-store"})
+
     @app.get("/v1/session")
     async def session_status(request: Request):
         owner(request)
@@ -202,6 +227,8 @@ def create_app(
         except Exception:  # fakes and engines without a roster
             now = None
         workers = workers_view(status, now)
+        for worker, report in zip(workers, getattr(launch_args, "memory_reports", None) or []):
+            worker["recommended_bytes"] = report.get("recommended")
         # Joined workers that never reported WebRTC links (a runtime without
         # WebRTC) all use the relay, whatever the route allows.
         joined = [w for w in workers if w.get("route")]
@@ -399,6 +426,19 @@ def create_app(
                 f'data-open-status="{str(open_status).lower()}"',
             )
         )
+
+    @app.get("/vendor/{name:path}")
+    async def chat_vendor(name: str, request: Request):
+        from .browser_assets import CHAT_VENDOR
+
+        asset = CHAT_VENDOR.get("/vendor/" + name)
+        if not asset:
+            raise HTTPException(404, "Asset not found")
+        return page_asset(request, BROWSER / asset[0], asset[1])
+
+    @app.get("/sw.js")
+    async def chat_worker(request: Request):
+        return page_asset(request, BROWSER / "sw.js", "text/javascript")
 
     @app.get("/chat")
     async def chat_page(request: Request):

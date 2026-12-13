@@ -11,11 +11,15 @@ if ($('session-bar')) import('./session_stats_view.mjs').then(view => { barText 
 let messages = [], conversation = crypto.randomUUID(), controller = null, ready = false, network = null;
 let contextLimit = 32768, lastPromptTokens = 0, lastCompletionTokens = 0;
 let autoScroll = true;
+let apiOrigin = '';
+const peers = new Map();
+const enhanced = IS_BROWSER && !!document.addEventListener;
 
 const now = () => performance.now() / 1000;
+let initialPeer = new URLSearchParams(location.hash.slice(1)).get('peer');
 const sharedKey = new URLSearchParams(location.hash.slice(1)).get('key');
-if (sharedKey) {
-  $('key').value = sharedKey;
+if (sharedKey || initialPeer) {
+  $('key').value = sharedKey || '';
   history.replaceState(null, '', location.pathname + location.search);
 }
 $('api-url').value = location.origin + '/v1';
@@ -52,7 +56,25 @@ function formatInline(text) {
   return out;
 }
 
-function renderRich(markdown) {
+// Color only recognized tokens. All model text is escaped before insertion.
+function highlight(code, language) {
+  if (!language) return escapeHtml(code);
+  const tokens = /("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\/\/[^\n]*|#[^\n]*|\b(?:async|await|function|const|let|var|def|class|if|else|elif|for|while|in|of|import|from|return|yield|try|except|catch|throw|new|true|false|null|None|True|False|fn|pub|struct|int|void|print|select|where|order|by|as|and|or|not)\b|\b\d+(?:\.\d+)?\b)/gi;
+  return code.split(tokens).map((text, i) => {
+    if (i % 2 === 0) return escapeHtml(text);
+    const kind = /^[#\/]/.test(text) ? 'comment' : /^['"\d]/.test(text) ? 'value' : 'key';
+    return '<span class="syn-' + kind + '">' + escapeHtml(text) + '</span>';
+  }).join('');
+}
+
+function codeBlock(code, language) {
+  return '<div class="code-block"><div class="code-head"><span>' + escapeHtml(language || 'text') + '</span>' +
+    '<button type="button" class="code-copy download">Download</button>' +
+    '<button type="button" class="code-copy">Copy</button></div><pre><code>' +
+    highlight(code, language) + '</code></pre></div>';
+}
+
+function renderRich(markdown, thoughtSeconds) {
   if (!markdown) return '';
   const slots = [];
   const hold = html => {
@@ -68,7 +90,7 @@ function renderRich(markdown) {
     const trimmed = body.trim();
     if (!trimmed && close) return '';
     const openAttr = close ? '' : ' open';
-    const label = close ? 'Thought' : 'Thinking…';
+    const label = !close ? 'Thinking…' : thoughtSeconds == null ? 'Thought' : 'Thought · ' + thoughtSeconds.toFixed(1) + ' s';
     const inner = trimmed ? escapeHtml(trimmed).replace(/\n/g, '<br>') : '…';
     return hold(
       `<details class="think-block"${openAttr}><summary>${label}</summary>` +
@@ -79,13 +101,7 @@ function renderRich(markdown) {
   // 1. Fenced code blocks (including an unclosed block while streaming)
   src = src.replace(/```([a-zA-Z0-9_+#.-]*)\n([\s\S]*?)(?:```|$)/g, (_, lang, code) => {
     const clean = code.replace(/\n$/, '');
-    const label = escapeHtml(lang || 'text');
-    const encoded = encodeURIComponent(clean);
-    return hold(
-      `<div class="code-block"><div class="code-head"><span>${label}</span>` +
-      `<button type="button" class="code-copy" data-code="${encoded}">Copy</button></div>` +
-      `<pre><code>${escapeHtml(clean)}</code></pre></div>`
-    );
+    return hold(codeBlock(clean, lang));
   });
 
   // 2. Inline code
@@ -204,9 +220,9 @@ function renderRich(markdown) {
   return rendered;
 }
 
-function setBubbleContent(bubble, text, rich = false) {
+function setBubbleContent(bubble, text, rich = false, thoughtSeconds) {
   if (IS_BROWSER && rich && 'innerHTML' in bubble) {
-    bubble.innerHTML = renderRich(text);
+    bubble.innerHTML = renderRich(text, thoughtSeconds);
   } else {
     bubble.textContent = text;
   }
@@ -219,11 +235,11 @@ function setStatus(text, kind = '') {
   if ($('status').classList) $('status').className = kind;
 }
 
-function formatStats({ttft, tokens, rate}, route) {
+function formatStats({ttft, tokens, rate, estimated}, route) {
   const parts = [];
   if (ttft != null) parts.push(`TTFT ${ttft.toFixed(2)} s`);
-  parts.push(`${tokens} token${tokens === 1 ? '' : 's'}`);
-  if (rate) parts.push(`${rate.toFixed(1)} tok/s`);
+  parts.push(`${estimated ? "≈" : ""}${tokens} token${tokens === 1 ? '' : 's'}`);
+  if (rate) parts.push(`${estimated ? "≈" : ""}${rate.toFixed(1)} tok/s`);
   if (route) parts.push(route);
   return parts.join(' · ');
 }
@@ -240,39 +256,63 @@ function updateContextMeter(usedTokens = null) {
   $('ctx-fill').style.background = pct > 85 ? 'var(--error)' : pct > 65 ? 'var(--warn)' : 'var(--accent)';
 }
 
-let statusTimer;
+let statusTimer, wasReady = false, statusVersion = 0;
+function waitingStatus(session) {
+  const workers = session.details?.workers || [];
+  if (session.details?.warmed === false && workers.length &&
+      workers.every(w => w.state === 'ready')) return 'Warming up…';
+  if (wasReady) return 'Worker disconnected. Waiting to reconnect…';
+  if (workers.some(w => ['preparing', 'loading', 'active', 'ready'].includes(w.state)))
+    return 'Loading model…';
+  if (workers.length === 1 && session.details.warmed === false) return 'Loading model…';
+  return 'Waiting for workers…';
+}
 async function refreshStatus() {
   clearTimeout(statusTimer);
+  const version = ++statusVersion;
+  const origin = apiOrigin;
   const credential = $('key').value;
-  if (!credential) {
+  if (!credential && !['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname)) {
     ready = false;
     setStatus('Open your private chat link or enter the API key.', 'error');
   } else {
     try {
-      const headers = {Authorization: `Bearer ${credential}`};
-      const response = await fetch('/v1/session', {headers, signal: AbortSignal.timeout(5000)});
-      if (!response.ok) throw Error(response.status === 401 ? 'API key not accepted.' : 'Server unavailable. Retrying…');
+      const headers = credential ? {Authorization: `Bearer ${credential}`} : {};
+      const response = await fetch(origin + '/v1/session', {headers, redirect: 'error', signal: AbortSignal.timeout(5000)});
+      if (response.status === 401) throw Error(credential ? 'API key not accepted.' : 'Open your private chat link or enter the API key.');
+      if (!response.ok) throw Error('Disconnected. Reconnecting…');
       const session = await response.json();
-      if (credential !== $('key').value) return;
+      if (version !== statusVersion || origin !== apiOrigin || credential !== $('key').value) return;
       ready = session.state === 'ready';
       network = session.network || null;
+      if (enhanced) workerPanel(session.details);
       if (session.details?.context_tokens) {
         contextLimit = session.details.context_tokens;
         updateContextMeter(lastPromptTokens + lastCompletionTokens || null);
       }
       if (barText && session.details) $('session-bar').textContent = barText(session.details);
-      if (!controller) setStatus(ready ? 'Ready' : 'Waiting for workers to open the contributor link…', ready ? 'ready' : '');
-      const models = await fetch('/v1/models', {headers, signal: AbortSignal.timeout(5000)});
-      if (models.ok && credential === $('key').value) {
-        $('model').value = (await models.json()).data[0]?.id || '';
-        if ($('model-name')) $('model-name').textContent = $('model').value;
+      wasReady ||= ready;
+      if (!controller) setStatus(ready ? 'Ready' : waitingStatus(session), ready ? 'ready' : '');
+      const models = await fetch(origin + '/v1/models', {headers, redirect: 'error', signal: AbortSignal.timeout(5000)});
+      if (models.ok) {
+        const info = await models.json();
+        if (version !== statusVersion || origin !== apiOrigin || credential !== $('key').value) return;
+        $('model').value = info.data[0]?.id || '';
+        if (enhanced) remember(origin, credential, $('model').value);
+        else if ($('model-name')) $('model-name').textContent = $('model').value;
       }
     } catch (error) {
+      if (version !== statusVersion || origin !== apiOrigin || credential !== $('key').value) return;
       ready = false;
-      if (!controller) setStatus(error.name === 'TimeoutError' ? 'Server unavailable. Retrying…' : error.message, 'error');
+      if (enhanced) workerPanel(null);
+      if (!controller) setStatus(['TimeoutError', 'TypeError'].includes(error.name) ? 'Disconnected. Reconnecting…' : error.message, 'error');
     }
   }
   $('send').disabled = !ready || !!controller;
+  if (enhanced) {
+    $('reconnect').hidden = ready || !!controller;
+    $('reconnect').disabled = false;
+  }
   statusTimer = setTimeout(refreshStatus, 2000);
 }
 $('key').oninput = () => { ready = false; $('send').disabled = true; };
@@ -289,76 +329,158 @@ function saveConversations(list) {
   if (!IS_BROWSER) return;
   try { localStorage.setItem(STORE_KEY, JSON.stringify(list.slice(0, 30))); } catch {}
 }
-function persistCurrent() {
+function persistCurrent(prefix = '') {
   if (!IS_BROWSER || !messages.length) return;
-  const list = loadConversations().filter(c => c.id !== conversation);
+  const saved = loadConversations();
+  const existing = saved.find(c => c.id === conversation);
+  const list = saved.filter(c => c.id !== conversation);
   const firstUser = messages.find(m => m.role === 'user')?.content || 'New chat';
-  list.unshift({id: conversation, title: firstUser.slice(0, 60), updated: Date.now(), messages});
+  list.unshift({id: conversation, title: existing?.title || prefix + firstUser.slice(0, 60), archived: !!existing?.archived, updated: Date.now(), messages});
   saveConversations(list);
   renderHistoryList();
 }
+let archived = false;
+const draftKey = id => STORE_KEY + '.draft.' + id;
+const activeKey = STORE_KEY + '.active';
+const welcome = $('empty')?.cloneNode?.(true);
+
+let pendingDraft = '';
+function saveDraft() {
+  if (!IS_BROWSER) return;
+  try {
+    sessionStorage.setItem(activeKey, conversation);
+    const value = $('message').value || pendingDraft;
+    if (value) sessionStorage.setItem(draftKey(conversation), value);
+    else sessionStorage.removeItem(draftKey(conversation));
+  } catch {} // Private browsing may disable storage.
+}
+
+function draftThreads(saved) {
+  const drafts = [];
+  try {
+    const prefix = draftKey('');
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const key = sessionStorage.key(i);
+      if (!key?.startsWith(prefix)) continue;
+      const id = key.slice(prefix.length);
+      if (saved.some(c => c.id === id)) continue;
+      const title = sessionStorage.getItem(key).trim().slice(0, 60);
+      if (title) drafts.push({id, title: 'Draft · ' + title, messages: [], draft: true});
+    }
+  } catch {}
+  return drafts;
+}
+
+function openThread(item) {
+  if (controller) return;
+  conversation = item.id;
+  messages = item.messages.map(m => ({...m}));
+  lastPromptTokens = lastCompletionTokens = 0;
+  renderWholeThread();
+  if (!messages.length && welcome) $('answer').append(welcome.cloneNode(true));
+  const box = $('message');
+  box.value = '';
+  try { box.value = sessionStorage.getItem(draftKey(item.id)) || ''; } catch {}
+  box.oninput();
+  renderHistoryList();
+  updateContextMeter();
+  if (window.matchMedia?.('(max-width:760px)').matches) sidebar(false);
+  box.focus();
+}
+
+function historyButton(text, handler, className = 'msg-btn') {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = className;
+  button.textContent = text;
+  button.onclick = handler;
+  return button;
+}
+
 function renderHistoryList() {
   const host = $('history-list');
   if (!IS_BROWSER || !host) return;
-  const list = loadConversations();
+  const query = $('history-search')?.value.trim().toLowerCase() || '';
+  const saved = loadConversations();
+  const list = [...draftThreads(saved), ...saved].filter(c => !!c.archived === archived &&
+    (!query || c.title.toLowerCase().includes(query) ||
+      c.messages.some(m => m.content.toLowerCase().includes(query))));
   host.replaceChildren();
+  if (!list.length) {
+    const empty = document.createElement('p');
+    empty.className = 'hist-empty';
+    empty.textContent = query ? 'No matching chats' : archived ? 'No archived chats' : 'No conversations yet';
+    host.append(empty);
+  }
   for (const item of list) {
     const el = document.createElement('div');
     el.className = 'hist-item' + (item.id === conversation ? ' active' : '');
-    const title = document.createElement('span');
-    title.className = 'hist-title';
-    title.textContent = item.title;
-    const del = document.createElement('button');
-    del.type = 'button';
-    del.className = 'hist-del';
-    del.textContent = '✕';
-    del.title = 'Delete conversation';
-    del.onclick = e => {
-      e.stopPropagation();
+    const title = historyButton(item.title, () => openThread(item), 'hist-title');
+    title.title = item.title;
+    const menu = document.createElement('div');
+    menu.className = 'hist-menu';
+    menu.hidden = true;
+    const more = historyButton('•••', () => {
+      menu.hidden = !menu.hidden;
+      more.setAttribute('aria-expanded', String(!menu.hidden));
+    }, 'hist-action');
+    more.setAttribute('aria-label', 'Actions for ' + item.title);
+    more.setAttribute('aria-expanded', 'false');
+    const update = changes => {
+      saveConversations(loadConversations().map(c => c.id === item.id ? {...c, ...changes} : c));
+      renderHistoryList();
+    };
+    if (!item.draft) menu.append(historyButton('Rename', () => {
+      const name = window.prompt('Chat name', item.title)?.trim();
+      if (name) update({title: name.slice(0, 120)});
+    }), historyButton(archived ? 'Restore' : 'Archive', () => update({archived: !archived})));
+    menu.append(historyButton('Delete', () => {
+      if (controller || !window.confirm('Delete this conversation from this browser?')) return;
       saveConversations(loadConversations().filter(c => c.id !== item.id));
+      try { sessionStorage.removeItem(draftKey(item.id)); } catch {}
       if (item.id === conversation) startNewConversation();
       else renderHistoryList();
-    };
-    el.onclick = () => {
-      if (controller) return;
-      conversation = item.id;
-      messages = item.messages.map(m => ({...m}));
-      renderWholeThread();
-      renderHistoryList();
-      updateContextMeter();
-    };
-    el.append(title, del);
+    }));
+    el.append(title, more, menu);
     host.append(el);
   }
 }
 
 // --- Clipboard & UI Controls ------------------------------------------------
 
-async function copyText(value, button) {
-  try { await navigator.clipboard.writeText(value); }
-  catch {
-    if (IS_BROWSER) {
-      const tmp = document.createElement('textarea');
+async function writeClipboard(value) {
+  try {
+    await navigator.clipboard.writeText(value);
+    return true;
+  } catch {
+    if (!IS_BROWSER) return false;
+    const tmp = document.createElement('textarea');
+    const previous = document.activeElement;
+    try {
+      tmp.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
       tmp.value = value;
       document.body.append(tmp);
       tmp.select();
-      document.execCommand?.('copy');
+      return !!document.execCommand?.('copy');
+    } catch {
+      return false;
+    } finally {
       tmp.remove();
+      previous?.focus({preventScroll:true});
     }
   }
+}
+
+async function copyText(value, button) {
+  const ok = await writeClipboard(value);
   if (button) {
     const label = button.textContent;
-    button.textContent = 'Copied';
+    button.textContent = ok ? 'Copied' : 'Copy failed';
     setTimeout(() => { button.textContent = label; }, 1500);
   }
 }
 async function copy(id, button) {
-  const value = $(id).value;
-  try { await navigator.clipboard.writeText(value); }
-  catch {
-    const input = $(id), type = input.type;
-    input.type = 'text'; input.select?.(); document.execCommand?.('copy'); input.type = type;
-  }
+  if (!await writeClipboard($(id).value)) return;
   button.classList.add('copied');
   setTimeout(() => button.classList.remove('copied'), 1500);
 }
@@ -370,19 +492,87 @@ if ($('show-key')) $('show-key').onclick = () => {
   $('key').type = hidden ? 'text' : 'password';
   $('show-key').textContent = hidden ? 'Hide' : 'Show';
 };
-if ($('toggle-settings')) $('toggle-settings').onclick = () => {
-  const d = $('settings-drawer');
-  if (d) d.hidden = !d.hidden;
-};
-if ($('toggle-sidebar')) $('toggle-sidebar').onclick = () => $('sidebar')?.classList.toggle('collapsed');
-if ($('close-sidebar')) $('close-sidebar').onclick = () => $('sidebar')?.classList.add('collapsed');
+function sidebar(open) {
+  $('sidebar').classList.toggle('collapsed', !open);
+  $('sidebar').inert = !open;
+  $('toggle-sidebar').setAttribute('aria-expanded', String(open));
+  if (window.matchMedia?.('(max-width:760px)').matches) {
+    document.querySelector('.shell').inert = open;
+  }
+  if (open) {
+    renderHistoryList();
+    $('history-search').focus();
+  }
+  else $('toggle-sidebar').focus();
+}
+function settings(open) {
+  if (open) togglePanel();
+  $('settings-drawer').hidden = !open;
+  $('toggle-settings').setAttribute('aria-expanded', String(open));
+  if (!open) $('toggle-settings').focus();
+}
+if (IS_BROWSER && document.addEventListener) {
+  $('sidebar').inert = true;
+  $('toggle-settings').onclick = () => settings($('settings-drawer').hidden);
+  $('toggle-sidebar').onclick = () => sidebar($('sidebar').inert);
+  $('close-sidebar').onclick = () => sidebar(false);
+  $('history-search').oninput = renderHistoryList;
+  $('archive-view').onclick = () => {
+    archived = !archived;
+    $('archive-view').setAttribute('aria-pressed', String(archived));
+    $('archive-view').textContent = archived ? 'Active' : 'Archived';
+    renderHistoryList();
+  };
+  const metrics = $('show-metrics');
+  try { metrics.checked = localStorage.getItem('ygaraty.chat.metrics') === 'on'; } catch {}
+  metrics.onchange = () => {
+    document.body.classList.toggle('metrics', metrics.checked);
+    $('telemetry').hidden = !metrics.checked;
+    try { localStorage.setItem('ygaraty.chat.metrics', metrics.checked ? 'on' : 'off'); } catch {}
+  };
+  metrics.onchange();
+  window.matchMedia('(max-width:760px)').addEventListener('change', () => {
+    document.querySelector('.shell').inert = false;
+    sidebar(false);
+  });
+  document.addEventListener('keydown', e => {
+    if (e.isComposing) return;
+    if (e.key === 'Escape') {
+      if (!$('model-panel').hidden || !$('worker-panel').hidden) togglePanel();
+      else if (!$('sidebar').inert) sidebar(false);
+      else if (!$('settings-drawer').hidden) settings(false);
+      else if (controller) controller.abort();
+      else $('message').focus();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      sidebar(true);
+    } else if ((e.ctrlKey || e.metaKey) && e.key === 'End') {
+      e.preventDefault();
+      $('jump-bottom').click();
+    }
+  });
+}
 
 // Delegate code-block copy buttons & starter chips
 if (IS_BROWSER && $('answer')) {
   $('answer').addEventListener('click', e => {
     const copyBtn = e.target?.closest?.('.code-copy');
     if (copyBtn) {
-      copyText(decodeURIComponent(copyBtn.dataset.code || ''), copyBtn);
+      const block = copyBtn.closest('.code-block');
+      const code = block.querySelector('code').textContent;
+      if (copyBtn.classList.contains('download')) {
+        const lang = block.querySelector('span').textContent.toLowerCase();
+        const extensions = new Map(Object.entries({
+          python:'py', py:'py', javascript:'js', js:'js', typescript:'ts', ts:'ts',
+          json:'json', sql:'sql', bash:'sh', sh:'sh', css:'css', html:'html',
+          rust:'rs', go:'go', java:'java', cpp:'cpp', c:'c', ruby:'rb', yaml:'yaml',
+        }));
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([code], {type:'text/plain'}));
+        a.download = 'snippet.' + (extensions.get(lang) || 'txt');
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+      } else copyText(code, copyBtn);
       return;
     }
     const starter = e.target?.closest?.('.starter');
@@ -409,7 +599,10 @@ if ($('jump-bottom')) $('jump-bottom').onclick = () => {
 
 function scrollDown(force = false) {
   const thread = $('answer');
-  if (force || autoScroll) thread.scrollTop = thread.scrollHeight;
+  if (force || autoScroll) {
+    thread.scrollTop = thread.scrollHeight;
+    if ($('jump-bottom')) $('jump-bottom').hidden = true;
+  }
 }
 
 function addMessage(role, text = '') {
@@ -446,6 +639,7 @@ function addMessageActions(row, {role, text, index, truncated = false}) {
   bar.append(copyBtn);
 
   if (role === 'assistant') {
+    if (enhanced) bar.append(historyButton('Branch', () => branch(messages.slice(0, index + 1))));
     const regen = document.createElement('button');
     regen.type = 'button';
     regen.className = 'msg-btn';
@@ -495,6 +689,11 @@ function addMessageActions(row, {role, text, index, truncated = false}) {
 function renderWholeThread() {
   $('answer').replaceChildren();
   messages.forEach((m, idx) => {
+    if (enhanced && m.comparison) {
+      const layout = comparisonLayout(addMessage('assistant'), m.comparison.names);
+      finishComparison(layout, m, idx);
+      return;
+    }
     const {row} = addMessage(m.role, m.content);
     addMessageActions(row, {role: m.role, text: m.content, index: idx});
   });
@@ -503,6 +702,12 @@ function renderWholeThread() {
 
 function startNewConversation() {
   if (controller) return;
+  if (IS_BROWSER && document.addEventListener) {
+    $('history-search').value = '';
+    if (archived) $('archive-view').click();
+    openThread({id: crypto.randomUUID(), messages: []});
+    return;
+  }
   messages = [];
   lastPromptTokens = 0;
   lastCompletionTokens = 0;
@@ -524,6 +729,7 @@ $('message').onkeydown = event => {
   }
 };
 $('message').oninput = () => {
+  saveDraft();
   const box = $('message');
   if (!box.style) return;
   box.style.height = 'auto';
@@ -532,44 +738,19 @@ $('message').oninput = () => {
 
 // --- Streaming chat execution -----------------------------------------------
 
-async function sendMessage(text) {
-  if (controller || !ready || !text) return;
-  controller = new AbortController();
-  $('send').disabled = true;
-  $('stop').disabled = false;
-  autoScroll = true;
-
-  const userIndex = messages.length;
-  const pending = [...messages, {role: 'user', content: text}];
-  const userRow = addMessage('user', text);
-  addMessageActions(userRow.row, {role: 'user', text, index: userIndex});
-
-  const reply = addMessage('assistant');
-  reply.row.classList?.add('pending');
-  reply.row.classList?.add('streaming');
-  setStatus('Generating…', IS_BROWSER ? 'busy' : 'ready');
-
-  const payload = {messages: pending, conversation_id: conversation, stream: true};
-  const sysPrompt = $('system-prompt')?.value?.trim?.();
-  if (sysPrompt) payload.messages = [{role: 'system', content: sysPrompt}, ...pending];
-  const maxTokEl = $('max-tokens');
-  if (maxTokEl && Number(maxTokEl.value) > 0) payload.max_tokens = Number(maxTokEl.value);
-  const tempEl = $('temperature');
-  if (tempEl && Number(tempEl.value) > 0) {
-    payload.temperature = Number(tempEl.value);
-    const topPEl = $('top-p');
-    if (topPEl && Number(topPEl.value) > 0 && Number(topPEl.value) <= 1) {
-      payload.top_p = Number(topPEl.value);
-    }
-  }
-
+async function streamReply(reply, payload, origin, key, signal, primary) {
   let answer = '', completed = false, finishReason = null, chunks = 0, usage = null, first = null;
   const started = now();
   try {
-    const response = await fetch('/v1/chat/completions', {
+    // Native Qwen4 emits usage only on request. The WebGPU API sends it by default.
+    const model = peers.get(origin === location.origin ? '' : origin)?.model;
+    if (model === 'qwen4') payload = {...payload, stream_options:{include_usage:true}};
+    const response = await fetch(origin + '/v1/chat/completions', {
+      redirect: 'error',
       method: 'POST',
-      signal: controller.signal,
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${$('key').value}`},
+      signal, credentials: 'omit',
+      headers: {'Content-Type': 'application/json',
+        ...(key ? {Authorization: `Bearer ${key}`} : {})},
       body: JSON.stringify(payload),
     });
     if (!response.ok) {
@@ -578,6 +759,7 @@ async function sendMessage(text) {
       throw Error(msg);
     }
     const reader = response.body.getReader(), decoder = new TextDecoder();
+    let thoughtStart, thoughtSeconds;
     let buffered = '';
     while (true) {
       const {value, done} = await reader.read();
@@ -596,11 +778,15 @@ async function sendMessage(text) {
           first ??= now();
           chunks += 1;
           answer += part;
-          setBubbleContent(reply.bubble, answer, true);
+          if (thoughtStart == null && answer.includes('<think>')) thoughtStart = now();
+          if (thoughtStart != null && thoughtSeconds == null && answer.includes('</think>')) {
+            thoughtSeconds = now() - thoughtStart;
+          }
+          setBubbleContent(reply.bubble, answer, true, thoughtSeconds);
           scrollDown();
-          if ($('live-stats') && chunks > 1) {
+          if (primary && $('live-stats') && chunks > 1) {
             const liveRate = (chunks - 1) / Math.max(now() - first, 0.001);
-            $('live-stats').textContent = `${chunks} tok · ${liveRate.toFixed(1)} tok/s`;
+            $('live-stats').textContent = `≈${chunks} tok · ≈${liveRate.toFixed(1)} tok/s`;
           }
         }
         if (chunk.choices?.[0]?.finish_reason) {
@@ -613,35 +799,125 @@ async function sendMessage(text) {
     const ended = now();
     const tokens = usage?.completion_tokens || chunks;
     const rate = first != null && tokens > 1 && ended > first ? (tokens - 1) / (ended - first) : null;
+    const stats = formatStats({ttft: first == null ? null : first - started, tokens, rate, estimated: !usage?.completion_tokens}, primary ? network : null);
+    return {answer, stats, usage, tokens, finishReason};
+  } finally {
+    reply.row.classList?.remove('streaming');
+  }
+}
+
+async function sendMessage(text) {
+  if (controller || !ready || !text) return;
+  controller = new AbortController();
+  pendingDraft = text;
+  saveDraft();
+  if (enhanced) { togglePanel(); $('reconnect').hidden = true; }
+  if (enhanced) $('compare-toggle').disabled = $('active-model').disabled = $('compare-model').disabled = true;
+  $('send').disabled = true;
+  $('stop').disabled = false;
+  autoScroll = true;
+
+  const userIndex = messages.length;
+  const pending = [...messages, {role: 'user', content: text}];
+  const userRow = addMessage('user', text);
+  addMessageActions(userRow.row, {role: 'user', text, index: userIndex});
+
+  const reply = addMessage('assistant');
+  reply.row.classList?.add('pending');
+  reply.row.classList?.add('streaming');
+  setStatus('Generating…', IS_BROWSER ? 'busy' : 'ready');
+
+  const payload = {messages: chatTurns(pending), conversation_id: conversation, stream: true};
+  const sysPrompt = $('system-prompt')?.value?.trim?.();
+  if (sysPrompt) payload.messages = [{role: 'system', content: sysPrompt}, ...payload.messages];
+  const maxTokEl = $('max-tokens');
+  if (maxTokEl && Number(maxTokEl.value) > 0) payload.max_tokens = Number(maxTokEl.value);
+  const tempEl = $('temperature');
+  if (tempEl && Number(tempEl.value) > 0) {
+    payload.temperature = Number(tempEl.value);
+    const topPEl = $('top-p');
+    if (topPEl && Number(topPEl.value) > 0 && Number(topPEl.value) <= 1) {
+      payload.top_p = Number(topPEl.value);
+    }
+  }
+
+  let answer = '';
+  try {
+    const comparison = enhanced && $('compare-model').value
+      ? compare(reply, payload, controller.signal) : null;
+    const resultA = await streamReply(reply, payload, apiOrigin, $('key').value, controller.signal, true);
+    answer = resultA.answer;
+    const {stats, usage, tokens, finishReason} = resultA;
     if (usage) {
       lastPromptTokens = usage.prompt_tokens || lastPromptTokens;
       lastCompletionTokens = usage.completion_tokens || tokens;
       updateContextMeter(lastPromptTokens + lastCompletionTokens);
     }
-    addStats(reply.row, formatStats({ttft: first == null ? null : first - started, tokens, rate}, network));
     messages = [...pending, {role: 'assistant', content: answer}];
-    addMessageActions(reply.row, {
-      role: 'assistant',
-      text: answer,
-      index: messages.length - 1,
-      truncated: finishReason === 'length',
-    });
+    pendingDraft = '';
+    saveDraft();
     if (!usage) updateContextMeter();
     persistCurrent();
+    let result;
+    if (comparison) {
+      setStatus('Comparing…', 'busy');
+      result = await comparison;
+    }
+    if (result) {
+      const turn = messages.at(-1);
+      turn.comparison = {names: result.names, alternate: result.content, stats:[stats, result.stats]};
+      finishComparison(result.layout, turn, messages.length - 1);
+      persistCurrent();
+      scrollDown();
+    } else {
+      addStats(reply.row, stats);
+      addMessageActions(reply.row, {
+        role: 'assistant', text: answer, index: messages.length - 1,
+        truncated: finishReason === 'length',
+      });
+    }
     setStatus('Ready', 'ready');
     if (IS_BROWSER) refreshStatus();
   } catch (error) {
     controller.abort();
     const stopped = error.name === 'AbortError';
     reply.row.classList?.add('error');
-    if (!answer) setBubbleContent(reply.bubble, stopped ? 'Stopped.' : error.message, false);
+    if (!reply.bubble.textContent) setBubbleContent(reply.bubble, stopped ? 'Stopped.' : error.message, false);
     addStats(reply.row, stopped ? 'Stopped · not kept in the conversation' : `Error: ${error.message} · not kept in the conversation`);
+    if (!stopped) {
+      const box = $('message');
+      if (!box.value) {
+        box.value = text;
+        box.oninput();
+      }
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'msg-btn';
+      retry.textContent = 'Retry';
+      const original = messages;
+      retry.onclick = () => {
+        if (controller || !ready || messages !== original) return;
+        if (box.value === text) { box.value = ''; box.oninput(); }
+        if (enhanced) renderWholeThread();
+        else { userRow.row.remove(); reply.row.remove(); }
+        return sendMessage(text);
+      };
+      reply.row.append(retry);
+    }
     setStatus(stopped ? 'Stopped' : error.message, stopped ? '' : 'error');
   } finally {
     reply.row.classList?.remove('pending');
     reply.row.classList?.remove('streaming');
     if ($('live-stats')) $('live-stats').textContent = '';
     controller = null;
+    pendingDraft = '';
+    saveDraft();
+    if (enhanced) {
+      $('compare-toggle').disabled = $('active-model').disabled = false;
+      if (!$('model-panel').hidden) tabModels();
+      $('reconnect').hidden = ready;
+      $('compare-model').disabled = $('compare-model').options.length === 1;
+    }
     $('send').disabled = !ready;
     $('stop').disabled = true;
     $('message').focus?.();
@@ -676,3 +952,572 @@ if ($('toggle-theme') && IS_BROWSER) {
 
 renderHistoryList();
 updateContextMeter(0);
+if (IS_BROWSER && document.addEventListener) {
+  let id;
+  try { id = sessionStorage.getItem(activeKey); } catch {}
+  if (id) openThread(loadConversations().find(item => item.id === id) || {id, messages: []});
+  else {
+    const recent = loadConversations().find(item => !item.archived);
+    if (recent) $('empty')?.append(historyButton('Resume last chat', () => openThread(recent)));
+    $('message').focus();
+  }
+}
+
+// Credentials stay in this document. Never serialize the peer map with history.
+function togglePanel(id, open) {
+  for (const [panel, button] of [['worker-panel','worker-toggle'], ['model-panel','switch-model']]) {
+    const visible = open && panel === id;
+    $(panel).hidden = !visible;
+    $(button).setAttribute('aria-expanded', String(visible));
+  }
+  if (open) $('settings-drawer').hidden = true;
+  if (open) $('toggle-settings').setAttribute('aria-expanded', 'false');
+}
+
+function panelRow(label, detail) {
+  const row = document.createElement('div'), title = document.createElement('span');
+  row.className = 'quick-row';
+  title.textContent = label;
+  if (detail) {
+    const small = document.createElement('small');
+    small.textContent = detail;
+    title.append(small);
+  }
+  row.append(title);
+  return row;
+}
+
+function workerPanel(details) {
+  const speed = details?.stats?.tokens_per_s;
+  const rate = speed?.last ?? speed?.average;
+  $('worker-speed').textContent = typeof rate === 'number'
+    ? rate.toFixed(1) + ' tok/s · ' + (speed.last == null ? 'average' : 'last reply') : 'No speed sample yet';
+  const list = $('worker-list');
+  list.replaceChildren();
+  for (const worker of details?.workers || []) {
+    const parts = [worker.backend, worker.coordinator, worker.route || details.network];
+    if (worker.layers?.length === 2) parts.push('layers ' + worker.layers[0] + '–' + (worker.layers[1] - 1));
+    if (worker.heartbeat_age_s != null) parts.push('heartbeat ' + Math.round(worker.heartbeat_age_s) + 's ago');
+    const row = panelRow('Worker ' + worker.stage + ' · ' + worker.state, parts.filter(Boolean).join(' · '));
+    const memory = worker.gpu_peak_bytes || worker.memory_budget_bytes || worker.recommended_bytes;
+    const value = document.createElement('span');
+    value.textContent = memory ? (memory / 2**30).toFixed(2) + ' GiB ' +
+      (worker.gpu_peak_bytes ? 'peak GPU allocation' : worker.memory_budget_bytes ? 'worker budget' : 'recommended') : 'Memory unavailable';
+    row.append(value);
+    list.append(row);
+  }
+  if (!list.children.length) list.textContent = 'Worker data unavailable.';
+}
+
+function tabModels() {
+  const list = $('tab-models');
+  list.replaceChildren();
+  for (const [origin, peer] of peers) {
+    const row = panelRow(peer.model, new URL(origin || location.origin).host);
+    if (origin === apiOrigin) {
+      const current = document.createElement('span');
+      current.textContent = 'Active';
+      current.className = 'current';
+      row.append(current);
+    } else {
+      const use = historyButton('Switch', () => {
+        if (controller) return;
+        $('active-model').value = origin;
+        $('active-model').dispatchEvent(new Event('change'));
+        togglePanel();
+      });
+      const compare = historyButton('Compare', () => {
+        if (controller) return;
+        $('compare-model').value = origin || location.origin;
+        syncComparison();
+        togglePanel();
+        settings(true);
+        $('models-panel').open = true;
+        $('compare-model').focus();
+      });
+      use.disabled = compare.disabled = !!controller;
+      row.append(use, compare);
+    }
+    list.append(row);
+  }
+  if (!peers.size) list.textContent = 'Connect to your session to switch models.';
+}
+
+async function discoverSessions() {
+  const list = $('local-models');
+  const owner = peers.get('');
+  $('discovery').hidden = !owner?.key || location.protocol !== 'http:' ||
+    !['127.0.0.1','localhost','[::1]'].includes(location.hostname);
+  if ($('discovery').hidden) return;
+  list.textContent = 'Looking for local sessions…';
+  $('refresh-models').disabled = true;
+  try {
+    const response = await fetch('/v1/local-sessions', {
+      headers:{Authorization:'Bearer ' + owner.key}, credentials:'omit', redirect:'error',
+      signal:AbortSignal.timeout(4000)
+    });
+    if (!response.ok) throw Error();
+    const sessions = await response.json();
+    list.replaceChildren();
+    for (const {model, port} of sessions) {
+      if (!Number.isInteger(port) || port < 1 || port > 65535 ||
+          [...peers.keys()].some(url => Number(new URL(url || location.origin).port) === port)) continue;
+      const row = panelRow(model, 'Port ' + port);
+      const cmd = document.createElement('code');
+      cmd.textContent = 'ygaraty open ' + location.port + ' --with ' + port;
+      row.append(cmd, historyButton('Copy command', e => copyText(cmd.textContent, e.currentTarget)));
+      list.append(row);
+    }
+    if (list.children.length) {
+      list.prepend('Run a command in your terminal to authorize a trusted pair in a new tab.');
+    } else {
+      list.textContent = 'No other ready sessions found. You can also add a private link.';
+    }
+  } catch {
+    list.textContent = 'Discovery unavailable. Use ygaraty ps or add a private link.';
+  } finally {
+    $('refresh-models').disabled = false;
+  }
+}
+
+async function addPeer(value) {
+  const {origin, key} = privateLink(value);
+  const response = await fetch(origin + '/v1/models', {
+    headers:{Authorization:'Bearer ' + key}, signal:AbortSignal.timeout(5000),
+    credentials:'omit', redirect:'error',
+  });
+  if (!response.ok) throw Error();
+  remember(origin, key, (await response.json()).data[0].id);
+}
+
+function remember(origin, key, model) {
+  const name = model + ' · ' + new URL(origin || location.origin).host;
+  const previous = peers.get(origin);
+  peers.set(origin, {key, name, model});
+  if (previous?.name !== name) updateModels();
+}
+
+function updateModels() {
+  const active = $('active-model'), other = $('compare-model');
+  const selected = other.value;
+  active.replaceChildren();
+  other.replaceChildren(new Option('Off', ''));
+  for (const [url, item] of peers) {
+    active.add(new Option(item.name, url));
+    if (url !== apiOrigin) other.add(new Option(item.name, url || location.origin));
+  }
+  active.value = apiOrigin;
+  other.value = selected;
+  if (!other.value) other.selectedIndex = 0;
+  other.disabled = !!controller || other.options.length === 1;
+  syncComparison();
+}
+
+function syncComparison() {
+  if (!$('model-panel').hidden) tabModels();
+  const other = $('compare-model');
+  const enabled = !!other.value;
+  $('compare-note').hidden = !enabled;
+  $('compare-toggle').setAttribute('aria-pressed', String(enabled));
+  $('compare-toggle').textContent = enabled ? 'Stop comparing' : 'Compare';
+  $('message').placeholder = enabled ? 'Ask both models…' : 'Ask anything…';
+  $('session-link').value = (apiOrigin || location.origin) + '/chat#key=••••••';
+  $('model-name').textContent = enabled
+    ? [$('active-model'), other].map(el => el.selectedOptions[0]?.text.split(' · ')[0]).join(' vs ')
+    : $('model').value;
+}
+
+function branch(turns) {
+  if (controller) return;
+  openThread({id: crypto.randomUUID(), messages: turns});
+  persistCurrent('Branch · ');
+}
+
+// Keep number literals, duplicate keys and strings intact when aligning JSON replies.
+function comparisonJSON(text) {
+  const raw = (text.trim().match(/^\x60{3}(?:json)?\s*\n([\s\S]*)\n\x60{3}$/i)?.[1] ?? text).trim();
+  if (!raw.startsWith('{') && !raw.startsWith('[')) return null;
+  try { JSON.parse(raw); } catch { return null; }
+  let depth = 0, out = '';
+  const newline = () => '\n' + '  '.repeat(depth);
+  // Keep short numeric arrays on one line without parsing numbers into floats.
+  const tokens = raw.match(/"(?:\\.|[^"\\])*"|\[[\d.eE+,\s-]{0,48}\]|\{\s*\}|[{}[\],:]|[^\s{}[\],:"]+/g);
+  for (const token of tokens) {
+    if (token.length > 1 && token.startsWith('[')) {
+      out += token.replace(/\s/g, '').replace(/,/g, ', ');
+    } else if (token.startsWith('{') && token.endsWith('}')) {
+      out += '{}';
+    } else if (token === '{' || token === '[') {
+      if (++depth > 48) return null;
+      out += token + newline();
+    } else if (token === '}' || token === ']') {
+      depth--;
+      out += newline() + token;
+    } else if (token === ',') out += ',' + newline();
+    else out += token === ':' ? ': ' : token;
+  }
+  return out;
+}
+
+function comparisonContent(bubble, text) {
+  const json = comparisonJSON(text);
+  if (json == null) return setBubbleContent(bubble, text, true);
+  // Avoid interpreting JSON strings as Markdown.
+  bubble.innerHTML = codeBlock(json, 'JSON');
+}
+
+// Bound the longest-common-subsequence table for long responses.
+function differences(a, b) {
+  if (a.length * b.length > 500000) return null;
+  const width = b.length + 1;
+  const table = new Uint16Array((a.length + 1) * width);
+  const changed = [new Set(a.keys()), new Set(b.keys())];
+  for (let i = a.length; i--;) {
+    for (let j = b.length; j--;) {
+      const k = i * width + j;
+      table[k] = a[i] === b[j] ? 1 + table[k + width + 1] : Math.max(table[k + width], table[k + 1]);
+    }
+  }
+  let i = 0, j = 0;
+  while (i < a.length && j < b.length) {
+    const k = i * width + j;
+    if (a[i] === b[j]) {
+      changed[0].delete(i++);
+      changed[1].delete(j++);
+    } else if (table[k + width] >= table[k + 1]) i++;
+    else j++;
+  }
+  return changed;
+}
+
+function highlightComparison(pair, bubbles) {
+  const groups = bubbles.map(bubble => {
+    const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT);
+    const tokens = [];
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      if (node.parentElement.closest('.code-head,.katex,.think-block')) continue;
+      for (const match of node.data.matchAll(/[\p{L}\p{N}_]+|[^\s]/gu)) {
+        tokens.push({node, offset:match.index, value:match[0]});
+        if (tokens.length > 2000) return null;
+      }
+    }
+    return tokens;
+  });
+  if (groups.some(group => !group?.length)) return;
+  const diff = differences(...groups.map(group => group.map(token => token.value)));
+  if (!diff || !diff.some(set => set.size)) return;
+  diff.forEach((indices, side) => {
+    for (const index of [...indices].reverse()) {
+      const {node, offset, value} = groups[side][index];
+      const part = node.splitText(offset);
+      part.splitText(value.length);
+      const mark = document.createElement('mark');
+      part.replaceWith(mark);
+      mark.append(part);
+    }
+  });
+  const label = document.createElement('label');
+  const toggle = document.createElement('input');
+  toggle.type = 'checkbox';
+  toggle.checked = true;
+  toggle.onchange = () => pair.classList.toggle('no-diff', !toggle.checked);
+  label.append(toggle, 'Highlight differences');
+  pair.querySelector('.pair-title').append(label);
+}
+
+function comparisonLayout(primary, names) {
+  const prompt = primary.row.previousElementSibling;
+  const details = document.createElement('details');
+  details.className = 'shared-prompt';
+  const summary = document.createElement('summary');
+  const preview = document.createElement('span');
+  preview.textContent = prompt.querySelector('.bubble').textContent.slice(0, 250).replace(/\n+/g, '  ·  ');
+  summary.append('Your prompt', preview);
+  prompt.before(details);
+  details.append(summary, prompt);
+  const pair = document.createElement('div');
+  pair.className = 'comparison';
+  const title = document.createElement('div');
+  title.className = 'pair-title';
+  title.textContent = 'Responses';
+  primary.row.before(pair);
+  const alt = addMessage('assistant', 'Waiting…');
+  pair.append(title, primary.row, alt.row);
+  const cards = [primary, alt];
+  cards.forEach(({row}, i) => {
+    const head = document.createElement('div');
+    head.className = 'pair-head';
+    const badge = document.createElement('span');
+    badge.textContent = i ? 'B' : 'A';
+    const name = document.createElement('strong');
+    const host = document.createElement('small');
+    const parts = names[i].split(' · ');
+    host.textContent = parts.pop();
+    name.textContent = parts.join(' · ');
+    name.append(host);
+    head.append(badge, name);
+    row.prepend(head);
+  });
+  return {pair, cards};
+}
+
+function finishComparison({pair, cards}, turn, index) {
+  const {names, stats, alternate, chosen = 0} = turn.comparison;
+  const show = historyButton('Performance', () => {
+    const visible = show.getAttribute('aria-expanded') !== 'true';
+    show.setAttribute('aria-expanded', String(visible));
+    for (const info of pair.querySelectorAll('.stats')) info.hidden = !visible;
+  });
+  show.setAttribute('aria-expanded', String($('show-metrics').checked));
+  pair.querySelector('.pair-title').append(show);
+  cards.forEach(({row, bubble}, i) => {
+    const text = i === chosen ? turn.content : alternate;
+    comparisonContent(bubble, text);
+    const head = row.querySelector('.pair-head');
+    const info = addStats(row, stats[i]);
+    info.hidden = !$('show-metrics').checked;
+    head.after(info);
+    const actions = document.createElement('div');
+    actions.className = 'pair-actions';
+    if (!bubble.querySelector('.code-block:only-child')) {
+      actions.append(historyButton('Copy', e => copyText(text, e.currentTarget)));
+    }
+    actions.append(historyButton('+ Branch', () =>
+      branch([...messages.slice(0, index), {role:'assistant', content:text}])));
+    const use = historyButton('Continue with ' + (i ? 'B' : 'A') + ' →', () => {
+      if (controller || index !== messages.length - 1) return;
+      const match = [...peers].find(([, peer]) => peer.name === names[i]);
+      if (!match) {
+        settings(true);
+        $('models-panel').open = true;
+        $('peer-note').textContent = 'Reconnect ' + names[i] + ' to continue, or branch to use the active model.';
+        $('peer').focus();
+        return;
+      }
+      if (i !== chosen) turn.comparison.alternate = turn.content;
+      turn.comparison.chosen = i;
+      turn.content = text;
+      $('active-model').value = match[0];
+      $('active-model').dispatchEvent(new Event('change'));
+      persistCurrent();
+      renderWholeThread();
+      $('message').focus();
+    }, 'msg-btn use-answer');
+    actions.append(use);
+    row.append(actions);
+    if (turn.comparison.chosen === i) head.classList.add('chosen');
+  });
+  highlightComparison(pair, cards.map(card => card.bubble));
+}
+
+async function compare(primary, payload, signal) {
+  const origin = $('compare-model').value;
+  const peer = peers.get(origin === location.origin ? '' : origin);
+  const names = [peers.get(apiOrigin).name, peer.name];
+  const layout = comparisonLayout(primary, names);
+  const alt = layout.cards[1];
+  alt.row.classList.add('streaming');
+  try {
+    const {answer:content, stats} = await streamReply(
+      alt, {...payload, conversation_id:crypto.randomUUID()}, origin, peer.key, signal, false
+    );
+    comparisonContent(alt.bubble, content);
+    return {layout, names, content, stats};
+  } catch {
+    alt.bubble.textContent = signal.aborted ? 'Comparison stopped.' : 'Comparison failed. Check the second session.';
+  }
+}
+
+function privateLink(value) {
+  const url = new URL(value);
+  const key = new URLSearchParams(url.hash.slice(1)).get('key');
+  if (url.protocol !== 'http:' || !['127.0.0.1','localhost','[::1]'].includes(url.hostname)
+      || url.username || url.password || url.search || url.pathname !== '/chat' || !key
+      || url.origin === location.origin || !['127.0.0.1','localhost','[::1]'].includes(location.hostname)) throw Error();
+  return {origin:url.origin, key};
+}
+
+function chatTurns(turns) {
+  return turns.map(({role, content}) => ({role, content}));
+}
+
+function transcript(turns, format) {
+  const rows = chatTurns(turns);
+  for (const [index, row] of rows.entries()) {
+    const comparison = turns[index].comparison;
+    if (!comparison) continue;
+    const {names, stats, chosen = 0, alternate} = comparison;
+    row.comparison = {
+      selected: chosen ? 'B' : 'A',
+      answers: names.map((model, i) => ({
+        label:i ? 'B' : 'A', model, content:i === chosen ? row.content : alternate, stats:stats[i]
+      }))
+    };
+  }
+  if (format === 'json') return JSON.stringify(rows, null, 2);
+  return rows.map(({role, content, comparison}) => {
+    if (!comparison) return '## ' + role + '\n\n' + content;
+    const answers = comparison.answers.map(a =>
+      '### ' + a.label + ' · ' + a.model + '\n\n' + a.stats + '\n\n' + a.content);
+    return '## assistant · selected ' + comparison.selected + '\n\n' + answers.join('\n\n');
+  }).join('\n\n');
+}
+
+async function attachment(file) {
+  if (file.size > 32768 || !/\.(txt|md|csv|json|py|js)$/i.test(file.name)) throw Error();
+  const body = new TextDecoder('utf-8', {fatal:true}).decode(await file.arrayBuffer());
+  if (body.includes('\0')) throw Error();
+  return '[' + file.name + ']\n' + body + '\n';
+}
+
+if (enhanced) {
+  navigator.serviceWorker?.register('/sw.js').catch(() => {});
+  $('compare-model').onchange = syncComparison;
+  $('worker-toggle').onclick = () => togglePanel('worker-panel', $('worker-panel').hidden);
+  $('switch-model').onclick = () => {
+    togglePanel('model-panel', $('model-panel').hidden);
+    if (!$('model-panel').hidden) {
+      tabModels();
+      discoverSessions();
+    }
+  };
+  $('refresh-models').onclick = discoverSessions;
+  $('add-session').onclick = () => {
+    settings(true);
+    $('models-panel').open = true;
+    $('peer').focus();
+  };
+  $('reconnect').onclick = async () => {
+    if ($('status').textContent.includes('key')) {
+      settings(true);
+      $('connection').open = true;
+      $('key').focus();
+      return;
+    }
+    $('reconnect').disabled = true;
+    setStatus('Connecting…', 'busy');
+    await refreshStatus();
+  };
+  if (sharedKey && initialPeer) {
+    addPeer(initialPeer).catch(() => {
+      settings(true);
+      $('models-panel').open = true;
+      $('peer-note').textContent = 'Could not connect the second session. Check ygaraty ps and try again.';
+    });
+  }
+  initialPeer = null;
+  $('compare-toggle').onclick = () => {
+    if ($('compare-model').value) {
+      $('compare-model').value = '';
+      syncComparison();
+      $('message').focus();
+      return;
+    }
+    settings(true);
+    $('models-panel').open = true;
+    const target = $('compare-model').disabled ? $('peer') : $('compare-model');
+    target.focus();
+    target.scrollIntoView({block:'nearest'});
+  };
+  syncComparison();
+  const peerFeedback = (message, invalid = false) => {
+    $('peer-note').textContent = message;
+    $('peer-note').classList.toggle('error', invalid);
+    $('peer').setAttribute('aria-invalid', String(invalid));
+  };
+  $('peer').oninput = () => peerFeedback('');
+  $('peer').onkeydown = event => {
+    if (event.key === 'Enter' && !event.isComposing) {
+      event.preventDefault();
+      $('connect').click();
+    }
+  };
+  for (const id of ['copy-session', 'copy-link']) {
+    $(id).onclick = async () => {
+      const key = $('key').value;
+      const button = $(id);
+      const feedback = id === 'copy-session' ? $('link-status') : $('peer-note');
+      if (!key) {
+        feedback.textContent = 'No key in this tab. For a background session, run ygaraty open --copy.';
+        return;
+      }
+      const link = (apiOrigin || location.origin) + '/chat#key=' + encodeURIComponent(key);
+      const ok = await writeClipboard(link);
+      feedback.textContent = ok ? 'Private link copied.' : 'Copy failed. Check clipboard permissions.';
+      if (ok) {
+        button.classList.add('copied');
+        setTimeout(() => {
+          button.classList.remove('copied');
+          if (feedback.textContent === 'Private link copied.') feedback.textContent = '';
+        }, 1800);
+      }
+    };
+  }
+  $('connect').onclick = async () => {
+    const value = $('peer').value.trim();
+    $('connect').disabled = true;
+    $('connect').textContent = 'Connecting…';
+    $('peer').disabled = true;
+    peerFeedback('');
+    $('peer').value = '';
+    try {
+      await addPeer(value);
+      peerFeedback('Model added for this tab. Choose it above to switch or compare.');
+    } catch {
+      peerFeedback('Use a private /chat#key=… link from another running local session.', true);
+    } finally {
+      $('connect').textContent = 'Add model';
+      $('connect').disabled = false;
+      $('peer').disabled = false;
+      if ($('peer').getAttribute('aria-invalid') === 'true') $('peer').focus();
+    }
+  };
+  $('active-model').onchange = event => {
+    if (controller) { event.target.value = apiOrigin; return; }
+    apiOrigin = event.target.value;
+    wasReady = false;
+    network = null;
+    workerPanel(null);
+    $('session-bar').textContent = '';
+    contextLimit = 32768;
+    updateContextMeter();
+    setStatus('Connecting…', 'busy');
+    $('key').value = peers.get(apiOrigin).key;
+    $('key').type = 'password';
+    $('api-url').value = (apiOrigin || location.origin) + '/v1';
+    $('compare-model').value = '';
+    updateModels();
+    $('show-key').textContent = 'Show';
+    $('model').value = peers.get(apiOrigin).model;
+    syncComparison();
+    ready = false;
+    $('send').disabled = true;
+    lastPromptTokens = lastCompletionTokens = 0;
+    refreshStatus();
+  };
+  for (const format of ['markdown','json']) {
+    $(format).onclick = () => {
+      const link = document.createElement('a');
+      link.download = 'chat.' + (format === 'json' ? 'json' : 'md');
+      link.href = URL.createObjectURL(new Blob([transcript(messages, format)], {type:'text/plain;charset=utf-8'}));
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    };
+  }
+  $('attach').onclick = () => $('file').click();
+  $('file').onchange = async () => {
+    const file = $('file').files[0], box = $('message'), id = conversation;
+    $('file').value = '';
+    if (!file) return;
+    try {
+      const text = await attachment(file);
+      if (id !== conversation) return;
+      box.value += (box.value ? '\n' : '') + text;
+      box.oninput();
+      box.focus();
+    } catch {
+      $('hint').textContent = 'Choose UTF-8 txt, md, csv, json, py or js up to 32 KiB.';
+    }
+  };
+}
