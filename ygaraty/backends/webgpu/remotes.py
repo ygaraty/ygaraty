@@ -135,6 +135,49 @@ def probe(profile):
         ) from None
 
 
+def transport_lost(returncode):
+    # OpenSSH uses 255 for transport loss. A killed SSH client reports a
+    # negative signal number. Normal stop exits the supervisor separately.
+    return returncode == 255 or returncode < 0
+
+
+def check_runtime(report, command, *, split=False):
+    missing = report.get("missing", {}).get(command, [])
+    if missing:
+        raise ValueError(
+            f"Remote {command} lacks {', '.join(missing)}. "
+            "Update Ygaraty on the remote host."
+        )
+    if command not in report.get("commands", [command]) or (
+        split and report.get("split") is False
+    ):
+        raise ValueError(
+            f"Remote runtime lacks {'split inference' if split else command}. "
+            "Update Ygaraty on the remote host and retry."
+        )
+
+
+def compact_model(args, report):
+    if (
+        args.coordinator == "remote"
+        and args.model.lower() in ("qwen4", "qwen4-35b-a3b")
+        and not args.remote_model
+        and not args.quant
+        and report.get("backend") == "metal"
+        and args.backend in ("auto", "metal")
+        and 0 < (report.get("ram_gib") or 0) <= 24
+    ):
+        if not report.get("compact_qwen4"):
+            raise ValueError(
+                "Qwen4 Q4_K_M can exceed this Mac's memory. "
+                "Supply an IQ2_S checkpoint with --remote-model "
+                "or explicitly choose --quant."
+            )
+        print("Selected cached Qwen4 IQ2_S for limited unified memory.")
+        return report["compact_qwen4"]
+    return None
+
+
 def describe(report):
     return (
         f"{report['version']} · Python {report['python']} · {report['backend']} · "
@@ -167,6 +210,8 @@ def run(args):
                 print(
                     "  " + model["name"] + " · " + ", ".join(model["quants"])
                 )
+        check_runtime(report, "run")
+        check_runtime(report, "join")
         return 0 if report["native"] else 1
     if args.action == "add":
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", args.name):
@@ -259,6 +304,7 @@ def start(argv, args):
         flush=True,
     )
     with socket.socket() as test:
+        test.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         test.bind(("127.0.0.1", args.port))
     if any(
         row["port"] == args.port for row in daemon.load_sessions().values()
@@ -270,6 +316,8 @@ def start(argv, args):
         raise ValueError(
             "Remote native toolchain unavailable. Run ygaraty doctor on the remote."
         )
+    check_runtime(report, "run" if args.coordinator == "remote" else "join")
+    compact = compact_model(args, report)
     if args.quant == "auto":
         from .catalog import auto_quant
 
@@ -316,6 +364,7 @@ def start(argv, args):
     workspace = (args.workspace or root).resolve()
     job = dict(
         profile=profile,
+        compact=compact,
         coordinator=args.coordinator,
         quant=args.quant,
         workspace=str(workspace),
@@ -389,7 +438,10 @@ def supervise(args, job):
                 str(port),
                 *options(args),
             ]
-            if args.remote_model:
+            if job.get("compact"):
+                checkpoint, payload["ngram"] = job["compact"]
+                remote_args.extend(["--checkpoint", checkpoint])
+            elif args.remote_model:
                 path = Path(args.remote_model)
                 if path.name == "bundle.json":
                     remote_args.extend(["--bundle", str(path)])
@@ -453,20 +505,47 @@ def supervise(args, job):
                     payload["args"].extend(["--quant", args.quant])
             elif args.remote_model:
                 payload["gguf"] = args.remote_model
-        for attempt in range(4):
+        from .recovery import requested
+
+        attempt = 0
+        while attempt <= 3:
             if attempt:
                 publish("reconnecting")
                 time.sleep(2**attempt)
+                # A disconnected peer may still be releasing its private port.
+                port = 20000 + secrets.randbelow(40000)
+                payload["port"] = port
+                if remote:
+                    forwarding = [
+                        "-L",
+                        f"127.0.0.1:{args.port}:127.0.0.1:{port}",
+                    ]
+                    remote_args[remote_args.index("--port") + 1] = str(port)
+                else:
+                    forwarding = [
+                        "-R",
+                        f"127.0.0.1:{port}:127.0.0.1:{args.port}",
+                    ]
+                    payload["invite"] = parsed._replace(
+                        netloc=f"127.0.0.1:{port}"
+                    ).geturl()
             link = subprocess.Popen(
                 ssh(job["profile"], *forwarding),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
             )
+            reconnect = False
             try:
                 link.stdin.write(json.dumps(payload).encode() + b"\n")
                 link.stdin.flush()
                 acknowledged = False
+                failures = 0
+                healthy_since = None
                 while link.poll() is None:
+                    if requested():
+                        reconnect = True
+                        attempt = 0
+                        break
                     if local and local.poll() is not None:
                         raise ValueError("Local coordinator stopped")
                     if (
@@ -497,14 +576,32 @@ def supervise(args, job):
                             info = fetch_status(
                                 base, owner.read_text().strip()
                             )
+                            if "state" not in info:
+                                info = fetch_status(
+                                    base,
+                                    owner.read_text().strip(),
+                                    session=True,
+                                )
                         except (ValueError, OSError):
+                            publish("reconnecting")
+                            failures += 1
+                            if failures >= 5:
+                                reconnect = True
+                                break
                             time.sleep(1)
                             continue
-                        ready = info.get("state") == "ready"
-                        if "state" not in info:
-                            ready = bool(info.get("workers")) and all(
-                                w.get("ready") for w in info["workers"]
-                            )
+                        failures = 0
+                        ready = (
+                            info.get("state") == "ready"
+                            and info.get("details", {}).get("warmed")
+                            is not False
+                        )
+                        if ready:
+                            healthy_since = healthy_since or time.monotonic()
+                            if time.monotonic() - healthy_since > 60:
+                                attempt = 0
+                        else:
+                            healthy_since = None
                         publish("ready" if ready else "loading")
                         if ready and args.open_chat and not opened:
                             opened = True
@@ -529,11 +626,15 @@ def supervise(args, job):
                     link.terminate()
                     link.wait()
                 link.stdout.close()
-            if link.returncode != 255:
+            if not reconnect and not transport_lost(link.returncode):
                 raise ValueError(
                     "Remote process exited. Check the remote runtime and model path."
                 )
-        raise ValueError("SSH reconnect attempts exhausted")
+            attempt += 1
+        raise ValueError(
+            f"SSH retries exhausted. Run ygaraty remote check {args.remote} "
+            f"and retry ygaraty reconnect {args.port}."
+        )
     finally:
         if local and local.poll() is None:
             local.send_signal(signal.SIGINT)

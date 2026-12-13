@@ -624,6 +624,10 @@ def main(argv=None):
             return launch.run(args)
         if args.command == "ps":
             return daemon.run_ps(args)
+        if args.command in ("restart", "reconnect"):
+            from . import recovery
+
+            return recovery.run(args)
         if args.command == "stop":
             return daemon.run_stop(args)
         if args.command == "logs":

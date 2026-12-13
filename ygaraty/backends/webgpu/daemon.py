@@ -49,6 +49,29 @@ def _identity(pid):
         return None
 
 
+def failed_file():
+    path = sessions_file()
+    return path.with_suffix(".failed.json")
+
+
+def failed_sessions():
+    try:
+        return json.loads(failed_file().read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def record_failure(entry):
+    # Keep the most recent attempt per ID, without old private URLs.
+    failures = failed_sessions()
+    row = current_session(entry)
+    for field in ("state_file", "chat_url", "api_url"):
+        row.pop(field, None)
+    row.update(state="failed", ended_at=int(time.time()))
+    failures[row["id"]] = row
+    save_sessions(failures, failed_file())
+
+
 def load_sessions(prune: bool = True) -> dict[str, dict]:
     path = sessions_file()
     if not path.is_file():
@@ -65,23 +88,29 @@ def load_sessions(prune: bool = True) -> dict[str, dict]:
              and ("identity" not in v or v["identity"] == _identity(v["pid"]))}
     if len(alive) != len(data):
         for sid in data.keys() - alive.keys():
+            record_failure(data[sid])
             _forget_state(data[sid])
         save_sessions(alive)
     return alive
 
 
-def save_sessions(data: dict[str, dict]) -> None:
-    path = sessions_file()
+def save_sessions(data: dict[str, dict], path=None) -> None:
+    import tempfile
+
+    path = path or sessions_file()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
-    tmp.chmod(0o600)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as out:
+        json.dump(data, out, indent=2, sort_keys=True)
+        tmp = Path(out.name)
     tmp.replace(path)
 
 
 def register_session(entry: dict) -> dict:
     data = load_sessions(prune=True)
     sid = entry["id"]
+    failures = failed_sessions()
+    if failures.pop(sid, None):
+        save_sessions(failures, failed_file())
     data[sid] = entry
     save_sessions(data)
     return entry
@@ -91,6 +120,7 @@ def _forget_state(entry):
     path = Path(entry.get("state_file") or ".")
     if path.parent == sessions_file().parent and re.fullmatch(r"startup-[0-9a-f]{32}\.json", path.name):
         path.unlink(missing_ok=True)
+        path.with_suffix('.reconnect').unlink(missing_ok=True)
 
 
 def unregister_session(sid: str) -> None:
@@ -177,6 +207,17 @@ def start_background(argv: list[str], args, *, remote_job=None) -> int:
     workspace.mkdir(parents=True, exist_ok=True)
     log_path = workspace / "ygaraty.log"
 
+    from .recovery import recipe
+
+    restart = recipe(argv, remote_job)
+    remote = getattr(args, "remote", None)
+    sid = f"{slug}-{port}"
+    metadata = dict(
+        id=sid, model=model, host=host, port=port, restart=restart,
+        remote=",".join(remote) if isinstance(remote, list) else remote,
+        coordinator=getattr(args, "coordinator", None) or "local",
+        workspace=str(workspace), log_file=str(log_path), started_at=int(time.time()),
+    )
     cmd = build_background_command(argv)
     state_file = sessions_file().parent / f"startup-{uuid.uuid4().hex}.json"
     state_file.parent.mkdir(parents=True, exist_ok=True)
@@ -200,31 +241,19 @@ def start_background(argv: list[str], args, *, remote_job=None) -> int:
         with log_path.open("rb") as log:
             log.seek(offset)
             tail = log.read().decode(errors="replace").splitlines()[-15:]
+        record_failure(dict(metadata, pid=proc.pid, state_file=str(state_file)))
         state_file.unlink(missing_ok=True)
         raise ValueError(f"Background session exited early (code {proc.returncode}). "
                          f"Log ({log_path}):\n" + redact("\n".join(tail)))
-    identity = _identity(proc.pid) if remote_job else None
+    identity = _identity(proc.pid)
     if remote_job and not identity:
         proc.terminate()
         raise ValueError("Cannot verify remote supervisor identity")
-    remote = getattr(args, "remote", None)
-    sid = f"{slug}-{port}"
-    entry = register_session(
-        dict(
-            id=sid,
-            pid=proc.pid,
-            **({"identity": identity} if remote_job else {}),
-            model=model,
-            host=host,
-            port=port,
-            remote=",".join(remote) if isinstance(remote, list) else remote,
-            coordinator=getattr(args, "coordinator", None) or "local",
-            state_file=str(state_file), state="starting", chat_url=None, api_url=None,
-            workspace=str(workspace),
-            log_file=str(log_path),
-            started_at=int(time.time()),
-        )
-    )
+    entry = register_session(dict(
+        metadata, pid=proc.pid,
+        **({"identity": identity} if identity else {}),
+        state_file=str(state_file), state="starting", chat_url=None, api_url=None,
+    ))
     print(f"Started background session {entry['id']} (pid {entry['pid']})")
     if isinstance(remote, list):
         print(f"  Worker progress: ygaraty status {sid}")
@@ -274,6 +303,15 @@ def add_parsers(commands):
     ps = commands.add_parser("ps", help="List running background Ygaraty sessions")
     ps.add_argument("--json", action="store_true", help="Output sessions as JSON")
 
+    ps.add_argument("--failed", action="store_true", help="Show failed sessions and their logs")
+    for name in ("restart", "reconnect"):
+        action = commands.add_parser(name, help="Restart a managed session" if name == "restart"
+                                     else "Recover an SSH session")
+        target = action.add_mutually_exclusive_group()
+        target.add_argument("target", nargs="?", help="Session ID, port, or PID")
+        if name == "restart":
+            target.add_argument("--all", action="store_true", help="Restart all running sessions")
+
     stop = commands.add_parser("stop", help="Stop a background Ygaraty session")
     stop.add_argument("target", nargs="?", help="Session ID, port, or PID (optional if only one is running)")
     stop.add_argument("--all", action="store_true", help="Stop all running background sessions")
@@ -293,12 +331,21 @@ def add_parsers(commands):
 
 def run_ps(args) -> int:
     sessions = load_sessions(prune=True)
+    if getattr(args, "failed", False):
+        sessions = failed_sessions()
     for sid, entry in sessions.items():
         row = current_session(entry).copy()
+        row.pop("restart", None)
         row["chat_url"] = (row.get("chat_url") or "").split("#")[0]
         sessions[sid] = row
     if getattr(args, "json", False):
         print(json.dumps(list(sessions.values()), indent=2))
+        return 0
+    if getattr(args, "failed", False):
+        for sid, entry in sessions.items():
+            print(f"{sid} · failed · {entry['log_file']} · ygaraty logs {sid}")
+        if not sessions:
+            print("No failed sessions.")
         return 0
     if not sessions:
         print("No running background sessions. Start one with: ygaraty run MODEL --bg")
@@ -367,14 +414,16 @@ def run_stop(args) -> int:
 
 def run_logs(args) -> int:
     sessions = load_sessions(prune=True)
-    entry = _resolve_target(sessions, getattr(args, "target", None))
+    from .recovery import resolve
+
+    entry = resolve(sessions, getattr(args, "target", None))
     log_path = Path(entry["log_file"])
     if not log_path.is_file():
         raise ValueError(f"Log file not found: {log_path}")
     lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
     for line in lines[-max(1, args.lines):]:
         print(redact(line))
-    if getattr(args, "follow", False):
+    if getattr(args, "follow", False) and entry["id"] in sessions:
         try:
             with open(log_path, "r", encoding="utf-8", errors="replace") as f:
                 f.seek(0, os.SEEK_END)

@@ -46,6 +46,42 @@ ygaraty remote remove studio
 
 Removing a profile keeps cached models and does not stop running sessions.
 
+## Recover a session
+
+```sh
+ygaraty ps
+ygaraty status 8765
+ygaraty reconnect 8765
+ygaraty ps --failed
+ygaraty logs 8765
+ygaraty restart 8765
+ygaraty restart --all
+```
+
+A reconnect interrupts in-flight replies. A local coordinator stays up while
+its SSH workers rejoin. A remote coordinator runs under the SSH lease and
+restarts with its worker. The private remote port can change while the local
+URL and workspace stay the same. Check status before retrying a prompt.
+
+After an unexpected exit, use the session ID or port to read the log and
+restart. Reconnecting an exited SSH session also starts it again. The failed
+list keeps the last failure per session ID until a successful relaunch.
+An explicit stop removes the session. `restart --all` acts on running entries
+only, so it leaves stopped and failed jobs alone.
+
+Restart repeats the original launch command in its working directory. Keep
+that directory, configuration and SSH profile available. A changed SSH
+destination requires an explicit new launch. Sessions from older releases and
+commands containing URLs or inline credentials may lack a replayable command.
+Launch those again manually. Use `remote check` to check the remote CLI
+options before upgrading a host.
+
+For a single remote Metal Mac with up to 24 GiB of unified memory,
+`ygaraty run qwen4-35b-a3b --remote studio` prefers a cached IQ2_S trunk
+with a matching n-gram table. If unavailable, supply a compatible
+`--remote-model` checkpoint or choose an explicit `--quant`. The larger
+Q4_K_M can fail during the first Metal forward pass on this hardware.
+
 ## Split a model across SSH workers
 
 Install Ygaraty on each machine. Use one profile per physical GPU host.

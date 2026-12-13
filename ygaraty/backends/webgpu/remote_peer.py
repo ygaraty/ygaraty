@@ -4,13 +4,69 @@ import json
 import os
 import re
 import select
-import tempfile
 import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+
+
+def compact_qwen4():
+    """Find a cached IQ2_S trunk and matching PLE table."""
+    from ygaraty.backends.webgpu.checkpoints.qwen4_ple import NgramConfig
+    from ygaraty.backends.webgpu.checkpoints.source import read_header
+
+    models = Path.home() / ".cache/ygaraty/models"
+    for first in sorted(
+        models.glob("qwen4-35b-a3b*/*IQ2_S-00001-of-00002.gguf")
+    ):
+        header = read_header(first)
+        config = NgramConfig.from_header(header)
+        rows = max(o + n for o, n in zip(config.offsets, config.sizes))
+        key = header.tensors[
+            f"blk.{header.get('ple.layers')[0]}.ple_key.weight"
+        ]
+        for path in [
+            first.with_name(first.name.replace("-00001-", "-00002-")),
+            *sorted(models.glob("qwen4-35b-a3b/*/*-00002-of-*.gguf")),
+        ]:
+            if not path.is_file():
+                continue
+            table = read_header(path).tensors.get(
+                "per_layer_token_embd.weight"
+            )
+            source = path.with_name(path.name.replace("-00002-", "-00001-"))
+            if (
+                table
+                and source.is_file()
+                and table.kind in {"IQ4_NL", "Q8_0", "BF16"}
+                and len(table.shape) == 2
+                and table.shape[0] >= rows
+                and table.shape[1] * len(config.offsets) == key.shape[-1]
+                and table.offset + table.nbytes <= path.stat().st_size
+                and NgramConfig.from_header(read_header(source)) == config
+            ):
+                return str(first), str(path)
+    return None
+
+
+def diagnostics_tail(text):
+    """The peer's stdout is reserved for its private handshake."""
+    for line in text.splitlines()[-60:]:
+        if re.search(
+            r"(?i)key|https?://|secret|bearer|password|token\s*[:=]"
+            r"|credential|authorization",
+            line,
+        ):
+            continue
+        if re.search(
+            r"(?i)error:|^ygaraty-qwen4-worker:|^Qwen4 warmup"
+            r"|^\[metal|^Coordinator HTTP",
+            line,
+        ):
+            yield line[:320]
 
 
 def check():
@@ -79,10 +135,52 @@ def check():
         [sys.executable, "-m", "ygaraty", "--version"], text=True
     ).strip()
     backend = report["recommended_backend"]
+    from ygaraty.backends.webgpu import cli
+
+    _, parser = cli.build_parser()
+    commands = parser.choices
+    required = {
+        "run": {
+            "--workers",
+            "--warmup",
+            "--workspace",
+            "--no-terminal-chat",
+            "--backend",
+            "--slots",
+            "--speculative",
+            "--route",
+            "--host",
+            "--port",
+        },
+        "join": {"--runtime"},
+    }
+    missing = {
+        name: sorted(flags.difference(commands[name]._option_string_actions))
+        for name, flags in required.items()
+        if name in commands
+    }
+    compact = None
+    if backend == "metal" and 0 < (memory or 0) <= 24:
+        try:
+            compact = compact_qwen4()
+        except (
+            ImportError,
+            ValueError,
+            OSError,
+            KeyError,
+            TypeError,
+            IndexError,
+            EOFError,
+        ):
+            pass
     print(
         json.dumps(
             dict(
                 version=version,
+                commands=sorted(commands),
+                missing=missing,
+                split="join" in commands and "launch" in commands,
+                compact_qwen4=compact,
                 python=report["python"],
                 backend=backend,
                 native=bool(report.get(backend + "_toolchain")),
@@ -104,6 +202,8 @@ def run(job):
         if option in cmd:
             index = cmd.index(option) + 1
             cmd[index] = os.path.expanduser(cmd[index])
+    if job.get("ngram"):
+        os.environ["YGARATY_QWEN4_NGRAM_GGUF"] = job["ngram"]
     if job.get("gguf"):
         os.environ["YGARATY_GGUF"] = str(Path(job["gguf"]).expanduser())
     if job.get("invite"):
@@ -144,16 +244,16 @@ def run(job):
                 if not sys.stdin.buffer.readline():
                     break
             else:
-                break
+                # The laptop may have slept longer than the lease. Tell its
+                # supervisor that this was transport loss, not a model crash.
+                print("SSH heartbeat expired", file=sys.stderr)
+                sys.exit(255)
         if child.poll() is not None:
             errors.seek(0)
-            for line in (
-                errors.read().decode(errors="replace").splitlines()[-12:]
+            for line in diagnostics_tail(
+                errors.read().decode(errors="replace")
             ):
-                if "error:" in line.lower() and not re.search(
-                    r"[?#&](?:key|owner)=|https?://|secret|bearer", line, re.I
-                ):
-                    print(line[:320], file=sys.stderr)
+                print(line, file=sys.stderr)
             sys.exit(child.returncode or 1)
     finally:
         errors.close()

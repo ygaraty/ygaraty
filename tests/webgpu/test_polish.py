@@ -221,7 +221,12 @@ class PolishTests(unittest.TestCase):
         args = SimpleNamespace(url="http://localhost:8765", key="test", insecure=False, json=False)
         worker = dict(slot=0, ready=False, failed=False, layers=[0, 40])
         status = dict(model="qwen4", workers=[worker])
-        with patch.object(status_command, "fetch_status", return_value=status):
+        session = dict(state="ready", details=dict(warmed=False))
+
+        def fetch(*args, **kwargs):
+            return session if kwargs.get("session") else status
+
+        with patch.object(status_command, "fetch_status", side_effect=fetch):
             def check(code, label):
                 out = io.StringIO()
                 with redirect_stdout(out):
@@ -230,6 +235,8 @@ class PolishTests(unittest.TestCase):
 
             check(3, "Worker A: not ready")
             worker.update(ready=True)
+            check(3, "Worker A: ready")
+            session["details"]["warmed"] = True
             check(0, "Worker A: ready")
             status["workers"].append(dict(slot=1, ready=False, failed=True))
             check(3, "Worker B: failed")

@@ -257,6 +257,7 @@ class Session:
         self.warmup_enabled = bool(warmup)
         self.warmed = not self.warmup_enabled
         self._warmup_started = False
+        self.warmup_failed = False
         self.available = set(range(max_chats))
         self.prefix_flights = {}
         self.warm_slots = {}  # Idle slot -> (conversation, prefill settings, consumed IDs), oldest first.
@@ -497,8 +498,9 @@ class Session:
                 with self.chat_lock:
                     self.warm_slots.clear()
             except Exception as err:
-                print(f"Qwen4 warmup warning: {err}", flush=True)
-            finally:
+                self.warmup_failed = True
+                print(f"Qwen4 warmup error: {err}", flush=True)
+            else:
                 self.warmed = True
 
         threading.Thread(target=_run, name="qwen4-warmup", daemon=True).start()

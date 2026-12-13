@@ -1,7 +1,7 @@
 # Ygaraty polish roadmap
 
 Start with the path from installation to a successful reply. Check each release
-with a cold cache, a warm cache and a disconnected worker. P0 through P3 are implemented. The checks below cover the main user workflows.
+with a cold cache, a warm cache and a disconnected worker. P0 through P4 are implemented. The checks below cover the main user workflows.
 
 ## P0 · Reliable first conversation
 
@@ -73,3 +73,14 @@ See [split inference over SSH](ssh.md#split-a-model-across-ssh-workers).
   only missing stage weights to workers. Use FP32 between native stages.
 - Report preparation, transfer and readiness for each worker. Stop the
   coordinator, owned workers and SSH forwards with one session selector.
+
+## P4 · Reliability and recovery
+
+- Preserve worker errors and failed session logs, filter credentials and
+  check remote CLI capabilities before starting.
+- On 24 GiB Metal hosts, prefer a compatible cached IQ2_S Qwen4 model.
+  Wait for successful warmup before reporting readiness.
+- Recover from SSH loss with fresh remote ports and bounded retries.
+  Support manual reconnect and restart with the original session settings.
+- Verify a real chat request before and after reconnect and restart.
+  See [recovery procedures](ssh.md#recover-a-session).

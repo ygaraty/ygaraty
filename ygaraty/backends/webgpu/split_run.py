@@ -1,10 +1,8 @@
 """One loopback coordinator, ordered native stages and two-way SSH pipes."""
 
 import contextlib
-from dataclasses import replace
 import json
 import os
-from pathlib import Path
 import re
 import secrets
 import signal
@@ -13,9 +11,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import webbrowser
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
-import webbrowser
 
 from . import daemon, remotes
 from .model_registry import load
@@ -134,9 +134,9 @@ def budget(report, limit):
 def placement(header, model, budgets):
     from ygaraty.compiler.gguf_planner import (
         WorkerProfile,
+        evaluate_stage,
         extract_gguf_profile,
         plan_distributed_stages,
-        evaluate_stage,
     )
 
     profile = extract_gguf_profile(header, context=model["context"])
@@ -329,6 +329,7 @@ def start_split(argv, args):
     if args.json:
         raise ValueError("Use --dry-run with --json")
     with socket.socket() as test:
+        test.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         test.bind(("127.0.0.1", args.port))
     if any(
         entry["port"] == args.port for entry in daemon.load_sessions().values()
@@ -342,6 +343,7 @@ def start_split(argv, args):
     for name, p in zip(args.remote, profiles):
         report = remotes.probe(p)
         print(f"  {name} · {remotes.describe(report)}", flush=True)
+        remotes.check_runtime(report, "join", split=True)
         if not report["native"] or report["backend"] not in (
             "metal",
             "vulkan",
@@ -358,9 +360,11 @@ def start_split(argv, args):
     print(
         f"  Model source · {args.remote[index]} · {model['quant']}", flush=True
     )
-    args.workspace = (
-        daemon.sessions_file().parent / "remote" / secrets.token_hex(12)
-    )
+    root = daemon.sessions_file().parent / "remote"
+    restart = os.environ.pop("YGARATY_SPLIT_RESTART", None)
+    args.workspace = Path(restart) if restart else root / secrets.token_hex(12)
+    if args.workspace.parent != root:
+        raise ValueError("Invalid split restart workspace")
     return daemon.start_background(
         argv,
         args,
@@ -468,24 +472,39 @@ def host(args, model, root, profiles, paths, progress, bundle):
     env = os.environ.copy()
     env.pop("YGARATY_BACKGROUND_STATE", None)
     children = [None] * len(paths)
+    from .recovery import requested
+
     retries = [0] * len(paths)
+    retry_at = [0.0] * len(paths)
+    healthy_since = None
     opened = False
     keys = root / "keys"
     coordinator = subprocess.Popen(cmd, env=env)
     try:
         deadline = time.monotonic() + 300
         while coordinator.poll() is None:
+            if requested():
+                close_workers(children)
+                children = [None] * len(paths)
+                retries = [0] * len(paths)
+                deadline = time.monotonic() + 180
+                for index in range(len(paths)):
+                    progress.update(index, "reconnecting")
             for i, proc in enumerate(children):
                 if not proc:
                     continue
                 if proc.poll() is not None:
                     with contextlib.suppress(BrokenPipeError):
                         proc.stdin.close()
-                    if proc.returncode != 255 or retries[i] >= 3:
+                    if (
+                        not remotes.transport_lost(proc.returncode)
+                        or retries[i] >= 3
+                    ):
                         raise ValueError(
                             f"{args.remote[i]} worker stopped (exit {proc.returncode})"
                         )
                     retries[i] += 1
+                    retry_at[i] = time.monotonic() + 2 ** retries[i]
                     children[i] = None
                     progress.update(i, "reconnecting")
                     deadline = time.monotonic() + 180
@@ -510,7 +529,10 @@ def host(args, model, root, profiles, paths, progress, bundle):
             # each previous range is occupied before requesting the next.
             for i, worker in enumerate(workers):
                 if children[i] is None:
-                    if worker["state"] == "waiting":
+                    if (
+                        worker["state"] == "waiting"
+                        and time.monotonic() >= retry_at[i]
+                    ):
                         progress.update(i, "joining")
                         children[i] = join(
                             profiles[i], paths[i], args.port, invite
@@ -527,7 +549,12 @@ def host(args, model, root, profiles, paths, progress, bundle):
                     break
             ready = info["state"] == "ready" and all(children)
             progress.publish("ready" if ready else "loading")
+            if not ready:
+                healthy_since = None
             if ready:
+                healthy_since = healthy_since or time.monotonic()
+                if time.monotonic() - healthy_since > 60:
+                    retries = [0] * len(paths)
                 deadline = time.monotonic() + 180
                 if args.open_chat and not opened:
                     opened = True

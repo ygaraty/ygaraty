@@ -32,6 +32,8 @@ Manage sessions
   ps                   List background sessions
   open [TARGET]        Open chat or use --copy for the private link
   logs [TARGET]        Show background session logs
+  restart [TARGET]     Relaunch a session or --all running sessions
+  reconnect [TARGET]   Recover an SSH session
   stop [TARGET]        Stop a background session
   status [URL]         Check server readiness and worker statistics
   toba                 Open the macOS Tobá client for a session

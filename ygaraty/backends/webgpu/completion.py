@@ -143,7 +143,7 @@ def _suggest(prefix, words):
                 for origin, _, name, _, _ in models_cache.cached_groups()
                 if origin != "hf-hub"
             )
-        if command in {"open", "stop", "logs", "connect", "status"}:
+        if command in {"open", "stop", "logs", "connect", "status", "restart", "reconnect"}:
             items.extend(
                 sid
                 for sid, row in daemon.load_sessions(prune=False).items()
