@@ -86,12 +86,16 @@ def lower_tape_to_stage_ir(
         return buf_name
 
     # Shared scratch buffers
-    is_q3moe = cfg.get("family") == "qwen3moe"
+    is_q3moe = cfg.get("family") in ("qwen3moe", "bienenelfe1")
+    is_bienenelfe = cfg.get("family") == "bienenelfe1"
     inter = int(cfg.get("intermediate", hidden * 3))
     builder.buffer("ids", 512 * 4)
     builder.buffer("x", hidden * hc * 4)
     builder.buffer("h", max(hidden, cfg.get("vh", 0)*cfg.get("dh", 0),
                             cfg.get("heads", 0)*cfg.get("head_dim", 0)) * 4)
+    if is_bienenelfe:
+        builder.buffer("mlp_out", hidden * 4)
+        builder.buffer("shexp_mid", int(cfg.get("shared_ffn", hidden)) * 4)
     if not is_q3moe:
         builder.buffer("mlp_act", max(inter, hidden) * 4)
         builder.buffer("mlp_up", max(inter, hidden) * 4)
@@ -146,7 +150,7 @@ def lower_tape_to_stage_ir(
             continue
         elif op == "embedding":
             w = _gguf("w_token_embd", a.get("weight"))
-            if cfg.get("family") in ("qwen35", "qwen3moe"):
+            if cfg.get("family") in ("qwen35", "qwen3moe", "bienenelfe1"):
                 meta = tensors[a["weight"]]
                 embedding = {"Q4_K": "embed_q4k", "Q6_K": "embed_q6k"}.get(meta["kind"])
                 if embedding is None:
@@ -190,7 +194,7 @@ def lower_tape_to_stage_ir(
                 bufs,
                 (1, 1, 1),
                 push=([hidden, 1, hidden, hidden, hidden, hidden, 0, eps_bits]
-                      if cfg.get("family") in ("qwen35", "qwen3moe") else [layer, a["hidden"], 0, 0]),
+                      if cfg.get("family") in ("qwen35", "qwen3moe", "bienenelfe1") else [layer, a["hidden"], 0, 0]),
             )
         elif op == "fused_qkv_gate_ab":
             layer = a["layer"]
@@ -314,17 +318,21 @@ def lower_tape_to_stage_ir(
             partial = "attention_partials"
             if partial not in builder.names:
                 builder.buffer(partial, a["heads"] * tiles * (a["head_dim"] + 4) * 4)
-            args = [a["heads"], a["kv_heads"], a["head_dim"], 0,
-                    int(cfg.get("rotary", a["head_dim"])), a["context"], base_bits, tile]
+            qk_rotary = int(a.get("rotary", cfg.get("rotary", a["head_dim"])))
+            window = int(a.get("window", 0))
+            qk_args = [a["heads"], a["kv_heads"], a["head_dim"], 0,
+                       qk_rotary, a["context"], base_bits, tile]
+            attn_args = [a["heads"], a["kv_heads"], a["head_dim"], 0,
+                         window, a["context"], base_bits, tile]
             qw = _gguf(f"q_norm_{layer}", a.get("weight_qn") or f"blk.{layer}.attn_q_norm.weight")
             kw = _gguf(f"k_norm_{layer}", a.get("weight_kn") or f"blk.{layer}.attn_k_norm.weight")
             builder.emit_dispatch("q3moe_qk", ["qkv_buf", qw, kw, kv_name],
                                   (a["heads"] + a["kv_heads"], 1, 1),
-                                  push=args, push_patches=[(3, "position")])
+                                  push=qk_args, push_patches=[(3, "position")])
             builder.emit_dispatch("q3moe_attention_tile", ["qkv_buf", kv_name, partial],
-                                  (tiles, a["heads"], 1), push=args, push_patches=[(3, "position")])
+                                  (tiles, a["heads"], 1), push=attn_args, push_patches=[(3, "position")])
             builder.emit_dispatch("q3moe_attention_merge", [partial, "h"],
-                                  (a["heads"], 1, 1), push=args, push_patches=[(3, "position")])
+                                  (a["heads"], 1, 1), push=attn_args, push_patches=[(3, "position")])
         elif op == "qwen3moe_router":
             layer = a["layer"]
             wn = _gguf(f"w_{layer}_ffn_norm", a.get("weight_norm"))
@@ -340,12 +348,21 @@ def lower_tape_to_stage_ir(
                 (_ceildiv(a["experts"], 8), 1, 1),
                 push=router_push,
             )
-            builder.emit_dispatch(
-                "q3moe_topk_softmax",
-                ["router_logits", "expert_ids", "expert_weights"],
-                (1, 1, 1),
-                push=router_push,
-            )
+            if a.get("weight_bias"):
+                wb = _gguf(f"w_{layer}_exp_bias", a.get("weight_bias"))
+                builder.emit_dispatch(
+                    "q3moe_topk_sigmoid_bias",
+                    ["router_logits", wb, "expert_ids", "expert_weights"],
+                    (1, 1, 1),
+                    push=router_push,
+                )
+            else:
+                builder.emit_dispatch(
+                    "q3moe_topk_softmax",
+                    ["router_logits", "expert_ids", "expert_weights"],
+                    (1, 1, 1),
+                    push=router_push,
+                )
         elif op == "qwen3moe_fgu":
             layer = a["layer"]
             wg = _gguf(f"w_{layer}_gate_exps", a.get("weight_gate"))
@@ -375,22 +392,70 @@ def lower_tape_to_stage_ir(
             layer = a["layer"]
             wd = _gguf(f"w_{layer}_down_exps", a.get("weight_down"))
             d_meta = tensors[a["weight_down"]]
-            if d_meta["kind"] not in ("Q4_K", "Q5_K", "Q6_K"):
-                raise ValueError(f"Unsupported Qwen3-MoE down expert format: {d_meta['kind']}")
+            if d_meta["kind"] not in ("Q4_K", "Q5_K", "Q6_K", "Q8_0", "Q5_0"):
+                raise ValueError(f"Unsupported MoE down expert format: {d_meta['kind']}")
             d_exp = d_meta["nbytes"] // a["experts"]
             down_kernel = {
                 "Q4_K": "q3moe_down_res_q4k",
                 "Q5_K": "q3moe_down_res_q5k",
                 "Q6_K": "q3moe_down_res_q6k",
+                "Q8_0": "q3moe_down_res_q8_0",
+                "Q5_0": "q3moe_down_res_q5_0",
             }[d_meta["kind"]]
+            out_buf = a.get("out_buf", "x")
+            overwrite = 1 if out_buf != "x" else 0
             builder.emit_dispatch(
                 down_kernel,
-                [wd, "moe_fgu_out", "expert_ids", "expert_weights", "x"],
+                [wd, "moe_fgu_out", "expert_ids", "expert_weights", out_buf],
                 (_ceildiv(a["hidden"], 8), 1, 1),
                 push=[
                     a["hidden"], a["expert_ffn"], a["top_k"], 1,
-                    d_exp // a["hidden"], d_exp, 0, 0,
+                    d_exp // a["hidden"], d_exp, overwrite, 0,
                 ],
+            )
+        elif op == "qwen3moe_shexp":
+            layer = a["layer"]
+            wg = _gguf(f"w_{layer}_gate_shexp", a.get("weight_gate"))
+            wu = _gguf(f"w_{layer}_up_shexp", a.get("weight_up"))
+            wd = _gguf(f"w_{layer}_down_shexp", a.get("weight_down"))
+            g_meta = tensors[a["weight_gate"]]
+            u_meta = tensors[a["weight_up"]]
+            d_meta = tensors[a["weight_down"]]
+            if g_meta["kind"] != "Q4_K" or u_meta["kind"] != "Q4_K":
+                raise ValueError(f"Unsupported shared expert gate/up format: {g_meta['kind']}, {u_meta['kind']}")
+            if d_meta["kind"] not in ("Q8_0", "Q5_0"):
+                raise ValueError(f"Unsupported shared expert down format: {d_meta['kind']}")
+            shared_ffn = a["shared_ffn"]
+            builder.emit_dispatch(
+                "q3moe_shexp_fgu_q4k",
+                [wg, wu, "moe_h", "shexp_mid"],
+                (_ceildiv(shared_ffn, 8), 1, 1),
+                push=[
+                    a["hidden"], shared_ffn, 1, 1,
+                    g_meta["nbytes"] // shared_ffn, g_meta["nbytes"],
+                    u_meta["nbytes"] // shared_ffn, u_meta["nbytes"],
+                ],
+            )
+            sh_down_kernel = {"Q8_0": "q3moe_shexp_down_q8_0", "Q5_0": "q3moe_shexp_down_q5_0"}[d_meta["kind"]]
+            builder.emit_dispatch(
+                sh_down_kernel,
+                [wd, "shexp_mid", a.get("out_buf", "mlp_out")],
+                (_ceildiv(a["hidden"], 8), 1, 1),
+                push=[
+                    a["hidden"], shared_ffn, 1, 1,
+                    d_meta["nbytes"] // a["hidden"], d_meta["nbytes"], 0, 0,
+                ],
+            )
+        elif op == "post_norm_residual":
+            layer = a["layer"]
+            role = a.get("role", "post_norm")
+            wn = _gguf(f"w_{layer}_{role}", a.get("weight"))
+            eps_bits = struct.unpack("<I", struct.pack("<f", float(a.get("eps", 1e-6))))[0]
+            builder.emit_dispatch(
+                "q3moe_post_norm_res",
+                [a.get("src_buf", "mlp_out"), wn, "x"],
+                (1, 1, 1),
+                push=[a["hidden"], 1, eps_bits, 0],
             )
         elif op == "fused_gate_up_swiglu":
             layer = a["layer"]
@@ -535,7 +600,7 @@ def lower_tape_to_stage_ir(
                 (_ceildiv(a["hidden"], 64), 1, 1),
                 push=[a["layer"], a["top_k"], a["hidden"], a["hc"]],
             )
-        elif op == "matmul" and cfg.get("family") not in ("qwen35", "qwen3moe") and a.get("role") == "lm_head":
+        elif op == "matmul" and cfg.get("family") not in ("qwen35", "qwen3moe", "bienenelfe1") and a.get("role") == "lm_head":
             w = _gguf("w_output", a.get("weight"))
             if w:
                 builder.emit_dispatch(
@@ -551,7 +616,7 @@ def lower_tape_to_stage_ir(
                 raise ValueError(f"{weight}: unsupported dense projection format {kind}")
             rows, cols = meta["shape"]
             w = _gguf(f"w_{a.get('layer', 0)}_{role}", weight)
-            output = {"lm_head": "logits", "ffn_gate": "mlp_up", "ffn_up": "mlp_act"}.get(
+            output = {"lm_head": "logits", "ffn_gate": "mlp_up", "ffn_up": "mlp_act", "attn_out": "mlp_out"}.get(
                 role, "qkv_buf"
             )
             fast_head = (

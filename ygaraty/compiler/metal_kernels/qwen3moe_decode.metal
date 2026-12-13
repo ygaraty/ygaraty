@@ -138,7 +138,10 @@ kernel void q3moe_attention_tile(device const float *packed [[buffer(0)]],
                                  uint2 group [[threadgroup_position_in_grid]],
                                  uint lane [[thread_index_in_simdgroup]]) {
     uint start = group.x * p.tile;
-    if (start > p.pos) return;
+    uint min_pos = (p.rotary > 0u && p.pos + 1u > p.rotary) ? (p.pos + 1u - p.rotary) : 0u;
+    uint s = max(start, min_pos);
+    uint end = min(start + p.tile, p.pos + 1u);
+    if (s >= end) return;
     uint head = group.y, kid = head / (p.heads / p.kvHeads);
     uint stride = p.kvHeads * p.dim, slots = (p.capacity + p.tile - 1u) / p.tile;
     device const float4 *q = reinterpret_cast<device const float4 *>(packed + head * p.dim);
@@ -146,9 +149,8 @@ kernel void q3moe_attention_tile(device const float *packed [[buffer(0)]],
     float high = -INFINITY, den = 0.0f;
     float inv_sqrt_d = rsqrt(float(p.dim));
     ulong v_off4 = (ulong(p.capacity) * stride) / 4u;
-    uint end = min(start + p.tile, p.pos + 1u);
 
-    for (uint t = start; t < end; ++t) {
+    for (uint t = s; t < end; ++t) {
         device const half4 *k = reinterpret_cast<device const half4 *>(kv + ulong(t) * stride + kid * p.dim);
         device const half4 *v = k + v_off4;
         float score = simd_sum(dot(qa, float4(k[lane]))) * inv_sqrt_d;
@@ -169,10 +171,12 @@ kernel void q3moe_attention_merge(device const float *partial [[buffer(0)]],
                                   uint j [[thread_index_in_threadgroup]]) {
     if (j >= p.dim) return;
     uint slots = (p.capacity + p.tile - 1u) / p.tile;
-    device const float *row = partial + ulong(head * slots) * (p.dim + 4u);
-    float high = -INFINITY, den = 0.0f, acc = 0.0f;
+    uint min_pos = (p.rotary > 0u && p.pos + 1u > p.rotary) ? (p.pos + 1u - p.rotary) : 0u;
+    uint first_tile = min_pos / p.tile;
     uint n_tiles = p.pos / p.tile;
-    for (uint t = 0u; t <= n_tiles; ++t, row += p.dim + 4u) {
+    device const float *row = partial + ulong(head * slots + first_tile) * (p.dim + 4u);
+    float high = -INFINITY, den = 0.0f, acc = 0.0f;
+    for (uint t = first_tile; t <= n_tiles; ++t, row += p.dim + 4u) {
         float score = row[p.dim], next = max(high, score);
         float prev = exp(high - next), w = exp(score - next);
         acc = acc * prev + w * row[j];
@@ -219,7 +223,9 @@ kernel void q3moe_attention_tile_batch(device const float *packed [[buffer(0)]],
         float4 v0 = float4(v[lane]);
         #pragma clang loop unroll(full)
         for (uint q = 0u; q < 4u; ++q) {
-            if (r0 + q < p.rows && t <= p.pos + r0 + q) {
+            uint qpos = p.pos + r0 + q;
+            uint min_q = (p.pad2 > 0u && qpos + 1u > p.pad2) ? (qpos + 1u - p.pad2) : 0u;
+            if (r0 + q < p.rows && t >= min_q && t <= qpos) {
                 float score = simd_sum(dot(qa[q], ka)) * inv_sqrt_d;
                 float next = max(high[q], score), prev = exp(high[q] - next), w = exp(score - next);
                 va[q] = va[q] * prev + w * v0;
@@ -260,12 +266,14 @@ kernel void q3moe_attention_merge_batch(device const float *partial [[buffer(0)]
     }
     uint pos = p.pos + r;
     uint slots = (p.capacity + p.tile - 1u) / p.tile;
+    uint min_pos = (p.pad2 > 0u && pos + 1u > p.pad2) ? (pos + 1u - p.pad2) : 0u;
+    uint first_tile = min_pos / p.tile;
+    uint n_tiles = pos / p.tile;
     ulong partial_row_stride = ulong(p.heads) * slots * (p.dim + 4u);
-    device const float *row = partial + ulong(local_r) * partial_row_stride + ulong(head * slots) * (p.dim + 4u);
+    device const float *row = partial + ulong(local_r) * partial_row_stride + ulong(head * slots + first_tile) * (p.dim + 4u);
 
     float high = -INFINITY, den = 0.0f, acc = 0.0f;
-    uint n_tiles = pos / p.tile;
-    for (uint t = 0u; t <= n_tiles; ++t, row += p.dim + 4u) {
+    for (uint t = first_tile; t <= n_tiles; ++t, row += p.dim + 4u) {
         float score = row[p.dim], next = max(high, score);
         float prev = exp(high - next), w = exp(score - next);
         acc = acc * prev + w * row[j];
@@ -852,8 +860,13 @@ kernel void q3moe_down_res_##SUFFIX(device const uchar *Wd [[buffer(0)]], \
     float2 v = simd_sum(tot); \
     if (lane == 0u) { \
         ulong dst = ulong(t) * p.hidden + row0; \
-        x_res[dst] += v.x; \
-        if (has2) x_res[dst + 1u] += v.y; \
+        if (p.pad0 != 0u) { \
+            x_res[dst] = v.x; \
+            if (has2) x_res[dst + 1u] = v.y; \
+        } else { \
+            x_res[dst] += v.x; \
+            if (has2) x_res[dst + 1u] += v.y; \
+        } \
     } \
 }
 
@@ -867,3 +880,237 @@ static inline float2 eval_q5k_down_wrap(device const uchar *r0, device const uch
 DEFINE_Q3MOE_DOWN(q4k, eval_q4k_down_wrap)
 DEFINE_Q3MOE_DOWN(q5k, eval_q5k_down_wrap)
 DEFINE_Q3MOE_DOWN(q6k, eval_q6k_all32_2rows)
+
+// ---------------------------------------------------------------------------
+// 6. Bienenelfe-1 / Kolibri-1 Extensions:
+//    - Sigmoid + bias top-k router (up to 512 experts, no renorm)
+//    - Q8_0 / Q5_0 block-32 routed & shared expert down projections
+//    - Shared expert Q4_K gate/up/SwiGLU
+//    - Fused post-RMSNorm + residual add
+// ---------------------------------------------------------------------------
+kernel void q3moe_topk_sigmoid_bias(device const float *router_logits [[buffer(0)]],
+                                    device const float *exp_bias [[buffer(1)]],
+                                    device uint *top_ids [[buffer(2)]],
+                                    device float *top_weights [[buffer(3)]],
+                                    constant Q3MoeRouterParams &p [[buffer(4)]],
+                                    uint t [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]]) {
+    if (t >= p.tokens) return;
+    threadgroup float sh_score[512];
+    threadgroup float sh_logit[512];
+    uint simd = tid >> 5u;
+    uint lane = tid & 31u;
+    ulong base = ulong(t) * p.experts;
+
+    for (uint e = tid; e < p.experts; e += 128u) {
+        float lv = router_logits[base + e];
+        sh_logit[e] = lv;
+        sh_score[e] = lv + exp_bias[e];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd == 0u) {
+        uint chosen_e[16];
+        float chosen_w[16];
+        float wsum = 0.0f;
+        uint k_lim = min(p.topK, 16u);
+        for (uint s = 0u; s < k_lim; ++s) {
+            float my_s = -INFINITY;
+            uint my_e = 0xffffffffu;
+            for (uint e = lane; e < p.experts; e += 32u) {
+                float sv = sh_score[e];
+                if (sv > my_s) {
+                    my_s = sv;
+                    my_e = e;
+                }
+            }
+            float best_s = simd_max(my_s);
+            uint best_e = simd_min((my_s == best_s) ? my_e : 0xffffffffu);
+            if (lane == 0u) {
+                float w = 1.0f / (1.0f + exp(-sh_logit[best_e]));
+                chosen_e[s] = best_e;
+                chosen_w[s] = w;
+                wsum += w;
+                sh_score[best_e] = -INFINITY;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (lane == 0u) {
+            float inv_w = (p.normTopK != 0u && wsum > 0.0f) ? (1.0f / wsum) : 1.0f;
+            ulong out_base = ulong(t) * p.topK;
+            for (uint s = 0u; s < k_lim; ++s) {
+                top_ids[out_base + s] = chosen_e[s];
+                top_weights[out_base + s] = chosen_w[s] * inv_w;
+            }
+        }
+    }
+}
+
+static inline float2 eval_q8_0_2rows(device const uchar *r0,
+                                     device const uchar *r1,
+                                     device const float *x,
+                                     uint k_blocks32,
+                                     uint lane) {
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint k = 0u; k < k_blocks32; ++k) {
+        device const uchar *b0 = r0 + k * 34u;
+        device const uchar *b1 = r1 + k * 34u;
+        float d0 = float(*reinterpret_cast<device const half *>(b0));
+        float d1 = float(*reinterpret_cast<device const half *>(b1));
+        float xv = x[32u * k + lane];
+        acc0 += d0 * float(reinterpret_cast<device const char *>(b0 + 2u)[lane]) * xv;
+        acc1 += d1 * float(reinterpret_cast<device const char *>(b1 + 2u)[lane]) * xv;
+    }
+    return float2(acc0, acc1);
+}
+
+static inline float2 eval_q5_0_2rows(device const uchar *r0,
+                                     device const uchar *r1,
+                                     device const float *x,
+                                     uint k_blocks32,
+                                     uint lane) {
+    float acc0 = 0.0f, acc1 = 0.0f;
+    uint lo_idx = (lane < 16u) ? lane : (lane - 16u);
+    bool hi_nib = (lane >= 16u);
+    for (uint k = 0u; k < k_blocks32; ++k) {
+        device const uchar *b0 = r0 + k * 22u;
+        device const uchar *b1 = r1 + k * 22u;
+        float d0 = float(*reinterpret_cast<device const half *>(b0));
+        float d1 = float(*reinterpret_cast<device const half *>(b1));
+        uint qh0 = uint(b0[2]) | (uint(b0[3]) << 8u) | (uint(b0[4]) << 16u) | (uint(b0[5]) << 24u);
+        uint qh1 = uint(b1[2]) | (uint(b1[3]) << 8u) | (uint(b1[4]) << 16u) | (uint(b1[5]) << 24u);
+        uchar pk0 = b0[6u + lo_idx];
+        uchar pk1 = b1[6u + lo_idx];
+        uint q0 = (hi_nib ? (pk0 >> 4u) : (pk0 & 15u)) | (((qh0 >> lane) & 1u) << 4u);
+        uint q1 = (hi_nib ? (pk1 >> 4u) : (pk1 & 15u)) | (((qh1 >> lane) & 1u) << 4u);
+        float xv = x[32u * k + lane];
+        acc0 += d0 * float(int(q0) - 16) * xv;
+        acc1 += d1 * float(int(q1) - 16) * xv;
+    }
+    return float2(acc0, acc1);
+}
+
+#define DEFINE_Q3MOE_DOWN_B32(SUFFIX, EVAL_FN) \
+kernel void q3moe_down_res_##SUFFIX(device const uchar *Wd [[buffer(0)]], \
+                                    device const float *mid [[buffer(1)]], \
+                                    device const uint *top_ids [[buffer(2)]], \
+                                    device const float *top_weights [[buffer(3)]], \
+                                    device float *x_res [[buffer(4)]], \
+                                    constant Q3MoeDownParams &p [[buffer(5)]], \
+                                    uint3 tg [[threadgroup_position_in_grid]], \
+                                    uint simd [[simdgroup_index_in_threadgroup]], \
+                                    uint lane [[thread_index_in_simdgroup]]) { \
+    uint t = tg.y; \
+    uint row0 = tg.x * 8u + simd * 2u; \
+    if (t >= p.tokens || row0 >= p.hidden) return; \
+    bool has2 = (row0 + 1u < p.hidden); \
+    uint row1 = has2 ? (row0 + 1u) : row0; \
+    uint k_blocks32 = p.expertFfn >> 5u; \
+    float2 tot = float2(0.0f); \
+    for (uint slot = 0u; slot < p.topK; ++slot) { \
+        uint m0 = t * p.topK + slot; \
+        uint e0 = top_ids[m0]; \
+        float w0 = top_weights[m0]; \
+        device const uchar *d0a = Wd + ulong(e0) * p.downExpBytes + ulong(row0) * p.downRowBytes; \
+        device const uchar *d1a = Wd + ulong(e0) * p.downExpBytes + ulong(row1) * p.downRowBytes; \
+        tot += w0 * EVAL_FN(d0a, d1a, mid + ulong(m0) * p.expertFfn, k_blocks32, lane); \
+    } \
+    float2 v = simd_sum(tot); \
+    if (lane == 0u) { \
+        ulong dst = ulong(t) * p.hidden + row0; \
+        if (p.pad0 != 0u) { \
+            x_res[dst] = v.x; \
+            if (has2) x_res[dst + 1u] = v.y; \
+        } else { \
+            x_res[dst] += v.x; \
+            if (has2) x_res[dst + 1u] += v.y; \
+        } \
+    } \
+}
+
+DEFINE_Q3MOE_DOWN_B32(q8_0, eval_q8_0_2rows)
+DEFINE_Q3MOE_DOWN_B32(q5_0, eval_q5_0_2rows)
+
+kernel void q3moe_shexp_fgu_q4k(device const uchar *Wg [[buffer(0)]],
+                                device const uchar *Wu [[buffer(1)]],
+                                device const float4 *h4 [[buffer(2)]],
+                                device float *mid [[buffer(3)]],
+                                constant Q3MoeFguParams &p [[buffer(4)]],
+                                uint2 tg [[threadgroup_position_in_grid]],
+                                uint simd [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    uint t = tg.y;
+    uint row0 = tg.x * 8u + simd * 2u;
+    if (t >= p.tokens || row0 >= p.expertFfn) return;
+    bool has2 = (row0 + 1u < p.expertFfn);
+    uint row1 = has2 ? (row0 + 1u) : row0;
+    device const uchar *g0 = Wg + ulong(row0) * p.gateRowBytes;
+    device const uchar *g1 = Wg + ulong(row1) * p.gateRowBytes;
+    device const uchar *u0 = Wu + ulong(row0) * p.upRowBytes;
+    device const uchar *u1 = Wu + ulong(row1) * p.upRowBytes;
+    device const float4 *x_t = h4 + ulong(t) * (p.hidden >> 2u);
+    uint k_blocks = p.hidden >> 8u;
+    float sg0 = 0.0f, sg1 = 0.0f, su0 = 0.0f, su1 = 0.0f;
+    eval_kquant_fgu_2rows(g0, g1, u0, u1, x_t, k_blocks, lane, false, sg0, sg1, su0, su1);
+    float gv0 = simd_sum(sg0), gv1 = simd_sum(sg1);
+    float uv0 = simd_sum(su0), uv1 = simd_sum(su1);
+    if (lane == 0u) {
+        ulong dst = ulong(t) * p.expertFfn + row0;
+        mid[dst] = (gv0 / (1.0f + exp(-gv0))) * uv0;
+        if (has2) mid[dst + 1u] = (gv1 / (1.0f + exp(-gv1))) * uv1;
+    }
+}
+
+#define DEFINE_Q3MOE_SHEXP_DOWN_B32(SUFFIX, EVAL_FN) \
+kernel void q3moe_shexp_down_##SUFFIX(device const uchar *Wd [[buffer(0)]], \
+                                      device const float *mid [[buffer(1)]], \
+                                      device float *mlp_out [[buffer(2)]], \
+                                      constant Q3MoeDownParams &p [[buffer(3)]], \
+                                      uint2 tg [[threadgroup_position_in_grid]], \
+                                      uint simd [[simdgroup_index_in_threadgroup]], \
+                                      uint lane [[thread_index_in_simdgroup]]) { \
+    uint t = tg.y; \
+    uint row0 = tg.x * 8u + simd * 2u; \
+    if (t >= p.tokens || row0 >= p.hidden) return; \
+    bool has2 = (row0 + 1u < p.hidden); \
+    uint row1 = has2 ? (row0 + 1u) : row0; \
+    uint k_blocks32 = p.expertFfn >> 5u; \
+    device const uchar *d0 = Wd + ulong(row0) * p.downRowBytes; \
+    device const uchar *d1 = Wd + ulong(row1) * p.downRowBytes; \
+    float2 v = simd_sum(EVAL_FN(d0, d1, mid + ulong(t) * p.expertFfn, k_blocks32, lane)); \
+    if (lane == 0u) { \
+        ulong dst = ulong(t) * p.hidden + row0; \
+        mlp_out[dst] += v.x; \
+        if (has2) mlp_out[dst + 1u] += v.y; \
+    } \
+}
+
+DEFINE_Q3MOE_SHEXP_DOWN_B32(q8_0, eval_q8_0_2rows)
+DEFINE_Q3MOE_SHEXP_DOWN_B32(q5_0, eval_q5_0_2rows)
+
+struct Q3MoePostNormParams {
+    uint hidden, tokens;
+    float eps;
+    uint pad0;
+};
+
+kernel void q3moe_post_norm_res(device const float4 *src4 [[buffer(0)]],
+                                device const float4 *w4 [[buffer(1)]],
+                                device float4 *x_res4 [[buffer(2)]],
+                                constant Q3MoePostNormParams &p [[buffer(3)]],
+                                uint t [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+    if (t >= p.tokens) return;
+    uint hidden4 = p.hidden >> 2u;
+    ulong base4 = ulong(t) * hidden4;
+    threadgroup float sums[4];
+    float sq = 0.0f;
+    for (uint i = tid; i < hidden4; i += 128u) {
+        float4 v = src4[base4 + i];
+        sq += dot(v, v);
+    }
+    float inv_rms = rsqrt(moe_group_sum128(sq, tid, sums) / float(p.hidden) + p.eps);
+    for (uint i = tid; i < hidden4; i += 128u) {
+        x_res4[base4 + i] += src4[base4 + i] * (inv_rms * w4[i]);
+    }
+}

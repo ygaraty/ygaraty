@@ -56,7 +56,7 @@ def stage_recipe(engine, backend="metal"):
             if index not in matching_stages(stages, caps, "spaces" if engine.storage else "local", engine.files, reasons=reasons):
                 reason = reasons[index]
                 continue
-            if m["plan"]["family"] not in ("qwen35", "qwen3moe"):
+            if m["plan"]["family"] not in ("qwen35", "qwen3moe", "kolibri1"):
                 reason = f"{runtime} does not support model family {m['plan']['family']}"
                 continue
             if f["max_tokens"] > 64:
@@ -70,6 +70,7 @@ def stage_recipe(engine, backend="metal"):
                 (32, 2560, 9216): ("packed", 16384),
                 (64, 5120, 17408): ("tape", 16384),
                 (48, 2048, 12288): ("tape", 32768),
+                (50, 1024, 2304): ("tape", 16384),
             }
             if geometry not in targets:
                 reason = f"Unsupported {runtime} model geometry {geometry}"

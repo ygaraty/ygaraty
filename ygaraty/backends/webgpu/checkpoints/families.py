@@ -408,12 +408,12 @@ class Kolibri(Family):
     def check(self, config, header):
         out = []
         arch = header.architecture()
-        if arch != "kolibri1" or config.get("model_type") != "kolibri1":
+        if arch not in ("kolibri1", "bienenelfe1") or config.get("model_type") not in ("kolibri1", "bienenelfe1"):
             out.append(
                 finding(
                     "error",
                     f"GGUF architecture {arch!r} / config model_type {config.get('model_type')!r}: "
-                    "need kolibri1 (our converter's GGUF)",
+                    "need kolibri1 or bienenelfe1",
                 )
             )
             return out
@@ -432,12 +432,20 @@ class Kolibri(Family):
                     f"{g['heads']} query heads over {g['kv_heads']} KV heads: need a whole group of at most 16",
                 )
             )
-        for key in ("hidden", "expert_ffn", "shared_ffn"):
-            if g[key] % 256:
+        if g["hidden"] % 256:
+            out.append(
+                finding(
+                    "error",
+                    f"hidden {g['hidden']} is not a multiple of 256 (K-quant blocks)",
+                )
+            )
+        ffn_align = 32 if arch == "bienenelfe1" else 256
+        for key in ("expert_ffn", "shared_ffn"):
+            if g[key] % ffn_align:
                 out.append(
                     finding(
                         "error",
-                        f"{key} {g[key]} is not a multiple of 256 (K-quant blocks)",
+                        f"{key} {g[key]} is not a multiple of {ffn_align}",
                     )
                 )
         if (g["heads"] * g["head_dim"]) % 256:
@@ -567,6 +575,14 @@ def _kolibri_tensor_findings(header, g):
     need("token_embd.weight", (vocab, H))
     need("output.weight", (vocab, H))
     need("output_norm.weight", (H,), {"F32"})
+    is_bienenelfe = header.architecture() == "bienenelfe1" or "blk.0.ffn_gate_exps.weight" in t
+    down_allowed = (FAST | {"Q5_0", "Q8_0"}) if is_bienenelfe else FAST
+    shexp_down_allowed = (PACKED | {"Q5_0", "Q8_0"}) if is_bienenelfe else PACKED
+    norm_names = (
+        ("attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm")
+        if is_bienenelfe
+        else ("attn_norm", "attn_post_norm", "ffn_norm", "ffn_post_norm")
+    )
     layer = {
         "attn_q.weight": ((q, H), PACKED),
         "attn_k.weight": ((kv, H), PACKED),
@@ -574,23 +590,19 @@ def _kolibri_tensor_findings(header, g):
         "attn_output.weight": ((H, q), PACKED),
         "ffn_gate_shexp.weight": ((S, H), PACKED),
         "ffn_up_shexp.weight": ((S, H), PACKED),
-        "ffn_down_shexp.weight": ((H, S), PACKED),
-        "ffn_gate_up_exps.weight": ((E, 2 * F, H), FAST),
-        "ffn_down_exps.weight": ((E, H, F), FAST),
+        "ffn_down_shexp.weight": ((H, S), shexp_down_allowed),
+        "ffn_down_exps.weight": ((E, H, F), down_allowed),
         "ffn_gate_inp.weight": ((E, H), {"F32"}),
         "exp_probs_b.bias": ((E,), {"F32"}),
         "attn_q_norm.weight": ((D,), {"F32"}),
         "attn_k_norm.weight": ((D,), {"F32"}),
-        **{
-            f"{n}.weight": ((H,), {"F32"})
-            for n in (
-                "attn_norm",
-                "attn_post_norm",
-                "ffn_norm",
-                "ffn_post_norm",
-            )
-        },
+        **{f"{n}.weight": ((H,), {"F32"}) for n in norm_names},
     }
+    if is_bienenelfe:
+        layer["ffn_gate_exps.weight"] = ((E, F, H), FAST)
+        layer["ffn_up_exps.weight"] = ((E, F, H), FAST)
+    else:
+        layer["ffn_gate_up_exps.weight"] = ((E, 2 * F, H), FAST)
     for i in range(g["layers"]):
         for name, (shape, allowed) in layer.items():
             need(f"blk.{i}.{name}", shape, allowed)
@@ -994,12 +1006,20 @@ class Qwen3Next(Family):
                     "heads: need a whole number per key head",
                 )
             )
-        for key in ("hidden", "expert_ffn", "shared_ffn"):
-            if g[key] % 256:
+        if g["hidden"] % 256:
+            out.append(
+                finding(
+                    "error",
+                    f"hidden {g['hidden']} is not a multiple of 256 (K-quant blocks)",
+                )
+            )
+        ffn_align = 32 if arch == "bienenelfe1" else 256
+        for key in ("expert_ffn", "shared_ffn"):
+            if g[key] % ffn_align:
                 out.append(
                     finding(
                         "error",
-                        f"{key} {g[key]} is not a multiple of 256 (K-quant blocks)",
+                        f"{key} {g[key]} is not a multiple of {ffn_align}",
                     )
                 )
         if (g["heads"] * g["head_dim"]) % 256 or (
@@ -1429,7 +1449,7 @@ def detect(config, header=None):
         or "linear_num_value_heads" in text
     ):
         return FAMILIES["qwen35"]
-    if arch == "kolibri1" or config.get("model_type") == "kolibri1":
+    if arch in ("kolibri1", "bienenelfe1") or config.get("model_type") in ("kolibri1", "bienenelfe1"):
         return FAMILIES["kolibri1"]
     if (
         arch in QWEN3MOE_ARCHITECTURES

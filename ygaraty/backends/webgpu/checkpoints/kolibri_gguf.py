@@ -167,11 +167,13 @@ class Model:
         return self.tensors[name]
 
     def expert_rows(self, index, kind, expert):
-        """Float32 weights of one expert: gate/up [2*expert_ffn, hidden] or down [hidden, expert_ffn]."""
+        """Float32 weights of one expert: gate/up [2*expert_ffn, hidden], gate/up [expert_ffn, hidden], or down [hidden, expert_ffn]."""
         flat = self.experts[(index, kind)]
         rows = (
             2 * self.config.expert_ffn
             if kind == "ffn_gate_up_exps"
+            else self.config.expert_ffn
+            if kind in ("ffn_gate_exps", "ffn_up_exps")
             else self.config.hidden
         )
         return flat.dequantize(
@@ -226,13 +228,17 @@ class LayerWeights:
         self.model, self.index, self.keep = model, index, keep
         t = model.layer_tensors(index)
         get = lambda name: t[name].dequantize()  # noqa: E731
-        self.attn_norm, self.attn_post_norm = (
-            get("attn_norm.weight"),
-            get("attn_post_norm.weight"),
+        self.attn_norm = get("attn_norm.weight")
+        self.attn_post_norm = get(
+            "post_attention_norm.weight"
+            if "post_attention_norm.weight" in t
+            else "attn_post_norm.weight"
         )
-        self.ffn_norm, self.ffn_post_norm = (
-            get("ffn_norm.weight"),
-            get("ffn_post_norm.weight"),
+        self.ffn_norm = get("ffn_norm.weight")
+        self.ffn_post_norm = get(
+            "post_ffw_norm.weight"
+            if "post_ffw_norm.weight" in t
+            else "ffn_post_norm.weight"
         )
         self.q_norm, self.k_norm = (
             get("attn_q_norm.weight"),
@@ -259,10 +265,17 @@ class LayerWeights:
         if e in self.cache:
             self.cache.move_to_end(e)
             return self.cache[e]
-        value = (
-            self.model.expert_rows(self.index, "ffn_gate_up_exps", e),
-            self.model.expert_rows(self.index, "ffn_down_exps", e),
-        )
+        if (self.index, "ffn_gate_up_exps") in self.model.experts:
+            gu = self.model.expert_rows(self.index, "ffn_gate_up_exps", e)
+        else:
+            gu = np.concatenate(
+                [
+                    self.model.expert_rows(self.index, "ffn_gate_exps", e),
+                    self.model.expert_rows(self.index, "ffn_up_exps", e),
+                ],
+                axis=0,
+            )
+        value = (gu, self.model.expert_rows(self.index, "ffn_down_exps", e))
         self.cache[e] = value
         if len(self.cache) > self.keep:
             self.cache.popitem(last=False)
