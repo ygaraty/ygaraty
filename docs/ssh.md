@@ -46,6 +46,24 @@ ygaraty remote remove studio
 
 Removing a profile keeps cached models and does not stop running sessions.
 
+## Inspect and update a worker
+
+```sh
+ygaraty doctor --remote studio
+ygaraty remote update studio --dry-run
+ygaraty remote update studio --ref main
+```
+
+Doctor checks the remote GPU toolchain, CLI options, memory and disk. Add
+`--json` for the report and a list of issues. Stop jobs using the worker
+before installing an update, including foreground jobs on the remote host.
+
+The update dry run connects over SSH and checks the managed installation and
+background sessions. It does not fetch or validate the Git ref. The actual
+update uses the remote installer’s updater and checks the CLI afterward.
+It defaults to the public `main` branch. To match a published revision,
+pass its commit hash to `--ref`. Local checkout changes stay on this machine.
+
 ## Recover a session
 
 ```sh

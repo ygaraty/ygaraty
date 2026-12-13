@@ -405,7 +405,10 @@ class Progress:
             return
         stage["state"] = phase
         print(f"  {stage['name']} · {phase}", flush=True)
-        self.publish("loading" if self.live else "preparing")
+        if any(s["state"] == "reconnecting" for s in self.state.stages):
+            self.publish("reconnecting")
+        else:
+            self.publish("loading" if self.live else "preparing")
 
 
 def join(profile, path, port, invite):
@@ -548,7 +551,10 @@ def host(args, model, root, profiles, paths, progress, bundle):
                 if worker["state"] != "ready":
                     break
             ready = info["state"] == "ready" and all(children)
-            progress.publish("ready" if ready else "loading")
+            if any(child is None for child in children) and any(retries):
+                progress.publish("reconnecting")
+            else:
+                progress.publish("ready" if ready else "loading")
             if not ready:
                 healthy_since = None
             if ready:

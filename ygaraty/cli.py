@@ -7,7 +7,7 @@ from difflib import get_close_matches
 WELCOME = """Ygaraty · Run AI models on your own hardware
 
 Get started with ygaraty COMMAND
-  doctor               Check your hardware and get a recommendation
+  doctor               Check local hardware or use --remote NAME
   models               Browse available models
   run [MODEL]          Choose a model or start a one-worker session
 
@@ -28,10 +28,10 @@ HELP = """Manage models
   rm TARGET            Remove a model from Ygaraty's cache
 
 Manage sessions
-  remote               Manage SSH worker profiles
-  ps                   List background sessions
+  remote               Manage, check and update SSH workers
+  ps                   List sessions, --watch live or show --failed
   open [TARGET]        Open chat or use --copy for the private link
-  logs [TARGET]        Show background session logs
+  logs [TARGET]        Show session logs or --follow live output
   restart [TARGET]     Relaunch a session or --all running sessions
   reconnect [TARGET]   Recover an SSH session
   stop [TARGET]        Stop a background session

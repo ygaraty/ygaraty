@@ -122,7 +122,43 @@ def collect_doctor_report() -> dict:
     )
 
 
+def remote_doctor(name, as_json):
+    from . import remotes
+
+    report = remotes.probe(remotes.lookup(name))
+    issues = []
+    for command in ("run", "join"):
+        try:
+            remotes.check_runtime(report, command)
+        except ValueError as error:
+            issues.append(f"{error} Try ygaraty remote update {name} --dry-run.")
+    if not report["native"]:
+        issues.append("Check native GPU drivers and build tools on the remote host.")
+    if report["free_bytes"] < 128 << 20:
+        issues.append("Free space on the remote cache volume before starting a model.")
+    if as_json:
+        print(json.dumps(dict(report, remote=name, issues=issues), indent=2))
+    else:
+        print(f"Ygaraty Doctor · {name}")
+        print(f"  System   {report.get('system') or '?'} ({report.get('arch') or '?'})")
+        print(f"  Runtime  {report['version']} · Python {report['python']}")
+        print(f"  GPU      {report['backend']} · {'ready' if report['native'] else 'unavailable'}")
+        memory = report.get("available_gib")
+        suffix = f" · ~{memory:.1f} GiB available" if memory is not None else ""
+        print(f"  GPU RAM  {report.get('gpu_gib') or '?'} GiB{suffix}")
+        print(f"  Cache    {report['free_bytes'] / 2**30:.1f} GiB free · {len(report['cached'])} models")
+        if report.get("compact_qwen4"):
+            print("  Qwen4    Compatible IQ2_S weights cached")
+        for issue in issues:
+            print(f"  Action   {issue}")
+        if not issues and report.get("recommended_model"):
+            print(f"  By RAM   ygaraty run {report['recommended_model']} --remote {name}")
+    return int(bool(issues))
+
+
 def run_doctor(args) -> int:
+    if getattr(args, "remote", None):
+        return remote_doctor(args.remote, args.json)
     report = collect_doctor_report()
     if getattr(args, "json", False):
         print(json.dumps(report, indent=2))
@@ -138,7 +174,7 @@ def run_doctor(args) -> int:
         print(f"  Metal:    {'ready (clang + arm64)' if report['metal_toolchain'] else 'unavailable'}")
     elif report["os"] == "Linux":
         print(f"  Vulkan:   {'ready (glslc + gcc + libvulkan)' if report['vulkan_toolchain'] else 'incomplete (need glslc, gcc, libvulkan)'}")
-    print(f"  Backend:  {report['recommended_backend']} (cached: {', '.join(report['cached_stages']) or 'none yet'})")
+    print(f"  Backend:  {report['recommended_backend']} · {len(report['cached_stages'])} cached stages")
     if report["recommended_model"]:
         print(f"  By RAM:   ygaraty run {report['recommended_model']}")
     else:
@@ -314,6 +350,7 @@ def run_connect(args) -> int:
 
 def add_parsers(commands):
     doc = commands.add_parser("doctor", help="Check GPU, toolchain, RAM, and recommended settings")
+    doc.add_argument("--remote", metavar="NAME", help="Check a configured SSH worker")
     doc.add_argument("--json", action="store_true", help="Output diagnostics as JSON")
 
     bench = commands.add_parser("bench", help="Run a quick local decode benchmark on a model")

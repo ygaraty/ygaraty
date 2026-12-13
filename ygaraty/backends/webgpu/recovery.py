@@ -52,7 +52,7 @@ def resolve(active, target):
             row for row in failed.values() if str(row["port"]) == target
         ]
         if matches:
-            return max(matches, key=lambda row: row["started_at"])
+            return max(matches, key=lambda row: row.get("started_at", 0))
     return daemon._resolve_target(active, target)
 
 

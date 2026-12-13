@@ -177,6 +177,10 @@ def check():
         json.dumps(
             dict(
                 version=version,
+                system=report.get("os"),
+                arch=report.get("arch"),
+                recommended_model=report.get("recommended_model"),
+                available_ram_gib=report.get("available_ram_gib"),
                 commands=sorted(commands),
                 missing=missing,
                 split="join" in commands and "launch" in commands,
@@ -193,6 +197,32 @@ def check():
             )
         )
     )
+
+
+def update_runtime(job):
+    """Run only the remote installation's own managed updater."""
+    try:
+        from ygaraty import update
+        from ygaraty.backends.webgpu import daemon
+
+        update.installation_root()
+    except (ImportError, AttributeError, ValueError) as error:
+        print(f"Remote updater unavailable: {error}", file=sys.stderr)
+        return 1
+    if any(
+        daemon._is_alive(row.get("pid"))
+        for row in daemon.load_sessions(prune=False).values()
+    ):
+        print(
+            "Stop background sessions on the remote host first. "
+            "Run ygaraty ps there to see them.",
+            file=sys.stderr,
+        )
+        return 1
+    if job["dry_run"]:
+        print("Installer-managed runtime found. No changes made.")
+        return 0
+    return update.main(["--ref", job["ref"]])
 
 
 def run(job):
@@ -271,5 +301,7 @@ if __name__ == "__main__":
     job = json.loads(sys.stdin.buffer.readline())
     if job.get("check"):
         check()
+    elif job.get("update"):
+        sys.exit(update_runtime(job))
     else:
         run(job)

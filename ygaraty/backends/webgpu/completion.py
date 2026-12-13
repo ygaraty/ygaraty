@@ -43,9 +43,18 @@ CORE = {
 
 
 def _models():
-    return [
+    names = [
         name for name, row in model_registry.load().models.items() if row.hf
     ]
+    try:
+        names.extend(
+            name
+            for _, _, name, _, _ in models_cache.cached_groups()
+            if "/" in name
+        )
+    except OSError:
+        pass  # Registry suggestions still work with an inaccessible cache.
+    return names
 
 
 def _options(parser):
@@ -112,11 +121,23 @@ def _suggest(prefix, words):
         else:
             positional.append(word)
     if (pending and pending.dest == "remote") or (
-        command == "remote" and args and args[0] in {"check", "remove"} and not positional and not prefix.startswith("-")
+        command == "remote"
+        and args
+        and args[0] in {"check", "remove", "update"}
+        and not positional
+        and not prefix.startswith("-")
     ):
         from .remotes import profiles
 
-        return [name for name in profiles() if name not in args]
+        used = {
+            value
+            for i, value in enumerate(args)
+            if i and args[i - 1] == "--remote"
+        }
+        used.update(
+            a.split("=", 1)[1] for a in args if a.startswith("--remote=")
+        )
+        return [name for name in profiles() if name not in used]
     if pending:
         if pending.dest in {"model", "model_id"}:
             return _models()
@@ -143,12 +164,31 @@ def _suggest(prefix, words):
                 for origin, _, name, _, _ in models_cache.cached_groups()
                 if origin != "hf-hub"
             )
-        if command in {"open", "stop", "logs", "connect", "status", "restart", "reconnect"}:
-            items.extend(
-                sid
-                for sid, row in daemon.load_sessions(prune=False).items()
-                if isinstance(row, dict) and daemon._is_alive(row.get("pid"))
-            )
+        if command in {
+            "open",
+            "stop",
+            "logs",
+            "connect",
+            "status",
+            "restart",
+            "reconnect",
+        }:
+            for sid, row in daemon.load_sessions(prune=False).items():
+                if not isinstance(row, dict) or not daemon._is_alive(
+                    row.get("pid")
+                ):
+                    continue
+                if command == "reconnect" and not row.get("remote"):
+                    continue
+                items.append(sid)
+                if isinstance(row.get("port"), int):
+                    items.append(str(row["port"]))
+            if command in {"restart", "reconnect", "logs"}:
+                items.extend(
+                    sid
+                    for sid, row in daemon.failed_sessions().items()
+                    if command != "reconnect" or row.get("remote")
+                )
     return items or list(options)
 
 
@@ -157,6 +197,16 @@ def candidates(argv):
     if not argv:
         return []
     prefix, *words = argv
+    if (
+        prefix.startswith("--remote=")
+        and words
+        and words[0] in {"run", "doctor"}
+    ):
+        suffix = prefix.split("=", 1)[1]
+        return [
+            "--remote=" + item
+            for item in candidates([suffix, *words, "--remote"])
+        ]
     return sorted(
         {
             value

@@ -1,7 +1,7 @@
 # Ygaraty polish roadmap
 
 Start with the path from installation to a successful reply. Check each release
-with a cold cache, a warm cache and a disconnected worker. P0 through P4 are implemented. The checks below cover the main user workflows.
+with a cold cache, a warm cache and a disconnected worker. P0 through P5 are implemented. The checks below cover the main user workflows.
 
 ## P0 · Reliable first conversation
 
@@ -84,3 +84,11 @@ See [split inference over SSH](ssh.md#split-a-model-across-ssh-workers).
   Support manual reconnect and restart with the original session settings.
 - Verify a real chat request before and after reconnect and restart.
   See [recovery procedures](ssh.md#recover-a-session).
+
+## P5 · CLI finishing touches
+
+- Monitor session state with `ps --watch` and follow redacted worker logs
+  through process exit. Show failures and recovery commands.
+- Inspect SSH workers with `doctor --remote`. Check or update a managed
+  installation with `remote update` and an optional public Git ref.
+- Complete cached models, remote names and session targets in supported shells.

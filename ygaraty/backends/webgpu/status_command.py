@@ -98,7 +98,7 @@ def print_stages(stages):
 
 
 def run(args, opener=urlopen):
-    from . import daemon
+    from . import daemon, recovery
     from .session_view import worker_status
     from .terminal_chat import stats_text, worker_line
 
@@ -106,9 +106,12 @@ def run(args, opener=urlopen):
     url, key = args.url, resolve_key(args)
     sessions = daemon.load_sessions() if not url or "://" not in url else {}
     if (url and "://" not in url) or (sessions and not key):
-        entry = daemon.current_session(daemon._resolve_target(sessions, url))
+        entry = daemon.current_session(recovery.resolve(sessions, url))
         stages = entry.get("stages", [])
-        if not entry.get("api_url"):
+        if not entry.get("api_url") or entry.get("state") in {
+            "reconnecting",
+            "failed",
+        }:
             data = {
                 "state": entry.get("state", "starting"),
                 "model": entry["model"],
@@ -120,7 +123,15 @@ def run(args, opener=urlopen):
             else:
                 print(f"{entry['id']} · {data['state']}")
                 print_stages(stages)
-            return NOT_READY
+                if data["state"] == "failed":
+                    print(
+                        f"Run ygaraty logs {entry['id']} to inspect the failure."
+                    )
+                elif data["state"] == "reconnecting":
+                    print(
+                        "SSH recovery in progress. Follow it with ygaraty ps --watch."
+                    )
+            return 1 if data["state"] == "failed" else NOT_READY
         url = entry["api_url"].removesuffix("/v1")
         if not key and not entry.get("no_auth"):
             key = (

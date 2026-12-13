@@ -83,24 +83,28 @@ ygaraty completion fish | source
 ```
 
 Try Tab after `ygaraty run s5`, `ygaraty launch --wo` or `ygaraty logs `.
-Session suggestions use live background session IDs. Completion reads local
-state without pruning sessions or printing chat links and credentials.
+Try `ygaraty doctor --remote ` for saved profiles. Completion suggests live
+session IDs and ports. Logs, restart and reconnect can also suggest failed
+session IDs. Completion reads local state without pruning sessions or
+printing chat links and credentials.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `ygaraty doctor` | Check hardware and recommended settings. |
+| `ygaraty doctor [--remote NAME]` | Check local or remote hardware and recommended settings. |
 | `ygaraty completion SHELL` | Generate a Bash, Zsh or Fish completion script. |
 | `ygaraty run [MODEL]` | Start local chat and the API. Add `--bg` for a background session. |
 | `ygaraty pull MODEL` | Download GGUF weights to the cache. |
 | `ygaraty run MODEL --remote FIRST --remote SECOND` | [Split a model across SSH workers](ssh.md#split-a-model-across-ssh-workers) with a local coordinator. |
+| `ygaraty remote update NAME [--ref REF] [--dry-run]` | Update an installer-managed SSH worker from the public repository. |
 | `ygaraty remote add/list/check/remove` | [Manage SSH profiles](ssh.md) for one or more remote workers. |
 | `ygaraty models fit` | Estimate RAM and cold-cache disk requirements. |
 | `ygaraty cache [--resume PART] [--json]` | Inspect cache and workspace sizes, partial transfers and prepared bundles. |
 | `ygaraty ls` | List cached models. |
 | `ygaraty rm TARGET [--dry-run]` | Remove a model from Ygaraty’s cache. |
 | `ygaraty ps` | List background sessions, state and IDs. A starting session may still be downloading weights. |
+| `ygaraty ps --watch` | Refresh every two seconds. With `--json`, print one JSON array per line. |
 | `ygaraty ps --failed` | List unexpected exits and log paths. Use `ygaraty logs TARGET` after a crash. |
 | `ygaraty restart TARGET` | Repeat a managed launch by ID or port. Use `--all` for running sessions only. |
 | `ygaraty reconnect TARGET` | Ask a managed SSH session to rebuild its connections. A failed session relaunches. |

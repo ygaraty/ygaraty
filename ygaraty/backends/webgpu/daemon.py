@@ -287,11 +287,13 @@ def _resolve_target(sessions: dict[str, dict], target: str | None) -> dict:
         if str(entry.get("pid")) == target or str(entry.get("port")) == target:
             return entry
     ids = ", ".join(sorted(sessions))
-    raise ValueError(f"Unknown session {target!r}. Running: {ids}")
+    raise ValueError(f"Unknown session {target!r}. Running: {ids}. Check ygaraty ps --failed for earlier exits.")
 
 
 def _fmt_uptime(started_at: int) -> str:
-    sec = max(0, int(time.time()) - int(started_at or 0))
+    if not started_at:
+        return "–"
+    sec = max(0, int(time.time()) - int(started_at))
     if sec < 60:
         return f"{sec}s"
     if sec < 3600:
@@ -303,6 +305,8 @@ def add_parsers(commands):
     ps = commands.add_parser("ps", help="List running background Ygaraty sessions")
     ps.add_argument("--json", action="store_true", help="Output sessions as JSON")
 
+    ps.add_argument("--watch", "-w", action="store_true",
+                    help="Refresh every two seconds until Ctrl-C. With --json, emit one array per line.")
     ps.add_argument("--failed", action="store_true", help="Show failed sessions and their logs")
     for name in ("restart", "reconnect"):
         action = commands.add_parser(name, help="Restart a managed session" if name == "restart"
@@ -330,16 +334,42 @@ def add_parsers(commands):
 
 
 def run_ps(args) -> int:
+    if not getattr(args, "watch", False):
+        return _print_sessions(args)
+    seen = set()
+    tty = sys.stdout.isatty() and not args.json and os.getenv("TERM") != "dumb"
+    try:
+        if tty:
+            print("\033[?1049h\033[?25l", end="")
+        while True:
+            if tty:
+                print("\033[H\033[2JYgaraty · refresh 2s · Ctrl-C to exit\n")
+            _print_sessions(args, seen)
+            sys.stdout.flush()
+            time.sleep(2)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        if tty:
+            print("\033[?25h\033[?1049l", end="", flush=True)
+
+
+def _print_sessions(args, seen=None):
     sessions = load_sessions(prune=True)
     if getattr(args, "failed", False):
         sessions = failed_sessions()
+    elif seen is not None:
+        seen.update(sessions)
+        sessions.update({sid: row for sid, row in failed_sessions().items()
+                         if sid in seen and sid not in sessions})
     for sid, entry in sessions.items():
         row = current_session(entry).copy()
         row.pop("restart", None)
         row["chat_url"] = (row.get("chat_url") or "").split("#")[0]
         sessions[sid] = row
     if getattr(args, "json", False):
-        print(json.dumps(list(sessions.values()), indent=2))
+        indent = None if getattr(args, "watch", False) else 2
+        print(json.dumps(list(sessions.values()), indent=indent))
         return 0
     if getattr(args, "failed", False):
         for sid, entry in sessions.items():
@@ -349,16 +379,37 @@ def run_ps(args) -> int:
         return 0
     if not sessions:
         print("No running background sessions. Start one with: ygaraty run MODEL --bg")
+        if failed_sessions():
+            print("See recent failures with ygaraty ps --failed.")
         return 0
     rows = [("SESSION", "STATE", "PORT", "PID", "WORKER", "UP")]
+    failed = []
     for entry in sessions.values():
+        if entry.get("state") == "failed":
+            failed.append(entry["id"])
+            rows.append((entry["id"], "failed", str(entry["port"]), "–",
+                         entry.get("remote") or "local", "–"))
+            continue
         rows.append((
             entry["id"], entry.get("state", "running"), str(entry["port"]),
             str(entry["pid"]), entry.get("remote") or "local", _fmt_uptime(entry.get("started_at", 0)),
         ))
+    from .launch_screen import Style
+
+    style = Style(sys.stdout)
     widths = [max(map(len, column)) for column in zip(*rows)]
+    if seen is not None:
+        widths[1] = max(widths[1], len("reconnecting"))
+    colors = {"ready": "32", "loading": "33", "starting": "33",
+              "preparing": "33", "reconnecting": "36", "failed": "31",
+              "unavailable": "31"}
     for row in rows:
-        print("  ".join(v.ljust(n) for v, n in zip(row, widths)).rstrip())
+        cells = [v.ljust(n) for v, n in zip(row, widths)]
+        if row[1] in colors:
+            cells[1] = style(cells[1], colors[row[1]])
+        print("  ".join(cells).rstrip())
+    for sid in failed:
+        print(f"  Inspect with ygaraty logs {sid}")
     return 0
 
 
@@ -420,21 +471,41 @@ def run_logs(args) -> int:
     log_path = Path(entry["log_file"])
     if not log_path.is_file():
         raise ValueError(f"Log file not found: {log_path}")
-    lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    for line in lines[-max(1, args.lines):]:
-        print(redact(line))
-    if getattr(args, "follow", False) and entry["id"] in sessions:
-        try:
-            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-                f.seek(0, os.SEEK_END)
-                while _is_alive(entry["pid"]):
-                    chunk = f.readline()
-                    if chunk:
-                        print(redact(chunk), end="", flush=True)
-                    else:
-                        time.sleep(0.2)
-        except KeyboardInterrupt:
-            pass
+    from collections import deque
+
+    if args.lines < 0:
+        raise ValueError("--lines must be zero or greater")
+    follow = getattr(args, "follow", False) and entry["id"] in sessions
+    try:
+        with log_path.open(encoding="utf-8", errors="replace") as stream:
+            # One file handle prevents losing output between tail and follow.
+            if args.lines:
+                tail = deque(stream, maxlen=args.lines)
+            else:
+                stream.seek(0, os.SEEK_END)
+                tail = deque()
+            pending = ""
+            if follow and tail and not tail[-1].endswith("\n"):
+                pending = tail.pop()
+            for line in tail:
+                print(redact(line.rstrip("\n")), flush=follow)
+            while follow:
+                line = stream.readline()
+                if line:
+                    pending += line
+                    if pending.endswith("\n"):
+                        print(redact(pending), end="", flush=True)
+                        pending = ""
+                    continue
+                if not _is_alive(entry["pid"]) or (
+                    entry.get("identity") and entry["identity"] != _identity(entry["pid"])
+                ):
+                    # Drain any final writes made between EOF and process exit.
+                    print(redact(pending + stream.read()), end="", flush=True)
+                    break
+                time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
     return 0
 
 
@@ -470,9 +541,15 @@ def copy_chat_link(url):
 
 
 def run_open(args) -> int:
+    from .recovery import resolve
+
     sessions = load_sessions(prune=True)
-    entry = _resolve_target(sessions, getattr(args, "target", None))
+    entry = resolve(sessions, getattr(args, "target", None))
     current = current_session(entry)
+    if current.get("state") == "failed":
+        raise ValueError(f"{entry['id']} failed. Run ygaraty logs {entry['id']} to inspect the failure.")
+    if current.get("state") == "reconnecting" and not getattr(args, "copy", False):
+        raise ValueError(f"SSH reconnecting. Check ygaraty status {entry['id']} before opening chat.")
     url = chat_link(current)
     if getattr(args, "copy", False):
         copy_chat_link(url)
@@ -481,7 +558,9 @@ def run_open(args) -> int:
         return 0
     print(url.split("#")[0])
     try:
-        webbrowser.open(url)
+        opened = webbrowser.open(url)
     except webbrowser.Error:
-        pass
+        opened = False
+    if not opened:
+        raise ValueError(f"Browser unavailable. Run ygaraty open {entry['id']} --copy to copy the link.")
     return 0

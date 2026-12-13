@@ -64,6 +64,12 @@ select one at the prompt or pass a session ID, port or PID. For scripts,
 use an explicit target and `ygaraty ps --json`. Use `ygaraty stop 8765`
 to stop the session on the default port.
 
+Use `ygaraty ps --watch` to monitor sessions every two seconds. Press Ctrl-C
+to leave the monitor. A session that fails while you watch stays visible.
+Use `ygaraty logs 8765 --follow` to follow one session, or add `-n 0` to
+skip existing lines. In Bash, Zsh and Fish, [shell completion](commands.md)
+suggests models, configured SSH profiles, live session IDs and ports.
+
 ## Prepare for offline use
 
 1. While online, run `ygaraty doctor` and install the required native

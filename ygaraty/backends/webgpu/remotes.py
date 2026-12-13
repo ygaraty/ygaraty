@@ -25,7 +25,7 @@ from .status_command import fetch_status
 def add_parser(commands):
     remote = commands.add_parser("remote", help="Manage SSH worker profiles")
     actions = remote.add_subparsers(dest="action", required=True)
-    for action in ("add", "list", "check", "remove"):
+    for action in ("add", "list", "check", "update", "remove"):
         parser = actions.add_parser(action)
         if action != "list":
             parser.add_argument("name")
@@ -35,6 +35,17 @@ def add_parser(commands):
             )
             parser.add_argument("--port", "-p", type=int)
             parser.add_argument("--replace", action="store_true")
+        if action == "update":
+            parser.add_argument(
+                "--ref",
+                default="main",
+                help="Public Git branch, tag or commit (default: main)",
+            )
+            parser.add_argument(
+                "--dry-run",
+                action="store_true",
+                help="Check the installation without downloading or installing",
+            )
         if action in ("check", "list"):
             parser.add_argument("--json", action="store_true")
 
@@ -187,7 +198,40 @@ def describe(report):
     )
 
 
+def update_remote(args):
+    profile = lookup(args.name)
+    if (
+        not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_./+-]*", args.ref)
+        or ".." in args.ref
+    ):
+        raise ValueError("Use a public Git branch, tag or commit with --ref.")
+    for row in daemon.load_sessions().values():
+        if args.name in (row.get("remote") or "").split(","):
+            raise ValueError(
+                f"{args.name} is in use. Run ygaraty stop {row['id']} before updating."
+            )
+    verb = "Checking" if args.dry_run else "Updating"
+    print(f"{verb} {args.name} · public Ygaraty ref {args.ref}", flush=True)
+    job = dict(update=True, ref=args.ref, dry_run=args.dry_run)
+    result = subprocess.run(
+        ssh(profile), input=json.dumps(job) + "\n", text=True
+    )
+    if result.returncode:
+        raise ValueError(
+            f"Remote update failed. Run ygaraty doctor --remote {args.name} "
+            "and check the updater output above."
+        )
+    if not args.dry_run:
+        report = probe(profile)
+        check_runtime(report, "run")
+        check_runtime(report, "join")
+        print(f"Verified {args.name} · {describe(report)}")
+    return 0
+
+
 def run(args):
+    if args.action == "update":
+        return update_remote(args)
     rows = profiles()
     if args.action == "list":
         if args.json:
@@ -202,6 +246,8 @@ def run(args):
         return 0
     if args.action == "check":
         report = probe(lookup(args.name))
+        check_runtime(report, "run")
+        check_runtime(report, "join")
         if args.json:
             print(json.dumps(report, indent=2))
         else:
@@ -210,8 +256,10 @@ def run(args):
                 print(
                     "  " + model["name"] + " · " + ", ".join(model["quants"])
                 )
-        check_runtime(report, "run")
-        check_runtime(report, "join")
+        if not report["native"] and not args.json:
+            print(
+                f"Check the GPU toolchain with ygaraty doctor --remote {args.name}"
+            )
         return 0 if report["native"] else 1
     if args.action == "add":
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", args.name):
