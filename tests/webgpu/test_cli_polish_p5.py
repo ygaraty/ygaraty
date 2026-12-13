@@ -8,6 +8,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from ygaraty import update
 from ygaraty.backends.webgpu import (
@@ -127,6 +128,45 @@ class CliPolishTests(unittest.TestCase):
             out, _ = self.invoke("logs", "8765", "--follow", "-n", "1")
             self.assertEqual(out, "/chat#key=[redacted]\nlast")
             self.assertEqual(self.invoke("logs", "8765", "-n", "0")[0], "")
+
+    def test_inkling_worker_runtime_and_diagnostics(self):
+        self.report.update(native=False, deno="deno 2")
+        with (
+            patch.object(remotes, "probe", return_value=self.report),
+            patch.object(remotes.socket, "socket"),
+            patch.object(daemon, "start_background", return_value=0) as start,
+            patch("ygaraty.backends.webgpu.preview.plan", return_value={"notes": []}),
+        ):
+            for command in [("doctor", "--remote"), ("remote", "check")]:
+                self.assertIn("deno 2", self.invoke(*command, "studio")[0])
+            for mode in ("remote", "local"):
+                self.invoke("run", "inkling-2-mini", "--remote", "studio", "--coordinator", mode)
+                self.assertEqual(start.call_args.kwargs["remote_job"]["runtime"], "deno")
+        self.assertEqual(remotes.check_worker(self.report, "ggml-org/Inkling-2-Mini-GGUF"), "deno")
+        with self.assertRaisesRegex(ValueError, "native toolchain"):
+            remotes.check_worker(self.report, "qwen3.5-0.8b")
+
+    def test_local_coordinator_sends_selected_runtime_to_ssh(self):
+        with (
+            patch.object(remotes, "probe", return_value=dict(self.report, deno="deno 2")),
+            patch.object(remotes.socket, "socket"),
+            patch.object(daemon, "start_background", return_value=0) as start,
+            patch("ygaraty.backends.webgpu.preview.plan", return_value={"notes": []}),
+            patch.object(remotes.signal, "signal"),
+            patch.object(remotes, "start_coordinator"),
+            patch.object(remotes, "stop_coordinator"),
+            patch.object(remotes, "wait_for_invite", return_value=urlsplit("http://localhost/join")),
+            patch.object(remotes.subprocess, "Popen") as ssh,
+        ):
+            link = ssh.return_value
+            link.poll.return_value = link.returncode = 1
+            for model, runtime in [("inkling-2-mini", "deno"), ("s5-nano", "native")]:
+                self.invoke("run", model, "--remote", "studio", "--coordinator", "local")
+                args = start.call_args.args[1]
+                with self.assertRaisesRegex(ValueError, "Remote process exited"):
+                    remotes.supervise(args, start.call_args.kwargs["remote_job"])
+                payload = json.loads(link.stdin.write.call_args.args[0])
+                self.assertEqual(payload["args"], ["join", "--runtime", runtime])
 
     def test_remote_diagnostics(self):
         with patch.object(remotes, "probe", return_value=self.report):

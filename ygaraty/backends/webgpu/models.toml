@@ -119,7 +119,7 @@ family = "inkling2"
 layers = 24
 splits = [0, 18, 24]
 memory_gb = 18
-evidence = "research/DO-95.md"
+evidence = "research/156-inkling2-mini-one-gpu-three-contributors.md"
 validation = "2-worker Deno WebGPU sharded M5 [0,18) + AMD [18,24) (7.2 tok/s decode, coherent output) & 1-worker M5 (17.6 GB IQ4_NL)"
 
 [models."inkling-2-mini".hf]

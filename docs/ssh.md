@@ -23,6 +23,17 @@ name requires `--replace`. Profiles store destinations and ports in
 SSH handles authentication. The check reports runtime, backend, memory,
 free space and cached models. A dry run shows roles without contacting SSH.
 
+Managed SSH sessions use Python and Ygaraty on each worker, even when
+inference uses a native binary. For a single Inkling-2-Mini worker,
+install Deno on that host and check that the SSH session can find it.
+Both coordinator modes use Deno for Inkling. The native split workflow
+below supports the two listed Qwen models.
+
+```sh
+ygaraty doctor --remote studio
+ygaraty run inkling-2-mini --remote studio --open-chat
+```
+
 For most model names, `--remote studio` runs the coordinator and one worker
 on studio. It uses studio’s cache and disk for downloads and preparation.
 Only the session files, keys and logs stay here alongside the SSH tunnel.

@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from . import daemon
+from .model_registry import worker_runtime
 from .status_command import fetch_status
 
 
@@ -109,7 +110,7 @@ def ssh(profile, *forward, split=False):
         .read_text()
     )
     command = (
-        'export PATH="$HOME/.local/share/ygaraty/venv/bin:/opt/homebrew/bin:$PATH"; '
+        'export PATH="$HOME/.local/share/ygaraty/venv/bin:/opt/homebrew/bin:$HOME/.deno/bin:$PATH"; '
         "py=$(command -v python3); yg=$(command -v ygaraty); "
         'if [ -n "$yg" ] && [ -x "$(dirname "$yg")/python" ]; then '
         'py="$(dirname "$yg")/python"; fi; exec "$py" -B -c '
@@ -150,6 +151,20 @@ def transport_lost(returncode):
     # OpenSSH uses 255 for transport loss. A killed SSH client reports a
     # negative signal number. Normal stop exits the supervisor separately.
     return returncode == 255 or returncode < 0
+
+
+def check_worker(report, model):
+    runtime = worker_runtime(model)
+    if not report.get(runtime):
+        if runtime == "deno":
+            raise ValueError(
+                "Inkling requires Deno on the SSH worker. Install Deno and "
+                "verify it with ygaraty doctor --remote NAME."
+            )
+        raise ValueError(
+            "Remote native toolchain unavailable. Run ygaraty doctor on the remote."
+        )
+    return runtime
 
 
 def check_runtime(report, command, *, split=False):
@@ -264,11 +279,13 @@ def run(args):
                 print(
                     "  " + model["name"] + " · " + ", ".join(model["quants"])
                 )
-        if not report["native"] and not args.json:
+            print(f"  Native · {'ready' if report['native'] else 'unavailable'}")
+            print(f"  Deno · {report.get('deno') or 'not installed'}")
+        if not report["native"] and not report.get("deno") and not args.json:
             print(
                 f"Check the GPU toolchain with ygaraty doctor --remote {args.name}"
             )
-        return 0 if report["native"] else 1
+        return 0 if report["native"] or report.get("deno") else 1
     if args.action == "add":
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", args.name):
             raise ValueError("Choose a simple profile name without spaces")
@@ -446,10 +463,7 @@ def start(argv, args):
         raise ValueError("Port already registered. Use another --port.")
     report = probe(profile)
     print(describe(report))
-    if not report["native"]:
-        raise ValueError(
-            "Remote native toolchain unavailable. Run ygaraty doctor on the remote."
-        )
+    runtime = check_worker(report, args.model)
     check_runtime(report, "run" if args.coordinator == "remote" else "join")
     compact = compact_model(args, report)
     if args.quant == "auto":
@@ -501,6 +515,7 @@ def start(argv, args):
     job = dict(
         profile=profile,
         compact=compact,
+        runtime=runtime,
         available_gib=report.get("available_gib"),
         coordinator=args.coordinator,
         quant=args.quant,
@@ -714,7 +729,7 @@ def supervise(args, job):
             payload["invite"] = parsed._replace(
                 netloc=f"127.0.0.1:{port}"
             ).geturl()
-            payload["args"] = ["join", "--runtime", "native"]
+            payload["args"] = ["join", "--runtime", job["runtime"]]
             if parsed.path == "/qwen4":
                 model = worker_model
                 if model.lower() == "qwen4":

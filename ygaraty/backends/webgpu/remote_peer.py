@@ -213,6 +213,7 @@ def check():
                 python=report["python"],
                 backend=backend,
                 native=bool(report.get(backend + "_toolchain")),
+                deno=report.get("deno"),
                 ram_gib=report["ram_gib"],
                 gpu_gib=memory,
                 available_gib=available,

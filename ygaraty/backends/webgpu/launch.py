@@ -13,6 +13,7 @@ from urllib.parse import urlencode, urlsplit
 
 from ..progress import stage
 from .bootstrap import PROFILES, Bootstrap, ModelProfile
+from .model_registry import worker_runtime
 
 
 def public_origin(value, host, port):
@@ -133,14 +134,13 @@ async def announce(session, args):
             env["YGARATY_GGUF"] = str(args.local_gguf)
         if getattr(args, "tls", None):
             env["YGARATY_LAN_CERT"] = str(args.tls[0])
-        worker_runtime = "deno" if getattr(args, "model_family", None) == "inkling2" else "native"
         worker_cmd = [
             sys.executable,
             "-m",
             "ygaraty",
             "contribute",
             "--runtime",
-            worker_runtime,
+            worker_runtime(args.model_id, getattr(args, "model_family", None)),
             links["contribute"],
         ]
         app = getattr(args, "_app", None)

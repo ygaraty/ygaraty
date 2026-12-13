@@ -92,8 +92,7 @@ def restart(entry, live):
             "run" if entry.get("coordinator") == "remote" else "join",
             split=len(names) > 1,
         )
-        if not report["native"]:
-            raise ValueError("Remote native toolchain unavailable.")
+        remotes.check_worker(report, entry.get("model"))
     env = os.environ.copy()
     if len(names) > 1:
         env["YGARATY_SPLIT_RESTART"] = entry["workspace"]

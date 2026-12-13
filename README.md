@@ -25,7 +25,11 @@ on supported Linux GPUs. You can also invite browser workers over WebGPU.
 
 ## Install
 
-Requires **Python 3.12+**, **Git**, and **curl** for the coordinator CLI. Native Metal (macOS) and Vulkan (Linux) contributors run as standalone C binaries with **no Deno and no Python required on worker machines**.
+Install the coordinator CLI with **Python 3.12+**, **Git**, and **curl**.
+For [managed SSH runs](docs/ssh.md), install Python and Ygaraty on each
+worker too. Inkling-2-Mini workers also need Deno for WebGPU.
+Standalone native Metal and Vulkan contributor binaries can run without
+Python or Deno.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ygaraty/ygaraty/main/install.sh | bash -s -- --install-only

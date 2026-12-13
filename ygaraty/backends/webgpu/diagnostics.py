@@ -132,7 +132,7 @@ def remote_doctor(name, as_json):
             remotes.check_runtime(report, command)
         except ValueError as error:
             issues.append(f"{error} Try ygaraty remote update {name} --dry-run.")
-    if not report["native"]:
+    if not report["native"] and not report.get("deno"):
         issues.append("Check native GPU drivers and build tools on the remote host.")
     if report["free_bytes"] < 128 << 20:
         issues.append("Free space on the remote cache volume before starting a model.")
@@ -142,7 +142,8 @@ def remote_doctor(name, as_json):
         print(f"Ygaraty Doctor · {name}")
         print(f"  System   {report.get('system') or '?'} ({report.get('arch') or '?'})")
         print(f"  Runtime  {report['version']} · Python {report['python']}")
-        print(f"  GPU      {report['backend']} · {'ready' if report['native'] else 'unavailable'}")
+        print(f"  Native   {report['backend']} · {'ready' if report['native'] else 'unavailable'}")
+        print(f"  Deno     {report.get('deno') or 'not installed'}")
         memory = report.get("available_gib")
         suffix = f" · ~{memory:.1f} GiB available" if memory is not None else ""
         print(f"  GPU RAM  {report.get('gpu_gib') or '?'} GiB{suffix}")
@@ -151,7 +152,7 @@ def remote_doctor(name, as_json):
             print("  Qwen4    Compatible IQ2_S weights cached")
         for issue in issues:
             print(f"  Action   {issue}")
-        if not issues and report.get("recommended_model"):
+        if not issues and report["native"] and report.get("recommended_model"):
             print(f"  By RAM   ygaraty run {report['recommended_model']} --remote {name}")
     return int(bool(issues))
 
