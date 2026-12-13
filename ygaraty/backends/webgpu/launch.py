@@ -133,13 +133,14 @@ async def announce(session, args):
             env["YGARATY_GGUF"] = str(args.local_gguf)
         if getattr(args, "tls", None):
             env["YGARATY_LAN_CERT"] = str(args.tls[0])
+        worker_runtime = "deno" if getattr(args, "model_family", None) == "inkling2" else "native"
         worker_cmd = [
             sys.executable,
             "-m",
             "ygaraty",
             "contribute",
             "--runtime",
-            "native",
+            worker_runtime,
             links["contribute"],
         ]
         app = getattr(args, "_app", None)
@@ -835,9 +836,17 @@ def _run(args, quiet_json=False):
                     "--gguf must be a filename inside --checkpoint"
                 )
             local_gguf = args.checkpoint / args.gguf
-            report = inspect_checkpoint(
-                local_gguf, args.checkpoint / "config.json"
-            )
+            cfg_path = args.checkpoint / "config.json"
+            if not cfg_path.is_file() and local_gguf.is_file():
+                import hashlib
+                import tempfile
+                from .checkpoints.source import synthesize_gguf_metadata
+
+                meta_key = hashlib.sha256(str(local_gguf.resolve()).encode()).hexdigest()[:16]
+                cfg_path, _ = synthesize_gguf_metadata(
+                    local_gguf, Path(tempfile.gettempdir()) / f"ygaraty-meta-{meta_key}"
+                )
+            report = inspect_checkpoint(local_gguf, cfg_path)
             if not report["compatible"]:
                 raise ValueError("Checkpoint is not supported by this backend")
             layers = report["geometry"]["layers"]
@@ -946,6 +955,7 @@ def _run(args, quiet_json=False):
             "--no-auth is only allowed on loopback (127.0.0.1 / localhost)"
         )
     launch.workspace = args.workspace
+    launch.model_family = getattr(profile, "family", None) if "profile" in locals() else None
     launch.no_auth = no_auth
     launch.toba = getattr(args, "toba", False)
     launch.local_worker = getattr(args, "local_worker", False)

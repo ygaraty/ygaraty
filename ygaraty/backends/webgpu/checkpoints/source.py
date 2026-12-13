@@ -216,6 +216,10 @@ def detect_gguf_family(gguf_path: Path) -> str | None:
         return "qwen35"
     if arch in ("qwen3moe", "qwen3_moe"):
         return "qwen3moe"
+    if arch in ("bienenelfe1", "kolibri1"):
+        return "kolibri1"
+    if arch == "inkling2_loop":
+        return "inkling2"
     return arch or None
 
 
@@ -742,6 +746,42 @@ def synthesize_gguf_metadata(gguf_path: Path, out_dir: Path) -> tuple[Path, Path
             "max_position_embeddings": int(_get("context_length", 32768)),
             "tie_word_embeddings": "output.weight" not in hdr.tensors,
             "eos_token_id": eos_ids or [248046, 248044],
+        }
+    elif arch in ("bienenelfe1", "kolibri1"):
+        layers = int(_get("block_count"))
+        pat = _get("attention.sliding_window_pattern")
+        if isinstance(pat, (list, tuple)) and len(pat) == layers:
+            layer_types = ["sliding_attention" if bool(v) else "full_attention" for v in pat]
+        else:
+            layer_types = ["sliding_attention" if (i % 5) != 4 else "full_attention" for i in range(layers)]
+        cfg = {
+            "model_type": arch,
+            "architectures": ["Bienenelfe1ForCausalLM"] if arch == "bienenelfe1" else ["Kolibri1ForCausalLM"],
+            "num_hidden_layers": layers,
+            "hidden_size": int(_get("embedding_length")),
+            "num_attention_heads": int(_get("attention.head_count")),
+            "num_key_value_heads": int(_get("attention.head_count_kv")),
+            "head_dim": int(_get("attention.key_length", 128)),
+            "vocab_size": vocab_size,
+            "num_experts": int(_get("expert_count")),
+            "num_experts_per_tok": int(_get("expert_used_count")),
+            "moe_intermediate_size": int(_get("expert_feed_forward_length")),
+            "shared_expert_intermediate_size": int(_get("expert_shared_feed_forward_length", _get("expert_feed_forward_length"))),
+            "norm_topk_prob": bool(_get("expert_weights_norm", False)),
+            "rope_theta": float(_get("rope.freq_base", 2000.0)),
+            "rms_norm_eps": float(_get("attention.layer_norm_rms_epsilon", 1e-6)),
+            "max_position_embeddings": int(_get("context_length", 262144)),
+            "use_sliding_window": True,
+            "sliding_window": int(_get("attention.sliding_window", 513)),
+            "layer_types": layer_types,
+            "tie_word_embeddings": "output.weight" not in hdr.tensors,
+            "eos_token_id": eos_ids or [127906],
+        }
+    elif arch == "inkling2_loop":
+        cfg = {
+            "model_type": "inkling2_loop",
+            "architectures": ["Inkling2LoopForConditionalGeneration"],
+            "eos_token_id": eos_ids or [200006],
         }
     else:
         raise ValueError(f"Cannot synthesize config.json for GGUF architecture {arch!r}")

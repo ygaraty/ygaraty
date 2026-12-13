@@ -302,8 +302,13 @@ for entry, threads, bindings, push in (
     ("q3moe_attention_tile_batch", 32, 3, 48), ("q3moe_attention_merge_batch", 128, 2, 48),
     ("q3moe_router_topk", 128, 6, 32),
     ("q3moe_norm_router", 128, 5, 32), ("q3moe_topk_softmax", 128, 3, 32),
+    ("q3moe_topk_sigmoid_bias", 128, 4, 32),
     ("q3moe_fgu_q4k", 128, 5, 32), ("q3moe_fgu_q5k", 128, 5, 32), ("q3moe_fgu_q6k", 128, 5, 32),
     ("q3moe_down_res_q4k", 128, 5, 32), ("q3moe_down_res_q5k", 128, 5, 32), ("q3moe_down_res_q6k", 128, 5, 32),
+    ("q3moe_down_res_q8_0", 128, 5, 32), ("q3moe_down_res_q5_0", 128, 5, 32),
+    ("q3moe_shexp_fgu_q4k", 128, 4, 32),
+    ("q3moe_shexp_down_q8_0", 128, 3, 32), ("q3moe_shexp_down_q5_0", 128, 3, 32),
+    ("q3moe_post_norm_res", 128, 3, 16),
 ):
     KERNEL_REGISTRY[entry] = KernelSpec(
         entry, entry, "SHADER_" + entry, metal_threads=(threads, 1, 1),

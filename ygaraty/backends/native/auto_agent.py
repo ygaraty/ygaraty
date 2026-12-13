@@ -56,6 +56,7 @@ def source_key(target, sdk=None):
         paths.extend(ROOT.parent.joinpath("webgpu/browser").glob("*.mjs"))
     if target == "tape":
         paths.extend(package.joinpath("models/qwen").glob("*.py"))
+        paths.append(package / "models/bienenelfe_tape.py")
         paths.extend(package.joinpath("compiler/vulkan_kernels").glob("*"))
     h = hashlib.sha256(platform.machine().encode())
     if sdk is not None:

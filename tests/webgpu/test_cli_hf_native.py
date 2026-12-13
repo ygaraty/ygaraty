@@ -373,7 +373,7 @@ class LanPinDoctorCacheConnectTests(unittest.TestCase):
 
         with patch.object(diagnostics, "_system_ram_gib", return_value=16):
             report = diagnostics.collect_doctor_report()
-        self.assertEqual(report["recommended_model"], "qwen3.5-9b")
+        self.assertEqual(report["recommended_model"], "bienenelfe-mini")
         self.assertIn(report["recommended_backend"], ("metal", "vulkan", "webgpu"))
         self.assertIn(report["recommended_quant"], ("IQ2_S", "Q4_K_M"))
 

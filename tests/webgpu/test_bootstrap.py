@@ -132,6 +132,24 @@ class BootstrapTests(unittest.TestCase):
         self.setup.prepare()
         self.assertEqual(log.read_text(), "starting")
 
+    def test_background_launch_preserves_lan_credentials(self):
+        lan = self.setup.workspace / ".lan"
+        lan.mkdir(parents=True)
+        certificate = lan / "cert.pem"
+        certificate.write_text("existing")
+        log = self.setup.workspace / "ygaraty.log"
+        log.write_text("starting")
+        self.setup.prepare()
+        self.assertEqual(certificate.read_text(), "existing")
+        self.assertEqual(log.read_text(), "starting")
+        self.assertTrue((self.setup.workspace / "bootstrap.json").is_file())
+
+    def test_workspace_file_is_rejected(self):
+        self.setup.workspace.write_text("keep")
+        with self.assertRaisesRegex(ValueError, "incomplete or unrelated"):
+            self.setup.prepare()
+        self.assertEqual(self.setup.workspace.read_text(), "keep")
+
     def test_unrelated_workspace_never_overwritten(self):
         self.setup.workspace.mkdir()
         marker = self.setup.workspace / "keep"

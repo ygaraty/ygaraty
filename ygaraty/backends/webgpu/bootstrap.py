@@ -125,11 +125,16 @@ class Bootstrap:
 
         args = self.serve_arguments()
         receipt = self.workspace / "bootstrap.json"
-        # A failed preflight can leave an empty directory. Background
-        # launches also open their log before the child prepares the model.
-        if self.workspace.exists() and any(
-            item.name != "ygaraty.log" or not item.is_file()
-            for item in self.workspace.iterdir()
+        # LAN setup and background logging can both precede preparation.
+        if self.workspace.exists() and (
+            not self.workspace.is_dir()
+            or any(
+                not (
+                    (item.name == ".lan" and item.is_dir())
+                    or (item.name == "ygaraty.log" and item.is_file())
+                )
+                for item in self.workspace.iterdir()
+            )
         ):
             if not receipt.is_file() or receipt.stat().st_size > 16384:
                 raise ValueError(

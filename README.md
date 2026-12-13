@@ -191,10 +191,13 @@ See [daily use and offline chat](docs/daily-use.md) or
 
 Real measurements on consumer laptops (full details in [TESTED.md](TESTED.md), [docs/model-review.md](docs/model-review.md), and [docs/qwen4.md](docs/qwen4.md)).
 
-### Sparse MoE (~3B Active Parameters): Qwen3-Coder-30B & Qwen4-35B
+### Sparse MoE models
 
 | Model | Active / Total | Hardware | Backend | Context | Measured Speed |
 | --- | :---: | --- | --- | ---: | --- |
+| **Bienenelfe-Mini (`Q4_K_M`)** | 0.65B / 11.9B | Apple M5 (24 GB) | Native Metal Tape | 2,048 | **108.7 tok/s** decode |
+| **Bienenelfe-Mini (`Q4_K_M`)** | 0.65B / 11.9B | AMD Radeon 680M | Native Vulkan Tape | 2,048 | **41.7 tok/s** decode |
+| **Inkling-2-Mini (`IQ4_NL`)** | 3.4B / 26.4B | Apple M5 + AMD Radeon 680M (2 workers, LAN) | Deno WebGPU Metal + Vulkan | 1,024 | **7.2 tok/s** decode |
 | **Qwen3-Coder-30B-A3B (`Q4_K_M`)** | 3.3B / 30.5B | Apple M5 (24 GB, 1 worker) | Native Metal Tape (48/48 MoE, `17.5 GiB`) | 2,048 | **47.4–48.4 tok/s** decode · **167 tok/s** short / **429 tok/s** 1K prefill (`32/32` parity; `471 tok/s` at `tile=512`) |
 | **Qwen4-35B-A3B (`IQ2_S`)** | 3B / 35B | Apple M5 (24 GB, 1 worker) | Native Metal (40/40 resident MoE) | 32,768 | **38.6 tok/s** plain · **44.9 tok/s** with MTP `K=1` |
 | **Qwen4-35B-A3B (`IQ2_S`)** | 3B / 35B | AMD Radeon 680M (28 GB RAM, 1 worker) | Native Vulkan (40/40 resident MoE) | 32,768 | **13.7–14.8 tok/s** (`0.00` memory pressure) |
