@@ -44,6 +44,9 @@ Measured runs on the unified Native Metal & Vulkan `StageImageV2` Tape pipeline 
 | Qwen4-35B-A3B (`IQ2_S`) | Apple M5 (24 GB) | 1, Native Metal (40/40 resident) | 32,768 | — | **38.6** plain · **44.9** MTP `K=1` | 32K QSA verified ([report](research/qwen4-hybrid-moe-mtp-32k.md)) |
 | Qwen4-35B-A3B (`IQ2_S`) | AMD Radeon 680M (28 GB RAM) | 1, Native Vulkan (40/40 resident) | 32,768 | — | **13.7–14.8** (`0.00` memory pressure) | verified ([docs/qwen4.md](docs/qwen4.md)) |
 | Qwen4-35B-A3B (`IQ2_S`) | AMD Linux + Apple M5 | 2, Vulkan + Metal over Wi-Fi | 32,768 | — | **22.9** single-chat (DFlash2 `K=3`) · **13.03** single / **31.95** aggregate (MTP) | verified ([report](research/qwen4-hybrid-moe-mtp-32k.md)) |
+| Bienenelfe-Mini (`Q4_K_M`, 11.9B / 0.65B active) | Apple M5 (24 GB) | 1, Native Metal Tape (`8.0 GB`, 50 layers) | 2,048 | 0.357 s (52 tok, **145.6 tok/s**) | **108.7** | coherent 79-tok MoE reply & `"Berlin."`, clean EOS |
+| Bienenelfe-Mini (`Q4_K_M`, 11.9B / 0.65B active) | AMD Radeon 680M (28 GB RAM) | 1, Native Vulkan Tape (`8.0 GB`, 50 layers) | 2,048 | 0.981 s (52 tok, **53.0 tok/s**) | **41.7** | coherent 72-tok MoE reply & `"Berlin."`, clean EOS |
+| Inkling-2-Mini (`IQ4_NL`, 26.4B / 3.4B active, looped) | Apple M5 + AMD Radeon 680M | 2, Deno WebGPU Metal `[0,18)` + Vulkan `[18,24)` over LAN | 1,024 | — | **7.2** | coherent output; looped core `6..17` intact on M5 |
 
 ### Dense & Hybrid Native Metal/Vulkan Tape (`Q4_K_M`)
 
