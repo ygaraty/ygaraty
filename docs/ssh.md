@@ -23,7 +23,7 @@ name requires `--replace`. Profiles store destinations and ports in
 SSH handles authentication. The check reports runtime, backend, memory,
 free space and cached models. A dry run shows roles without contacting SSH.
 
-With a model name, `--remote studio` runs the coordinator and one worker
+For most model names, `--remote studio` runs the coordinator and one worker
 on studio. It uses studio’s cache and disk for downloads and preparation.
 Only the session files, keys and logs stay here alongside the SSH tunnel.
 Use `--coordinator local` to prepare weights here and connect the remote
@@ -45,6 +45,29 @@ ygaraty remote remove studio
 ```
 
 Removing a profile keeps cached models and does not stop running sessions.
+
+## Lightweight Qwen4 coordinator
+
+With one SSH worker, the names `qwen4` and `qwen4-35b-a3b` start chat,
+the API and tokenization on your computer. The worker downloads or reuses
+the weights and runs inference. A local GGUF copy is unnecessary.
+
+```sh
+ygaraty run qwen4-35b-a3b --remote studio --dry-run
+ygaraty run qwen4-35b-a3b --remote studio --open-chat
+```
+
+The local installation needs the `qwen4` extra for tokenization. The standard
+installer includes it. Use `--remote-model /path/to/first.gguf` to select an
+existing checkpoint on the worker. Use `--coordinator remote` to serve chat
+from the worker instead. Explicit local checkpoints keep local preparation.
+
+Choose a trusted worker. It provides the tokenizer, tensor metadata and
+SHA-256 hashes of its shards over SSH. The coordinator derives the expected
+model identity from that snapshot and checks the worker's independently
+computed identity on join. This detects a changed model between those steps.
+The SSH host is the source of trust for the initial snapshot. Reading large
+shards twice takes time even with a warm cache.
 
 ## Inspect and update a worker
 
@@ -76,8 +99,10 @@ ygaraty restart 8765
 ygaraty restart --all
 ```
 
-A reconnect interrupts in-flight replies. A local coordinator stays up while
-its SSH workers rejoin. A remote coordinator runs under the SSH lease and
+A reconnect interrupts in-flight replies. The lightweight Qwen4 coordinator
+restarts on the same port with the same keys and model snapshot to clear
+stale worker state. Other local coordinators stay up while workers rejoin.
+A remote coordinator runs under the SSH lease and
 restarts with its worker. The private remote port can change while the local
 URL and workspace stay the same. Check status before retrying a prompt.
 

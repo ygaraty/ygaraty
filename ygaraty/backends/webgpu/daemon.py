@@ -327,7 +327,10 @@ def add_parsers(commands):
 
     op = commands.add_parser("open", help="Open a running background session's web chat in your browser")
     op.add_argument("target", nargs="?", help="Session ID, port, or PID")
-    op.add_argument(
+    mode = op.add_mutually_exclusive_group()
+    mode.add_argument("--with", dest="peer", metavar="TARGET",
+                      help="Authorize this local chat tab to use a second trusted session")
+    mode.add_argument(
         "--copy", action="store_true",
         help="Copy the chat link (including the private key when enabled) without opening a browser",
     )
@@ -540,6 +543,47 @@ def copy_chat_link(url):
     raise ValueError(f"Clipboard unavailable. {hint}")
 
 
+def local_chat(row):
+    """Only let explicitly selected authenticated loopback chats share a tab."""
+    from urllib.parse import urlsplit
+    from .browser_assets import CHAT_ORIGIN
+
+    url = (row.get("chat_url") or "").split("#")[0]
+    return (isinstance(row.get("port"), int) and 0 < row["port"] <= 65535
+            and not row.get("no_auth") and row.get("state") == "ready"
+            and re.fullmatch(CHAT_ORIGIN + "/chat", url)
+            and urlsplit(url).netloc.endswith(f":{row['port']}"))
+
+
+def local_sessions(host, client):
+    """List managed peers by model and port only on the owning local server."""
+    if client not in ("127.0.0.1", "::1") or not re.fullmatch(
+        r"(?:localhost|127\.0\.0\.1|\[::1\]):\d+", host or ""
+    ):
+        return []
+    state = os.getenv("YGARATY_BACKGROUND_STATE") or os.getenv("YGARATY_DISCOVERY_STATE")
+    if not state:
+        return []
+    sessions = load_sessions(prune=False)
+    port = int(host.rsplit(":", 1)[1])
+    if not any(row.get("state_file") == state and row.get("port") == port
+               for row in sessions.values()):
+        return []
+    result = []
+    for entry in sessions.values():
+        if entry.get("port") == port or not _is_alive(entry.get("pid")):
+            continue
+        if "identity" in entry and entry["identity"] != _identity(entry["pid"]):
+            continue
+        try:
+            row = current_session(entry)
+        except (OSError, ValueError):
+            continue
+        if local_chat(row) and row.get("model"):
+            result.append(dict(port=row["port"], model=Path(row["model"]).name))
+    return result
+
+
 def run_open(args) -> int:
     from .recovery import resolve
 
@@ -551,6 +595,12 @@ def run_open(args) -> int:
     if current.get("state") == "reconnecting" and not getattr(args, "copy", False):
         raise ValueError(f"SSH reconnecting. Check ygaraty status {entry['id']} before opening chat.")
     url = chat_link(current)
+    if getattr(args, "peer", None):
+        peer = current_session(_resolve_target(sessions, args.peer))
+        if (not local_chat(current) or not local_chat(peer)
+                or current["port"] == peer["port"]):
+            raise ValueError("Choose two distinct, ready, authenticated loopback sessions from ygaraty ps.")
+        url += "&" + urlencode({"peer": chat_link(peer)})
     if getattr(args, "copy", False):
         copy_chat_link(url)
         label = "Chat link" if current.get("no_auth") else "Private chat link"

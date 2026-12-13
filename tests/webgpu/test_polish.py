@@ -29,6 +29,49 @@ class PolishTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
 
+    def test_pair_only_authorizes_the_requested_loopback_sessions(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        sessions = {
+            str(port): dict(
+                id=str(port), pid=port + 1, port=port, state="ready",
+                model="/private/path/model", state_file=str(self.root / str(port)),
+                chat_url=f"http://127.0.0.1:{port}/chat#key=private-{port}",
+            )
+            for port in (8765, 8767, 8769)
+        }
+        sessions["8769"]["no_auth"] = True
+        output = io.StringIO()
+        with (
+            patch.object(daemon, "load_sessions", return_value=sessions),
+            patch.object(daemon, "_is_alive", return_value=True),
+            patch.dict(os.environ, YGARATY_BACKGROUND_STATE=sessions["8765"]["state_file"]),
+            patch.object(daemon.webbrowser, "open") as browser,
+            redirect_stdout(output),
+        ):
+            def discover(host="localhost:8765", client="127.0.0.1"):
+                return daemon.local_sessions(host, client)
+
+            self.assertEqual(discover(), [{"port": 8767, "model": "model"}])
+            self.assertEqual(discover("example.com:8765"), [])
+            self.assertEqual(discover("localhost:8767"), [])
+            self.assertEqual(discover(client="192.0.2.1"), [])
+            cli.main(["open", "8765", "--with", "8767"])
+            link = urlsplit(browser.call_args.args[0])
+            self.assertFalse(link.query)
+            self.assertEqual(parse_qs(link.fragment), {
+                "key": ["private-8765"], "peer": [sessions["8767"]["chat_url"]]
+            })
+            self.assertNotIn("private", output.getvalue())
+            for peer in ("8765", "8769"):
+                with self.assertRaises(ValueError):
+                    daemon.run_open(SimpleNamespace(target="8765", peer=peer))
+            sessions["8767"]["chat_url"] = "http://example.com:8767/chat"
+            self.assertEqual(discover(), [])
+            with self.assertRaises(ValueError):
+                daemon.run_open(SimpleNamespace(target="8765", peer="8767"))
+            browser.assert_called_once()
+
     def test_open_copy_targets_port_and_keeps_secret_on_stdin(self):
         (self.root / "keys").mkdir()
         (self.root / "keys/owner.key").write_text("private+/\n")

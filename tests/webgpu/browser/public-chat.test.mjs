@@ -298,3 +298,23 @@ test('only the selected reply enters follow-up requests', () => {
   const turn = {role:'assistant', content:'B', comparison:{alternate:'A', chosen:1, names:['one','two']}};
   assert.equal(JSON.stringify(chatTurns([turn])), '[{"role":"assistant","content":"B"}]');
 });
+
+test('both replies export in model order while only the chosen answer continues', () => {
+  const {helpers} = browser();
+  for (const chosen of [0, 1]) {
+    const answers = ['first', 'second'];
+    const turns = [{role:'assistant', content:answers[chosen], comparison:{
+      names:['large','small'], stats:['slow','fast'], chosen,
+      alternate:answers[1-chosen], key:'secret'
+    }}];
+    const json = helpers.transcript(turns, 'json');
+    const markdown = helpers.transcript(turns, 'markdown');
+    assert.doesNotMatch(json + markdown, /secret/);
+    const [row] = JSON.parse(json);
+    assert.equal(row.comparison.selected, chosen ? 'B' : 'A');
+    assert.deepEqual(row.comparison.answers.map(a => a.content), answers);
+    assert.match(markdown, /A · large.*slow.*first.*B · small.*fast.*second/s);
+    assert.deepEqual(JSON.parse(JSON.stringify(helpers.chatTurns(turns))),
+      [{role:'assistant', content:answers[chosen]}]);
+  }
+});

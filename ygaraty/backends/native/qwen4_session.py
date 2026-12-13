@@ -43,6 +43,10 @@ def model_identity(manifest):
     for name in manifest["paths"]:
         with open(name, "rb") as source:
             hashes.append(hashlib.file_digest(source, "sha256").hexdigest())
+    return manifest_identity(manifest, hashes)
+
+
+def manifest_identity(manifest, hashes):
     metadata = {k: v for k, v in manifest.items() if k != "paths"}
     metadata["shards"] = hashes
     return hashlib.sha256(
@@ -462,7 +466,8 @@ class Session:
                 },
                 "workers": [
                     {"stage": chr(ord("A") + w["slot"]),
-                     "state": "ready" if w["ready"] else "waiting"}
+                     "state": "failed" if w["failed"] else "ready" if w["ready"] else "waiting",
+                     "gpu_peak_bytes": w["gpuPeakBytes"], "layers": w["layers"]}
                     for w in workers
                 ],
             },
@@ -1182,7 +1187,13 @@ def handler(session):
                 body = self.rfile.read(size)
                 if len(body) != size:
                     raise ValueError("Truncated body")
-                if path == "/v1/status" and not post:
+                if path == "/v1/local-sessions" and not post:
+                    from ..webgpu import daemon
+
+                    if session.no_auth:
+                        return self.send(403)
+                    result = daemon.local_sessions(self.headers.get("Host"), self.client_address[0])
+                elif path == "/v1/status" and not post:
                     result = session.status()
                     details = session.chat_status()["details"]
                     result.update({k: details[k] for k in ("stats", "slots", "context_tokens", "network")})
@@ -1301,6 +1312,29 @@ def add_parser(commands):
     return p
 
 
+def remote_inputs(metadata):
+    """Decode a trusted SSH snapshot without opening any worker paths."""
+    from ..webgpu.checkpoints.gguf_remote import Header
+    from ..webgpu.checkpoints.qwen4_tokenizer import TextTokenizer
+
+    try:
+        manifest = metadata["manifest"]
+        hashes = metadata["shards"]
+        vocab = metadata["vocab"]
+        if (metadata["version"] != 1
+                or set(manifest) != {"config", "tensors", "ngram"}
+                or manifest["config"]["layers"] != 40
+                or manifest["tensors"]["token_embd.weight"]["shape"][0] != 248320
+                or not isinstance(hashes, list) or not hashes
+                or any(len(h) != 64 or len(bytes.fromhex(h)) != 32 for h in hashes)
+                or not isinstance(vocab["tokenizer.ggml.tokens"], list)):
+            raise ValueError
+        tokenizer = TextTokenizer(Header(version=3, metadata=vocab))
+        return manifest, manifest_identity(manifest, hashes), tokenizer
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
+        raise ValueError("Invalid Qwen4 metadata from SSH worker") from error
+
+
 def load_session(
     gguf,
     workers,
@@ -1314,6 +1348,7 @@ def load_session(
     mtp_drafts=1,
     no_auth=False,
     auto_plan=False,
+    metadata=None,
 ):
     from ..webgpu.checkpoints.qwen4_gguf import Model
     from ..webgpu.checkpoints.qwen4_tokenizer import TextTokenizer
@@ -1322,9 +1357,15 @@ def load_session(
         raise ValueError(
             "Use distinct contributor and API keys of 32+ characters"
         )
-    with Model(gguf) as model:
-        manifest = model.manifest()
-    identity = model_identity(manifest)
+    if metadata is not None:
+        if gguf is not None or workers != 1:
+            raise ValueError("SSH metadata requires one remote Qwen4 worker")
+        manifest, identity, tokenizer = remote_inputs(metadata)
+    else:
+        with Model(gguf) as model:
+            manifest = model.manifest()
+        identity = model_identity(manifest)
+        tokenizer = TextTokenizer.from_gguf(gguf)
     if context is not None:
         if not isinstance(context, int) or not 1 <= context <= 131072:
             raise ValueError("Context must be between 1 and 131072")
@@ -1332,7 +1373,7 @@ def load_session(
     return Session(
         manifest,
         identity,
-        TextTokenizer.from_gguf(gguf),
+        tokenizer,
         workers,
         split,
         key,

@@ -103,6 +103,17 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             401,
         )
 
+    async def test_local_sessions_only_for_owner_without_cors(self):
+        for key in ("", CONTRIBUTOR, OWNER):
+            response = await self.client.get(
+                "/v1/local-sessions",
+                headers={"Authorization": f"Bearer {key}", "Origin": "http://localhost:8767"},
+            )
+            self.assertEqual(response.status_code, 200 if key == OWNER else 401)
+            self.assertNotIn("access-control-allow-origin", response.headers)
+        self.assertEqual(response.json(), [])
+        self.assertEqual(response.headers["cache-control"], "no-store")
+
     async def test_model_discovery_requires_owner_even_while_waiting(self):
         self.f.engine.state = "waiting"
         for key in ("", CONTRIBUTOR):

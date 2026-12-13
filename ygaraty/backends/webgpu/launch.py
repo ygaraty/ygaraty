@@ -616,7 +616,7 @@ def add_run_parser(commands):
     sub.add_argument("--remote", metavar="NAME", action="append",
                      help="SSH worker profile. Repeat in layer order for a split run with a local coordinator.")
     sub.add_argument("--coordinator", choices=("local", "remote"),
-                     help="One remote defaults to remote coordination. Multiple remotes or local inputs use this computer.")
+                     help="Qwen4 uses a local coordinator with weights on the SSH worker. Other single-worker runs by name default to remote coordination.")
     sub.add_argument("--remote-model", help="Model path on the remote (a GGUF file for a local coordinator)")
     sub.set_defaults(contributors=1, local_worker=True, warmup=True)
     return sub
@@ -695,7 +695,8 @@ def _run(args, quiet_json=False):
     from .networking import resolve_network
 
     args.startup_started = time.monotonic()
-    stage("Model", "Resolving weights", quiet=quiet_json)
+    stage("Model", "Reading worker metadata" if os.getenv("YGARATY_QWEN4_SSH_METADATA")
+          else "Resolving weights", quiet=quiet_json)
     if type(args.contributors) is not int or not 1 <= args.contributors <= 26:
         raise ValueError("--num-workers must be between 1 and 26")
 

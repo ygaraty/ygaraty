@@ -139,6 +139,10 @@ def _suggest(prefix, words):
         )
         return [name for name in profiles() if name not in used]
     if pending:
+        if command == "open" and pending.dest == "peer":
+            return [sid for sid, row in daemon.load_sessions(prune=False).items()
+                    if sid not in positional and str(row.get("port")) not in positional
+                    and daemon._is_alive(row.get("pid"))]
         if pending.dest in {"model", "model_id"}:
             return _models()
         if pending.choices:

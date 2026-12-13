@@ -473,7 +473,8 @@ def host(args, model, root, profiles, paths, progress, bundle):
         "--no-terminal-chat",
     ]
     env = os.environ.copy()
-    env.pop("YGARATY_BACKGROUND_STATE", None)
+    if "YGARATY_BACKGROUND_STATE" in env:
+        env["YGARATY_DISCOVERY_STATE"] = env.pop("YGARATY_BACKGROUND_STATE")
     children = [None] * len(paths)
     from .recovery import requested
 

@@ -170,8 +170,17 @@ def run(args, resolved=None):
         raise ValueError(
             "Qwen4 --splits must span 0 to 40 with one interval per worker (or 'auto')"
         )
-    gguf, layout = _resolve_qwen4_gguf(args, resolved=resolved)
-    if not gguf.is_file():
+    metadata = None
+    if os.environ.pop("YGARATY_QWEN4_SSH_METADATA", None) == "1":
+        if args.workers != 1 or args.prepare_only or getattr(args, "local_worker", False):
+            raise ValueError("Expected one remote Qwen4 worker")
+        metadata = json.load(sys.stdin.buffer)
+        if not isinstance(metadata, dict):
+            raise ValueError("Missing Qwen4 SSH metadata")
+        gguf = layout = None
+    else:
+        gguf, layout = _resolve_qwen4_gguf(args, resolved=resolved)
+    if metadata is None and not gguf.is_file():
         raise ValueError(
             f"Missing Qwen4 checkpoint {gguf}. "
             "Pass --checkpoint FIRST_SHARD.gguf or a local HF folder"
@@ -243,6 +252,7 @@ def run(args, resolved=None):
         mtp_drafts=mtp_drafts,
         no_auth=no_auth,
         auto_plan=auto_splits,
+        metadata=metadata,
     )
     if auto_splits and session.model_profile is not None:
         import platform

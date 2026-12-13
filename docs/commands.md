@@ -96,6 +96,7 @@ printing chat links and credentials.
 | `ygaraty completion SHELL` | Generate a Bash, Zsh or Fish completion script. |
 | `ygaraty run [MODEL]` | Start local chat and the API. Add `--bg` for a background session. |
 | `ygaraty pull MODEL` | Download GGUF weights to the cache. |
+| `ygaraty run qwen4-35b-a3b --remote NAME` | [Serve chat locally with Qwen4 weights on the worker](ssh.md#lightweight-qwen4-coordinator). |
 | `ygaraty run MODEL --remote FIRST --remote SECOND` | [Split a model across SSH workers](ssh.md#split-a-model-across-ssh-workers) with a local coordinator. |
 | `ygaraty remote update NAME [--ref REF] [--dry-run]` | Update an installer-managed SSH worker from the public repository. |
 | `ygaraty remote add/list/check/remove` | [Manage SSH profiles](ssh.md) for one or more remote workers. |
@@ -108,7 +109,7 @@ printing chat links and credentials.
 | `ygaraty ps --failed` | List unexpected exits and log paths. Use `ygaraty logs TARGET` after a crash. |
 | `ygaraty restart TARGET` | Repeat a managed launch by ID or port. Use `--all` for running sessions only. |
 | `ygaraty reconnect TARGET` | Ask a managed SSH session to rebuild its connections. A failed session relaunches. |
-| `ygaraty open [TARGET] [--copy]` | Open web chat or copy its link directly to the clipboard. Authenticated links include the owner key. |
+| `ygaraty open [TARGET] [--copy \| --with TARGET]` | Open web chat, copy its private link or authorize a second trusted loopback session in the same tab. Authenticated links include the owner key. |
 | `ygaraty logs [TARGET]` | Read background logs. Add `--follow` to stream them. |
 | `ygaraty stop [TARGET]` | Stop a background session by ID, port or PID. |
 | `ygaraty connect [TARGET]` | Print API client examples for a session. |

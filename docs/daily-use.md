@@ -86,10 +86,38 @@ suggests models, configured SSH profiles, live session IDs and ports.
 
 Public tunnels and fetching new models still require a network connection.
 
+## Switch models and reconnect
+
+Click the model name in the header to switch between connected sessions.
+Switching keeps the thread. Your next message sends its history to the
+selected model. Click the status next to **Compare** for worker connectivity,
+memory and session speed. A recommendation is a planning estimate.
+Peak GPU memory appears when the worker reports it.
+
+Chat checks the connection automatically. Click **Reconnect** to check now.
+If the server stopped, restart it first. Reopen the same host and port in
+the same browser profile and choose **Resume last chat** or a saved thread
+in the sidebar. Drafts stay in the current tab. An interrupted request is
+never sent again automatically.
+
 ## Compare two sessions
 
 Start two authenticated loopback sessions on separate ports, with distinct
 workspaces. Check the combined memory budget first. Only connect sessions you trust.
+
+For two ready background sessions, use their ports from `ygaraty ps`.
+
+```console
+ygaraty open 8765 --with 8767
+```
+
+This opens a tab with access to both sessions. Click the model name and
+choose **Compare** next to the second model. Check the selection in Settings,
+then close Settings. The model menu can also list other ready sessions by
+model and port when the coordinator runs locally in the background. Copy
+the suggested command to authorize a pair. Discovery never returns keys.
+
+For foreground sessions or a tab you already have open, use private links.
 
 1. In the second tab, open **Settings → Connection and API key** and
    click the copy icon beside **Private chat link**. You can also use
@@ -98,8 +126,9 @@ workspaces. Check the combined memory budget first. Only connect sessions you tr
 3. Select the second session under **Compare with** and close Settings.
    Each send includes the conversation and system instructions for both models.
 
-Both replies stay in local history. **Highlight differences** compares shorter
-answers. Use **Stats** on either card to see timing details. By default, the
+Both replies stream together and stay in local history. **Highlight differences** compares shorter
+answers. Click **Performance** to compare time to first token, output
+tokens and speed. Values marked ≈ use streaming chunks as an estimate. By default, the
 next turn uses answer A. **Continue with A** or **Continue with B** selects
 that reply and model for single-model chat. **Branch** creates a new thread
 with that answer on the active model. **Stop comparing** keeps earlier pairs.
@@ -107,8 +136,9 @@ Keys for added sessions stay in this tab until reload.
 
 Use **+** to insert a UTF-8 text file (.txt, .md, .csv, .json, .py or .js,
 up to 32 KiB). Review the draft before sending. The text becomes part of
-history and any Markdown or JSON export. Exports include completed turns
-and omit connection settings. Treat downloaded conversations as private.
+history and any Markdown or JSON export. Exports include both comparison answers, model labels,
+timings and the selected answer. They omit API keys and private links
+unless you included them in a message. Treat downloaded conversations as private.
 
 On a supported browser use **Install app** from the browser menu on
 localhost or HTTPS. Reopen on the same origin and enter your key. The

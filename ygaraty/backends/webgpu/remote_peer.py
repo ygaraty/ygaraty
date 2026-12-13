@@ -225,6 +225,37 @@ def update_runtime(job):
     return update.main(["--ref", job["ref"]])
 
 
+def qwen4_metadata(job):
+    """Resolve and fingerprint weights here. Only send the tokenizer and plan inputs."""
+    import hashlib
+    from types import SimpleNamespace
+
+    from ygaraty.backends.native.qwen4_launch import _resolve_qwen4_gguf
+    from ygaraty.backends.webgpu.checkpoints.gguf_remote import read_header
+    from ygaraty.backends.webgpu.checkpoints.qwen4_gguf import Model
+
+    path = job.get("checkpoint")
+    first, layout = _resolve_qwen4_gguf(SimpleNamespace(
+        model="qwen4-35b-a3b", checkpoint=Path(path).expanduser() if path else None,
+        quant=job.get("quant"), gguf="model.gguf", json=True,
+    ))
+    ngram = job.get("ngram") or (layout and layout.ngram_gguf)
+    if ngram:
+        os.environ["YGARATY_QWEN4_NGRAM_GGUF"] = str(ngram)
+    with Model(first) as model:
+        manifest = model.manifest()
+    hashes = []
+    for shard in manifest.pop("paths"):
+        with open(shard, "rb") as source:
+            hashes.append(hashlib.file_digest(source, "sha256").hexdigest())
+    header = read_header(first, include_tokenizer=True)
+    vocab = {k: header.metadata[k] for k in (
+        "general.architecture", "tokenizer.ggml.pre", "tokenizer.ggml.tokens"
+    )}
+    return dict(version=1, manifest=manifest, shards=hashes, vocab=vocab,
+                checkpoint=str(first.resolve()), ngram=str(ngram) if ngram else None)
+
+
 def run(job):
     # The SSH pipe is a lease. An EOF or missed heartbeat releases this job.
     cmd = [sys.executable, "-m", "ygaraty", *job["args"]]
@@ -301,6 +332,12 @@ if __name__ == "__main__":
     job = json.loads(sys.stdin.buffer.readline())
     if job.get("check"):
         check()
+    elif job.get("qwen4_metadata"):
+        import contextlib
+
+        with contextlib.redirect_stdout(sys.stderr):
+            metadata = qwen4_metadata(job)
+        print(json.dumps(metadata, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
     elif job.get("update"):
         sys.exit(update_runtime(job))
     else:

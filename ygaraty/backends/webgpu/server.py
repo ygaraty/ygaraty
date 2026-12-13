@@ -187,6 +187,18 @@ def create_app(
             raise HTTPException(409, str(error)) from error
         return {"boundaries": bounds}
 
+    @app.get("/v1/local-sessions")
+    def local_sessions(request: Request):
+        from . import daemon
+
+        owner(request)
+        if getattr(access, "no_auth", False):
+            raise HTTPException(403, "Authentication required")
+        host = request.headers.get("host")
+        client = request.client.host if request.client else None
+        return JSONResponse(daemon.local_sessions(host, client),
+                            headers={"Cache-Control": "no-store"})
+
     @app.get("/v1/session")
     async def session_status(request: Request):
         owner(request)
@@ -215,6 +227,8 @@ def create_app(
         except Exception:  # fakes and engines without a roster
             now = None
         workers = workers_view(status, now)
+        for worker, report in zip(workers, getattr(launch_args, "memory_reports", None) or []):
+            worker["recommended_bytes"] = report.get("recommended")
         # Joined workers that never reported WebRTC links (a runtime without
         # WebRTC) all use the relay, whatever the route allows.
         joined = [w for w in workers if w.get("route")]

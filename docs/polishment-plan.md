@@ -1,7 +1,7 @@
 # Ygaraty polish roadmap
 
 Start with the path from installation to a successful reply. Check each release
-with a cold cache, a warm cache and a disconnected worker. P0 through P5 are implemented. The checks below cover the main user workflows.
+with a cold cache, a warm cache and a disconnected worker. P0 through P7 are implemented. The checks below cover the main user workflows.
 
 ## P0 · Reliable first conversation
 
@@ -51,7 +51,7 @@ ygaraty remote remove studio
   per-user configuration outside the repo. Use existing SSH credentials and
   host verification. Reject duplicate names unless explicitly replaced.
 - Check connectivity, runtime, disk, model cache and GPU memory before launch.
-  Default to the remote coordinator and one remote worker for model names.
+  Use remote coordination for most named models. Qwen4 uses P7 below.
   Keep local coordination available for local inputs. Show both
   roles before starting. Forward loopback traffic over SSH.
 - Track ownership of processes and tunnels. Reconnect safely and stop only
@@ -92,3 +92,20 @@ See [split inference over SSH](ssh.md#split-a-model-across-ssh-workers).
 - Inspect SSH workers with `doctor --remote`. Check or update a managed
   installation with `remote update` and an optional public Git ref.
 - Complete cached models, remote names and session targets in supported shells.
+
+## P6 · Multiple sessions in web chat
+
+- Discover ready local sessions and authorize a trusted pair with
+  `ygaraty open 8765 --with 8767`. Switch from the chat header.
+- Inspect workers, memory and speed. Reconnect and resume saved threads
+  after a restart on the same origin.
+- Stream both answers, compare performance and export both replies.
+  Only the selected answer continues in the conversation.
+
+## P7 · Lightweight Qwen4 coordinator
+
+- Run the local chat and API with one SSH worker holding the Qwen4 weights.
+- Read model metadata, tokenizer and shard hashes over authenticated SSH.
+  Verify model identity on join and retain it across tunnel reconnects.
+- Keep explicit remote coordination and local checkpoints available.
+  See [SSH setup](ssh.md#lightweight-qwen4-coordinator).

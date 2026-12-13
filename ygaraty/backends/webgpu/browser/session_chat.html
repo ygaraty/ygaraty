@@ -559,6 +559,43 @@ textarea#message{font-size:16px;min-width:0;padding:.4rem;max-height:min(28dvh,1
 #attach{align-self:center}
 @container (max-width:44rem){.comparison .message{grid-column:1/-1;padding:.9rem}.pair-title{font-size:1.35rem}.pair-title label{font-size:.78rem}}
 @media(max-width:540px){.top-right #status{max-width:100%}.top-right{justify-content:flex-end}.shared-prompt{padding:.8rem}.comparison{gap:.7rem}}
+#switch-model,#worker-toggle{border:1px solid transparent;background:transparent;min-width:0;color:var(--muted);gap:.32rem}
+#switch-model:hover,#worker-toggle:hover,#switch-model[aria-expanded=true],#worker-toggle[aria-expanded=true]{background:var(--surface);color:var(--text)}
+#switch-model{padding:.32rem .48rem}
+#switch-model #model-name{color:inherit;font:500 .88rem var(--font-sans)}
+#worker-toggle{padding:.22rem .36rem}
+#worker-toggle #status{padding:0;max-width:22rem;overflow-wrap:anywhere;white-space:normal;text-align:left}
+#reconnect{color:var(--accent-hover)}
+#reconnect[hidden],.quick-panel[hidden]{display:none}
+.quick-panel{width:100%;margin:0 auto;border-top:1px solid var(--line);background:var(--sidebar);padding:.9rem max(1rem,calc((100% - 48rem)/2));max-height:42dvh;overflow:auto;font-size:.9rem}
+.quick-heading,.quick-row{display:flex;align-items:center;gap:.65rem;justify-content:space-between;flex-wrap:wrap}
+.quick-heading{padding:.2rem 0 .45rem}
+.quick-row{border-top:1px solid var(--line);padding:.6rem 0;overflow-wrap:anywhere}
+.quick-row>span:first-child{flex:1;min-width:8rem}
+.quick-row small,.quick-panel code,#worker-speed{color:var(--muted);font: .78rem var(--font-mono);overflow-wrap:anywhere}
+.quick-row small{display:block;margin-top:.18rem}
+.quick-row .current{color:var(--forest);font-weight:600}
+#discovery{margin-top:.65rem}
+#local-models{color:var(--muted)}
+#local-models .quick-row>span{color:var(--text)}
+#local-models code{user-select:all}
+.pair-title{flex-wrap:wrap;gap:.5rem}
+.pair-title .msg-btn{letter-spacing:normal;margin-left:auto}
+.pair-title label{margin-left:.5rem}
+.comparison .assistant .stats:not([hidden]){margin:0;padding:.6rem .8rem;background:var(--surface);border-radius:8px;line-height:1.75}
+@media(max-width:600px){
+  .top-row{padding:.48rem .7rem}
+  .top-right{width:100%;justify-content:flex-end}
+  #worker-toggle{margin-right:auto;max-width:100%}
+  #worker-toggle #status{max-width:100%}
+  .pair-title label{margin-left:0}
+  .quick-panel{padding:.65rem 1rem}
+  .quick-row .msg-btn{min-height:36px}
+}
+@media(max-width:410px){
+  #clear{font-size:0;min-width:38px}
+  #clear::before{content:'+';font-size:1.15rem;line-height:1}
+}
 </style>
 
 <aside id="sidebar" class="collapsed" aria-label="Conversations">
@@ -583,15 +620,32 @@ textarea#message{font-size:16px;min-width:0;padding:.4rem;max-height:min(28dvh,1
       <button type="button" id="toggle-sidebar" aria-expanded="false" aria-controls="sidebar" aria-label="Conversation history" class="icon-btn" title="Conversation history">☰</button>
       <div class="title-wrap">
         <h1>Ygaraty</h1>
-        <span id="model-name"></span>
+        <button type="button" class="icon-btn" id="switch-model" aria-controls="model-panel" aria-expanded="false" title="Switch model">
+          <span id="model-name">Models</span><span aria-hidden="true">⌄</span>
+        </button>
       </div>
       <div class="top-right">
-        <span id="status" role="status">Connecting…</span>
+        <button type="button" id="worker-toggle" class="icon-btn" aria-expanded="false" aria-controls="worker-panel" title="Worker details">
+          <span id="status" role="status">Connecting…</span><span aria-hidden="true">⌄</span>
+        </button>
+        <button type="button" id="reconnect" class="icon-btn" hidden>Reconnect</button>
         <button type="button" id="compare-toggle" aria-pressed="false" aria-controls="models-panel" class="icon-btn">Compare</button>
         <button type="button" id="toggle-settings" aria-controls="settings-drawer" aria-expanded="false" class="icon-btn">Settings</button>
-        <button type="button" id="clear" class="icon-btn">New chat</button>
+        <button type="button" id="clear" aria-label="New chat" title="New chat" class="icon-btn">New chat</button>
       </div>
     </div>
+    <section id="model-panel" class="quick-panel" aria-label="Model switcher" hidden>
+      <div class="quick-heading"><strong>Models in this tab</strong><button type="button" class="msg-btn" id="add-session">Add private link</button></div>
+      <div id="tab-models"></div>
+      <div id="discovery" hidden>
+        <div class="quick-heading"><strong>Other local sessions</strong><button type="button" class="msg-btn" id="refresh-models">Refresh</button></div>
+        <div id="local-models" role="status"></div>
+      </div>
+    </section>
+    <section id="worker-panel" class="quick-panel" aria-label="Worker performance" hidden>
+      <div class="quick-heading"><strong>Workers</strong><span id="worker-speed"></span></div>
+      <div id="worker-list">Waiting for session details…</div>
+    </section>
     <div class="meta-row" hidden id="telemetry">
       <div id="session-bar" aria-label="Session status" title="Session status and worker telemetry">–</div>
       <div class="ctx-wrap" title="Estimated context window usage">

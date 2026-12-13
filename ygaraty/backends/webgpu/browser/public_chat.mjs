@@ -16,9 +16,10 @@ const peers = new Map();
 const enhanced = IS_BROWSER && !!document.addEventListener;
 
 const now = () => performance.now() / 1000;
+let initialPeer = new URLSearchParams(location.hash.slice(1)).get('peer');
 const sharedKey = new URLSearchParams(location.hash.slice(1)).get('key');
-if (sharedKey) {
-  $('key').value = sharedKey;
+if (sharedKey || initialPeer) {
+  $('key').value = sharedKey || '';
   history.replaceState(null, '', location.pathname + location.search);
 }
 $('api-url').value = location.origin + '/v1';
@@ -234,11 +235,11 @@ function setStatus(text, kind = '') {
   if ($('status').classList) $('status').className = kind;
 }
 
-function formatStats({ttft, tokens, rate}, route) {
+function formatStats({ttft, tokens, rate, estimated}, route) {
   const parts = [];
   if (ttft != null) parts.push(`TTFT ${ttft.toFixed(2)} s`);
-  parts.push(`${tokens} token${tokens === 1 ? '' : 's'}`);
-  if (rate) parts.push(`${rate.toFixed(1)} tok/s`);
+  parts.push(`${estimated ? "≈" : ""}${tokens} token${tokens === 1 ? '' : 's'}`);
+  if (rate) parts.push(`${estimated ? "≈" : ""}${rate.toFixed(1)} tok/s`);
   if (route) parts.push(route);
   return parts.join(' · ');
 }
@@ -255,7 +256,7 @@ function updateContextMeter(usedTokens = null) {
   $('ctx-fill').style.background = pct > 85 ? 'var(--error)' : pct > 65 ? 'var(--warn)' : 'var(--accent)';
 }
 
-let statusTimer, wasReady = false;
+let statusTimer, wasReady = false, statusVersion = 0;
 function waitingStatus(session) {
   const workers = session.details?.workers || [];
   if (session.details?.warmed === false && workers.length &&
@@ -268,6 +269,7 @@ function waitingStatus(session) {
 }
 async function refreshStatus() {
   clearTimeout(statusTimer);
+  const version = ++statusVersion;
   const origin = apiOrigin;
   const credential = $('key').value;
   if (!credential && !['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname)) {
@@ -280,9 +282,10 @@ async function refreshStatus() {
       if (response.status === 401) throw Error(credential ? 'API key not accepted.' : 'Open your private chat link or enter the API key.');
       if (!response.ok) throw Error('Disconnected. Reconnecting…');
       const session = await response.json();
-      if (origin !== apiOrigin || credential !== $('key').value) return;
+      if (version !== statusVersion || origin !== apiOrigin || credential !== $('key').value) return;
       ready = session.state === 'ready';
       network = session.network || null;
+      if (enhanced) workerPanel(session.details);
       if (session.details?.context_tokens) {
         contextLimit = session.details.context_tokens;
         updateContextMeter(lastPromptTokens + lastCompletionTokens || null);
@@ -293,18 +296,23 @@ async function refreshStatus() {
       const models = await fetch(origin + '/v1/models', {headers, redirect: 'error', signal: AbortSignal.timeout(5000)});
       if (models.ok) {
         const info = await models.json();
-        if (origin !== apiOrigin || credential !== $('key').value) return;
+        if (version !== statusVersion || origin !== apiOrigin || credential !== $('key').value) return;
         $('model').value = info.data[0]?.id || '';
         if (enhanced) remember(origin, credential, $('model').value);
         else if ($('model-name')) $('model-name').textContent = $('model').value;
       }
     } catch (error) {
-      if (origin !== apiOrigin) return;
+      if (version !== statusVersion || origin !== apiOrigin || credential !== $('key').value) return;
       ready = false;
+      if (enhanced) workerPanel(null);
       if (!controller) setStatus(['TimeoutError', 'TypeError'].includes(error.name) ? 'Disconnected. Reconnecting…' : error.message, 'error');
     }
   }
   $('send').disabled = !ready || !!controller;
+  if (enhanced) {
+    $('reconnect').hidden = ready || !!controller;
+    $('reconnect').disabled = false;
+  }
   statusTimer = setTimeout(refreshStatus, 2000);
 }
 $('key').oninput = () => { ready = false; $('send').disabled = true; };
@@ -336,11 +344,12 @@ const draftKey = id => STORE_KEY + '.draft.' + id;
 const activeKey = STORE_KEY + '.active';
 const welcome = $('empty')?.cloneNode?.(true);
 
+let pendingDraft = '';
 function saveDraft() {
   if (!IS_BROWSER) return;
   try {
     sessionStorage.setItem(activeKey, conversation);
-    const value = $('message').value;
+    const value = $('message').value || pendingDraft;
     if (value) sessionStorage.setItem(draftKey(conversation), value);
     else sessionStorage.removeItem(draftKey(conversation));
   } catch {} // Private browsing may disable storage.
@@ -497,6 +506,7 @@ function sidebar(open) {
   else $('toggle-sidebar').focus();
 }
 function settings(open) {
+  if (open) togglePanel();
   $('settings-drawer').hidden = !open;
   $('toggle-settings').setAttribute('aria-expanded', String(open));
   if (!open) $('toggle-settings').focus();
@@ -528,7 +538,8 @@ if (IS_BROWSER && document.addEventListener) {
   document.addEventListener('keydown', e => {
     if (e.isComposing) return;
     if (e.key === 'Escape') {
-      if (!$('sidebar').inert) sidebar(false);
+      if (!$('model-panel').hidden || !$('worker-panel').hidden) togglePanel();
+      else if (!$('sidebar').inert) sidebar(false);
       else if (!$('settings-drawer').hidden) settings(false);
       else if (controller) controller.abort();
       else $('message').focus();
@@ -727,49 +738,16 @@ $('message').oninput = () => {
 
 // --- Streaming chat execution -----------------------------------------------
 
-async function sendMessage(text) {
-  if (controller || !ready || !text) return;
-  controller = new AbortController();
-  if (enhanced) $('compare-toggle').disabled = $('active-model').disabled = $('compare-model').disabled = true;
-  $('send').disabled = true;
-  $('stop').disabled = false;
-  autoScroll = true;
-
-  const userIndex = messages.length;
-  const pending = [...messages, {role: 'user', content: text}];
-  const userRow = addMessage('user', text);
-  addMessageActions(userRow.row, {role: 'user', text, index: userIndex});
-
-  const reply = addMessage('assistant');
-  reply.row.classList?.add('pending');
-  reply.row.classList?.add('streaming');
-  setStatus('Generating…', IS_BROWSER ? 'busy' : 'ready');
-
-  const payload = {messages: chatTurns(pending), conversation_id: conversation, stream: true};
-  const sysPrompt = $('system-prompt')?.value?.trim?.();
-  if (sysPrompt) payload.messages = [{role: 'system', content: sysPrompt}, ...payload.messages];
-  const maxTokEl = $('max-tokens');
-  if (maxTokEl && Number(maxTokEl.value) > 0) payload.max_tokens = Number(maxTokEl.value);
-  const tempEl = $('temperature');
-  if (tempEl && Number(tempEl.value) > 0) {
-    payload.temperature = Number(tempEl.value);
-    const topPEl = $('top-p');
-    if (topPEl && Number(topPEl.value) > 0 && Number(topPEl.value) <= 1) {
-      payload.top_p = Number(topPEl.value);
-    }
-  }
-
+async function streamReply(reply, payload, origin, key, signal, primary) {
   let answer = '', completed = false, finishReason = null, chunks = 0, usage = null, first = null;
   const started = now();
   try {
-    const comparison = enhanced && $('compare-model').value
-      ? compare(reply, payload, controller.signal) : null;
-    const response = await fetch(apiOrigin + '/v1/chat/completions', {
+    const response = await fetch(origin + '/v1/chat/completions', {
       redirect: 'error',
       method: 'POST',
-      signal: controller.signal,
+      signal, credentials: 'omit',
       headers: {'Content-Type': 'application/json',
-        ...($('key').value ? {Authorization: `Bearer ${$('key').value}`} : {})},
+        ...(key ? {Authorization: `Bearer ${key}`} : {})},
       body: JSON.stringify(payload),
     });
     if (!response.ok) {
@@ -803,9 +781,9 @@ async function sendMessage(text) {
           }
           setBubbleContent(reply.bubble, answer, true, thoughtSeconds);
           scrollDown();
-          if ($('live-stats') && chunks > 1) {
+          if (primary && $('live-stats') && chunks > 1) {
             const liveRate = (chunks - 1) / Math.max(now() - first, 0.001);
-            $('live-stats').textContent = `${chunks} tok · ${liveRate.toFixed(1)} tok/s`;
+            $('live-stats').textContent = `≈${chunks} tok · ≈${liveRate.toFixed(1)} tok/s`;
           }
         }
         if (chunk.choices?.[0]?.finish_reason) {
@@ -815,17 +793,66 @@ async function sendMessage(text) {
       }
     }
     if (!completed) throw Error('Response interrupted');
-    reply.row.classList?.remove('streaming');
     const ended = now();
     const tokens = usage?.completion_tokens || chunks;
     const rate = first != null && tokens > 1 && ended > first ? (tokens - 1) / (ended - first) : null;
+    const stats = formatStats({ttft: first == null ? null : first - started, tokens, rate, estimated: !usage?.completion_tokens}, primary ? network : null);
+    return {answer, stats, usage, tokens, finishReason};
+  } finally {
+    reply.row.classList?.remove('streaming');
+  }
+}
+
+async function sendMessage(text) {
+  if (controller || !ready || !text) return;
+  controller = new AbortController();
+  pendingDraft = text;
+  saveDraft();
+  if (enhanced) { togglePanel(); $('reconnect').hidden = true; }
+  if (enhanced) $('compare-toggle').disabled = $('active-model').disabled = $('compare-model').disabled = true;
+  $('send').disabled = true;
+  $('stop').disabled = false;
+  autoScroll = true;
+
+  const userIndex = messages.length;
+  const pending = [...messages, {role: 'user', content: text}];
+  const userRow = addMessage('user', text);
+  addMessageActions(userRow.row, {role: 'user', text, index: userIndex});
+
+  const reply = addMessage('assistant');
+  reply.row.classList?.add('pending');
+  reply.row.classList?.add('streaming');
+  setStatus('Generating…', IS_BROWSER ? 'busy' : 'ready');
+
+  const payload = {messages: chatTurns(pending), conversation_id: conversation, stream: true};
+  const sysPrompt = $('system-prompt')?.value?.trim?.();
+  if (sysPrompt) payload.messages = [{role: 'system', content: sysPrompt}, ...payload.messages];
+  const maxTokEl = $('max-tokens');
+  if (maxTokEl && Number(maxTokEl.value) > 0) payload.max_tokens = Number(maxTokEl.value);
+  const tempEl = $('temperature');
+  if (tempEl && Number(tempEl.value) > 0) {
+    payload.temperature = Number(tempEl.value);
+    const topPEl = $('top-p');
+    if (topPEl && Number(topPEl.value) > 0 && Number(topPEl.value) <= 1) {
+      payload.top_p = Number(topPEl.value);
+    }
+  }
+
+  let answer = '';
+  try {
+    const comparison = enhanced && $('compare-model').value
+      ? compare(reply, payload, controller.signal) : null;
+    const resultA = await streamReply(reply, payload, apiOrigin, $('key').value, controller.signal, true);
+    answer = resultA.answer;
+    const {stats, usage, tokens, finishReason} = resultA;
     if (usage) {
       lastPromptTokens = usage.prompt_tokens || lastPromptTokens;
       lastCompletionTokens = usage.completion_tokens || tokens;
       updateContextMeter(lastPromptTokens + lastCompletionTokens);
     }
-    const stats = formatStats({ttft: first == null ? null : first - started, tokens, rate}, network);
     messages = [...pending, {role: 'assistant', content: answer}];
+    pendingDraft = '';
+    saveDraft();
     if (!usage) updateContextMeter();
     persistCurrent();
     let result;
@@ -852,7 +879,7 @@ async function sendMessage(text) {
     controller.abort();
     const stopped = error.name === 'AbortError';
     reply.row.classList?.add('error');
-    if (!answer) setBubbleContent(reply.bubble, stopped ? 'Stopped.' : error.message, false);
+    if (!reply.bubble.textContent) setBubbleContent(reply.bubble, stopped ? 'Stopped.' : error.message, false);
     addStats(reply.row, stopped ? 'Stopped · not kept in the conversation' : `Error: ${error.message} · not kept in the conversation`);
     if (!stopped) {
       const box = $('message');
@@ -868,8 +895,8 @@ async function sendMessage(text) {
       retry.onclick = () => {
         if (controller || !ready || messages !== original) return;
         if (box.value === text) { box.value = ''; box.oninput(); }
-        userRow.row.remove();
-        reply.row.remove();
+        if (enhanced) renderWholeThread();
+        else { userRow.row.remove(); reply.row.remove(); }
         return sendMessage(text);
       };
       reply.row.append(retry);
@@ -880,8 +907,12 @@ async function sendMessage(text) {
     reply.row.classList?.remove('streaming');
     if ($('live-stats')) $('live-stats').textContent = '';
     controller = null;
+    pendingDraft = '';
+    saveDraft();
     if (enhanced) {
       $('compare-toggle').disabled = $('active-model').disabled = false;
+      if (!$('model-panel').hidden) tabModels();
+      $('reconnect').hidden = ready;
       $('compare-model').disabled = $('compare-model').options.length === 1;
     }
     $('send').disabled = !ready;
@@ -922,14 +953,144 @@ if (IS_BROWSER && document.addEventListener) {
   let id;
   try { id = sessionStorage.getItem(activeKey); } catch {}
   if (id) openThread(loadConversations().find(item => item.id === id) || {id, messages: []});
-  else $('message').focus();
+  else {
+    const recent = loadConversations().find(item => !item.archived);
+    if (recent) $('empty')?.append(historyButton('Resume last chat', () => openThread(recent)));
+    $('message').focus();
+  }
 }
 
 // Credentials stay in this document. Never serialize the peer map with history.
+function togglePanel(id, open) {
+  for (const [panel, button] of [['worker-panel','worker-toggle'], ['model-panel','switch-model']]) {
+    const visible = open && panel === id;
+    $(panel).hidden = !visible;
+    $(button).setAttribute('aria-expanded', String(visible));
+  }
+  if (open) $('settings-drawer').hidden = true;
+  if (open) $('toggle-settings').setAttribute('aria-expanded', 'false');
+}
+
+function panelRow(label, detail) {
+  const row = document.createElement('div'), title = document.createElement('span');
+  row.className = 'quick-row';
+  title.textContent = label;
+  if (detail) {
+    const small = document.createElement('small');
+    small.textContent = detail;
+    title.append(small);
+  }
+  row.append(title);
+  return row;
+}
+
+function workerPanel(details) {
+  const speed = details?.stats?.tokens_per_s;
+  const rate = speed?.last ?? speed?.average;
+  $('worker-speed').textContent = typeof rate === 'number'
+    ? rate.toFixed(1) + ' tok/s · ' + (speed.last == null ? 'average' : 'last reply') : 'No speed sample yet';
+  const list = $('worker-list');
+  list.replaceChildren();
+  for (const worker of details?.workers || []) {
+    const parts = [worker.backend, worker.coordinator, worker.route || details.network];
+    if (worker.layers?.length === 2) parts.push('layers ' + worker.layers[0] + '–' + (worker.layers[1] - 1));
+    if (worker.heartbeat_age_s != null) parts.push('heartbeat ' + Math.round(worker.heartbeat_age_s) + 's ago');
+    const row = panelRow('Worker ' + worker.stage + ' · ' + worker.state, parts.filter(Boolean).join(' · '));
+    const memory = worker.gpu_peak_bytes || worker.recommended_bytes;
+    const value = document.createElement('span');
+    value.textContent = memory ? (memory / 2**30).toFixed(2) + ' GiB ' +
+      (worker.gpu_peak_bytes ? 'peak GPU' : 'recommended') : 'Memory unavailable';
+    row.append(value);
+    list.append(row);
+  }
+  if (!list.children.length) list.textContent = 'Worker data unavailable.';
+}
+
+function tabModels() {
+  const list = $('tab-models');
+  list.replaceChildren();
+  for (const [origin, peer] of peers) {
+    const row = panelRow(peer.model, new URL(origin || location.origin).host);
+    if (origin === apiOrigin) {
+      const current = document.createElement('span');
+      current.textContent = 'Active';
+      current.className = 'current';
+      row.append(current);
+    } else {
+      const use = historyButton('Switch', () => {
+        if (controller) return;
+        $('active-model').value = origin;
+        $('active-model').dispatchEvent(new Event('change'));
+        togglePanel();
+      });
+      const compare = historyButton('Compare', () => {
+        if (controller) return;
+        $('compare-model').value = origin || location.origin;
+        syncComparison();
+        togglePanel();
+        settings(true);
+        $('models-panel').open = true;
+        $('compare-model').focus();
+      });
+      use.disabled = compare.disabled = !!controller;
+      row.append(use, compare);
+    }
+    list.append(row);
+  }
+  if (!peers.size) list.textContent = 'Connect to your session to switch models.';
+}
+
+async function discoverSessions() {
+  const list = $('local-models');
+  const owner = peers.get('');
+  $('discovery').hidden = !owner?.key || location.protocol !== 'http:' ||
+    !['127.0.0.1','localhost','[::1]'].includes(location.hostname);
+  if ($('discovery').hidden) return;
+  list.textContent = 'Looking for local sessions…';
+  $('refresh-models').disabled = true;
+  try {
+    const response = await fetch('/v1/local-sessions', {
+      headers:{Authorization:'Bearer ' + owner.key}, credentials:'omit', redirect:'error',
+      signal:AbortSignal.timeout(4000)
+    });
+    if (!response.ok) throw Error();
+    const sessions = await response.json();
+    list.replaceChildren();
+    for (const {model, port} of sessions) {
+      if (!Number.isInteger(port) || port < 1 || port > 65535 ||
+          [...peers.keys()].some(url => Number(new URL(url || location.origin).port) === port)) continue;
+      const row = panelRow(model, 'Port ' + port);
+      const cmd = document.createElement('code');
+      cmd.textContent = 'ygaraty open ' + location.port + ' --with ' + port;
+      row.append(cmd, historyButton('Copy command', e => copyText(cmd.textContent, e.currentTarget)));
+      list.append(row);
+    }
+    if (list.children.length) {
+      list.prepend('Run a command in your terminal to authorize a trusted pair in a new tab.');
+    } else {
+      list.textContent = 'No other ready sessions found. You can also add a private link.';
+    }
+  } catch {
+    list.textContent = 'Discovery unavailable. Use ygaraty ps or add a private link.';
+  } finally {
+    $('refresh-models').disabled = false;
+  }
+}
+
+async function addPeer(value) {
+  const {origin, key} = privateLink(value);
+  const response = await fetch(origin + '/v1/models', {
+    headers:{Authorization:'Bearer ' + key}, signal:AbortSignal.timeout(5000),
+    credentials:'omit', redirect:'error',
+  });
+  if (!response.ok) throw Error();
+  remember(origin, key, (await response.json()).data[0].id);
+}
+
 function remember(origin, key, model) {
   const name = model + ' · ' + new URL(origin || location.origin).host;
   const previous = peers.get(origin);
-  peers.set(origin, {key, name});
+  peers.set(origin, {key, name, model});
   if (previous?.name !== name) updateModels();
 }
 
@@ -950,6 +1111,7 @@ function updateModels() {
 }
 
 function syncComparison() {
+  if (!$('model-panel').hidden) tabModels();
   const other = $('compare-model');
   const enabled = !!other.value;
   $('compare-note').hidden = !enabled;
@@ -1099,18 +1261,20 @@ function comparisonLayout(primary, names) {
 
 function finishComparison({pair, cards}, turn, index) {
   const {names, stats, alternate, chosen = 0} = turn.comparison;
+  const show = historyButton('Performance', () => {
+    const visible = show.getAttribute('aria-expanded') !== 'true';
+    show.setAttribute('aria-expanded', String(visible));
+    for (const info of pair.querySelectorAll('.stats')) info.hidden = !visible;
+  });
+  show.setAttribute('aria-expanded', String($('show-metrics').checked));
+  pair.querySelector('.pair-title').append(show);
   cards.forEach(({row, bubble}, i) => {
     const text = i === chosen ? turn.content : alternate;
     comparisonContent(bubble, text);
     const head = row.querySelector('.pair-head');
     const info = addStats(row, stats[i]);
-    info.hidden = true;
-    const show = historyButton('Stats', () => {
-      info.hidden = !info.hidden;
-      show.setAttribute('aria-expanded', String(!info.hidden));
-    });
-    show.setAttribute('aria-expanded', 'false');
-    head.append(show);
+    info.hidden = !$('show-metrics').checked;
+    head.after(info);
     const actions = document.createElement('div');
     actions.className = 'pair-actions';
     if (!bubble.querySelector('.code-block:only-child')) {
@@ -1150,20 +1314,12 @@ async function compare(primary, payload, signal) {
   const names = [peers.get(apiOrigin).name, peer.name];
   const layout = comparisonLayout(primary, names);
   const alt = layout.cards[1];
-  const start = now();
+  alt.row.classList.add('streaming');
   try {
-    const result = await fetch(origin + '/v1/chat/completions', {
-      method: 'POST', signal, redirect: 'error', credentials: 'omit',
-      headers: {'Content-Type':'application/json', Authorization:'Bearer ' + peer.key},
-      body: JSON.stringify({...payload, stream:false, conversation_id:crypto.randomUUID()}),
-    });
-    if (!result.ok) throw Error();
-    const body = await result.json();
-    const content = body.choices[0].message.content;
-    if (typeof content !== 'string') throw Error();
+    const {answer:content, stats} = await streamReply(
+      alt, {...payload, conversation_id:crypto.randomUUID()}, origin, peer.key, signal, false
+    );
     comparisonContent(alt.bubble, content);
-    const tokens = body.usage?.completion_tokens;
-    const stats = (now() - start).toFixed(2) + ' s total' + (tokens ? ' · ' + tokens + ' tokens' : '');
     return {layout, names, content, stats};
   } catch {
     alt.bubble.textContent = signal.aborted ? 'Comparison stopped.' : 'Comparison failed. Check the second session.';
@@ -1185,8 +1341,24 @@ function chatTurns(turns) {
 
 function transcript(turns, format) {
   const rows = chatTurns(turns);
-  return format === 'json' ? JSON.stringify(rows, null, 2)
-    : rows.map(m => '## ' + m.role + '\n\n' + m.content).join('\n\n');
+  for (const [index, row] of rows.entries()) {
+    const comparison = turns[index].comparison;
+    if (!comparison) continue;
+    const {names, stats, chosen = 0, alternate} = comparison;
+    row.comparison = {
+      selected: chosen ? 'B' : 'A',
+      answers: names.map((model, i) => ({
+        label:i ? 'B' : 'A', model, content:i === chosen ? row.content : alternate, stats:stats[i]
+      }))
+    };
+  }
+  if (format === 'json') return JSON.stringify(rows, null, 2);
+  return rows.map(({role, content, comparison}) => {
+    if (!comparison) return '## ' + role + '\n\n' + content;
+    const answers = comparison.answers.map(a =>
+      '### ' + a.label + ' · ' + a.model + '\n\n' + a.stats + '\n\n' + a.content);
+    return '## assistant · selected ' + comparison.selected + '\n\n' + answers.join('\n\n');
+  }).join('\n\n');
 }
 
 async function attachment(file) {
@@ -1199,6 +1371,39 @@ async function attachment(file) {
 if (enhanced) {
   navigator.serviceWorker?.register('/sw.js').catch(() => {});
   $('compare-model').onchange = syncComparison;
+  $('worker-toggle').onclick = () => togglePanel('worker-panel', $('worker-panel').hidden);
+  $('switch-model').onclick = () => {
+    togglePanel('model-panel', $('model-panel').hidden);
+    if (!$('model-panel').hidden) {
+      tabModels();
+      discoverSessions();
+    }
+  };
+  $('refresh-models').onclick = discoverSessions;
+  $('add-session').onclick = () => {
+    settings(true);
+    $('models-panel').open = true;
+    $('peer').focus();
+  };
+  $('reconnect').onclick = async () => {
+    if ($('status').textContent.includes('key')) {
+      settings(true);
+      $('connection').open = true;
+      $('key').focus();
+      return;
+    }
+    $('reconnect').disabled = true;
+    setStatus('Connecting…', 'busy');
+    await refreshStatus();
+  };
+  if (sharedKey && initialPeer) {
+    addPeer(initialPeer).catch(() => {
+      settings(true);
+      $('models-panel').open = true;
+      $('peer-note').textContent = 'Could not connect the second session. Check ygaraty ps and try again.';
+    });
+  }
+  initialPeer = null;
   $('compare-toggle').onclick = () => {
     if ($('compare-model').value) {
       $('compare-model').value = '';
@@ -1254,13 +1459,7 @@ if (enhanced) {
     peerFeedback('');
     $('peer').value = '';
     try {
-      const {origin, key} = privateLink(value);
-      const response = await fetch(origin + '/v1/models', {
-        headers:{Authorization:'Bearer ' + key}, signal:AbortSignal.timeout(5000),
-        credentials:'omit', redirect:'error',
-      });
-      if (!response.ok) throw Error();
-      remember(origin, key, (await response.json()).data[0].id);
+      await addPeer(value);
       peerFeedback('Model added for this tab. Choose it above to switch or compare.');
     } catch {
       peerFeedback('Use a private /chat#key=… link from another running local session.', true);
@@ -1274,13 +1473,20 @@ if (enhanced) {
   $('active-model').onchange = event => {
     if (controller) { event.target.value = apiOrigin; return; }
     apiOrigin = event.target.value;
+    wasReady = false;
+    network = null;
+    workerPanel(null);
+    $('session-bar').textContent = '';
+    contextLimit = 32768;
+    updateContextMeter();
+    setStatus('Connecting…', 'busy');
     $('key').value = peers.get(apiOrigin).key;
     $('key').type = 'password';
     $('api-url').value = (apiOrigin || location.origin) + '/v1';
     $('compare-model').value = '';
     updateModels();
     $('show-key').textContent = 'Show';
-    $('model').value = peers.get(apiOrigin).name.split(' · ')[0];
+    $('model').value = peers.get(apiOrigin).model;
     syncComparison();
     ready = false;
     $('send').disabled = true;

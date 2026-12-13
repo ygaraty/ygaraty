@@ -168,10 +168,18 @@ def check_runtime(report, command, *, split=False):
         )
 
 
+QWEN4_NAMES = {"qwen4", "qwen4-35b-a3b"}
+
+
+def lightweight(args):
+    return (args.coordinator == "local" and args.model.lower() in QWEN4_NAMES
+            and not args.checkpoint and not args.bundle and args.gguf == "model.gguf")
+
+
 def compact_model(args, report):
     if (
-        args.coordinator == "remote"
-        and args.model.lower() in ("qwen4", "qwen4-35b-a3b")
+        (args.coordinator == "remote" or lightweight(args))
+        and args.model.lower() in QWEN4_NAMES
         and not args.remote_model
         and not args.quant
         and report.get("backend") == "metal"
@@ -319,10 +327,11 @@ def start(argv, args):
         args.bundle
         or args.checkpoint
         or args.workspace
+        or (args.model.lower() in QWEN4_NAMES and args.gguf != "model.gguf")
         or parse_model_ref(args.model).kind in {"local_file", "local_dir"}
     )
     if args.coordinator is None:
-        args.coordinator = "local" if local_input else "remote"
+        args.coordinator = "local" if local_input or args.model.lower() in QWEN4_NAMES else "remote"
     if args.coordinator == "remote" and local_input:
         raise ValueError(
             "Remove local paths and use --remote-model for weights on the remote coordinator"
@@ -335,10 +344,13 @@ def start(argv, args):
             port=args.port,
             transport="SSH loopback",
         )
+        if lightweight(args):
+            roles["weights"] = "worker"
         print(
             json.dumps(roles)
             if args.json
             else f"{args.model} · coordinator {args.coordinator} · worker {args.remote} · SSH loopback {args.port}"
+            + (" · weights on worker" if lightweight(args) else "")
         )
         return 0
     if args.json:
@@ -347,6 +359,14 @@ def start(argv, args):
         return supervise(
             args, json.loads(os.environ.pop("YGARATY_REMOTE_JOB"))
         )
+    if lightweight(args):
+        from importlib.util import find_spec
+
+        if find_spec("tiktoken") is None:
+            raise ValueError(
+                "Local Qwen4 chat needs tiktoken. Install the qwen4 extra "
+                "or use --coordinator remote."
+            )
     print(
         f"Coordinator · {args.coordinator}   Worker · {args.remote}   Local port · {args.port}",
         flush=True,
@@ -380,10 +400,10 @@ def start(argv, args):
             context=args.context,
             slots=args.slots,
             folder=args.checkpoint,
-            registry_only=args.coordinator == "remote",
+            registry_only=args.coordinator == "remote" or lightweight(args),
         )
         print(f"Selected {args.quant}")
-    if args.coordinator == "local":
+    if args.coordinator == "local" and not lightweight(args):
         preview = plan(args)
         for note in preview["notes"]:
             if "Insufficient" in note:
@@ -451,6 +471,77 @@ def options(args):
     return opts
 
 
+def fetch_qwen4_metadata(profile, checkpoint, ngram, quant):
+    """One bounded SSH exchange before opening the worker lease."""
+    request = dict(qwen4_metadata=True, checkpoint=checkpoint, ngram=ngram, quant=quant)
+    limit = 32 << 20
+    deadline = time.monotonic() + 3600  # A first launch can download weights remotely.
+    data = bytearray()
+    with subprocess.Popen(ssh(profile), stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        try:
+            proc.stdin.write(json.dumps(request).encode() + b"\n")
+            proc.stdin.close()
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0 or not select.select([proc.stdout], [], [], left)[0]:
+                    raise ValueError("Timed out waiting for Qwen4 metadata")
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                data.extend(chunk)
+                if len(data) > limit:
+                    raise ValueError("Qwen4 metadata exceeds 32 MiB")
+            if proc.wait(timeout=10):
+                raise ValueError("Could not read Qwen4 metadata. Check worker version and --remote-model.")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    try:
+        metadata = json.loads(data)
+        for key in ("checkpoint", "ngram"):
+            path = metadata[key]
+            if path is None and key == "ngram":
+                continue
+            if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
+                raise ValueError
+        return metadata
+    except (ValueError, KeyError, TypeError) as error:
+        raise ValueError("Invalid Qwen4 metadata response from SSH worker") from error
+
+
+def start_coordinator(cmd, env, snapshot):
+    if snapshot is None:
+        return subprocess.Popen(cmd, env=env)
+    # Pass the snapshot privately, without putting the vocabulary in argv or a cache.
+    with tempfile.TemporaryFile() as stream:
+        stream.write(snapshot)
+        stream.seek(0)
+        return subprocess.Popen(cmd, env=env, stdin=stream)
+
+
+def wait_for_invite(local, keys, base):
+    invite, owner = keys / "contributor.url", keys / "owner.key"
+    while local.poll() is None:
+        if invite.exists() and owner.exists():
+            try:
+                fetch_status(base, owner.read_text().strip())
+                return urlsplit(invite.read_text().strip())
+            except (ValueError, OSError):
+                pass
+        time.sleep(0.5)
+    raise ValueError("Local coordinator exited before startup")
+
+
+def stop_coordinator(local):
+    if local and local.poll() is None:
+        local.send_signal(signal.SIGINT)
+        try:
+            local.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            local.kill()
+            local.wait()
+
+
 def supervise(args, job):
     """Own only this run's foreground coordinator and SSH subprocess."""
     args.quant = job["quant"]
@@ -461,6 +552,7 @@ def supervise(args, job):
     state = SimpleNamespace(keys=root / "keys", model_id=args.model)
     owner = state.keys / "owner.key"
     local = None
+    snapshot = None
     opened = False
     last = None
 
@@ -523,27 +615,30 @@ def supervise(args, job):
                 cmd.extend(
                     ["--checkpoint", str(args.checkpoint), "--gguf", args.gguf]
                 )
+            elif args.model.lower() in QWEN4_NAMES and args.gguf != "model.gguf":
+                cmd.extend(["--gguf", args.gguf])
             env = dict(os.environ)
-            env.pop("YGARATY_BACKGROUND_STATE", None)
-            local = subprocess.Popen(cmd, env=env)
-            invite = state.keys / "contributor.url"
-            while True:
-                if local.poll() is not None:
-                    raise ValueError("Local coordinator exited before startup")
-                if invite.exists() and owner.exists():
-                    try:
-                        fetch_status(base, owner.read_text().strip())
-                        break
-                    except (ValueError, OSError):
-                        pass
-                time.sleep(0.5)
-            parsed = urlsplit(invite.read_text().strip())
+            if "YGARATY_BACKGROUND_STATE" in env:
+                env["YGARATY_DISCOVERY_STATE"] = env.pop("YGARATY_BACKGROUND_STATE")
+            worker_model = args.remote_model or args.model
+            if lightweight(args):
+                publish("loading")
+                print("Reading Qwen4 tokenizer and verifying weights on the worker…", flush=True)
+                checkpoint, ngram = job.get("compact") or (args.remote_model, None)
+                metadata = fetch_qwen4_metadata(job["profile"], checkpoint, ngram, args.quant)
+                worker_model = metadata.pop("checkpoint")
+                payload["ngram"] = metadata.pop("ngram")
+                env["YGARATY_QWEN4_SSH_METADATA"] = "1"
+                snapshot = json.dumps(metadata, ensure_ascii=False).encode()
+                del metadata
+            local = start_coordinator(cmd, env, snapshot)
+            parsed = wait_for_invite(local, state.keys, base)
             payload["invite"] = parsed._replace(
                 netloc=f"127.0.0.1:{port}"
             ).geturl()
             payload["args"] = ["join", "--runtime", "native"]
             if parsed.path == "/qwen4":
-                model = args.remote_model or args.model
+                model = worker_model
                 if model.lower() == "qwen4":
                     model = "qwen4-35b-a3b"
                 payload["args"].extend(
@@ -570,6 +665,12 @@ def supervise(args, job):
                     ]
                     remote_args[remote_args.index("--port") + 1] = str(port)
                 else:
+                    if snapshot is not None:
+                        # A Qwen4 slot belongs to a single worker for its lifetime.
+                        # Drop stale queues and KV state, retaining keys and identity.
+                        stop_coordinator(local)
+                        local = start_coordinator(cmd, env, snapshot)
+                        parsed = wait_for_invite(local, state.keys, base)
                     forwarding = [
                         "-R",
                         f"127.0.0.1:{port}:127.0.0.1:{args.port}",
@@ -684,10 +785,4 @@ def supervise(args, job):
             f"and retry ygaraty reconnect {args.port}."
         )
     finally:
-        if local and local.poll() is None:
-            local.send_signal(signal.SIGINT)
-            try:
-                local.wait(timeout=4)
-            except subprocess.TimeoutExpired:
-                local.kill()
-                local.wait()
+        stop_coordinator(local)
