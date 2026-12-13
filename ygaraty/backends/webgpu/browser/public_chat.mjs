@@ -742,6 +742,9 @@ async function streamReply(reply, payload, origin, key, signal, primary) {
   let answer = '', completed = false, finishReason = null, chunks = 0, usage = null, first = null;
   const started = now();
   try {
+    // Native Qwen4 emits usage only on request. The WebGPU API sends it by default.
+    const model = peers.get(origin === location.origin ? '' : origin)?.model;
+    if (model === 'qwen4') payload = {...payload, stream_options:{include_usage:true}};
     const response = await fetch(origin + '/v1/chat/completions', {
       redirect: 'error',
       method: 'POST',
@@ -996,10 +999,10 @@ function workerPanel(details) {
     if (worker.layers?.length === 2) parts.push('layers ' + worker.layers[0] + '–' + (worker.layers[1] - 1));
     if (worker.heartbeat_age_s != null) parts.push('heartbeat ' + Math.round(worker.heartbeat_age_s) + 's ago');
     const row = panelRow('Worker ' + worker.stage + ' · ' + worker.state, parts.filter(Boolean).join(' · '));
-    const memory = worker.gpu_peak_bytes || worker.recommended_bytes;
+    const memory = worker.gpu_peak_bytes || worker.memory_budget_bytes || worker.recommended_bytes;
     const value = document.createElement('span');
     value.textContent = memory ? (memory / 2**30).toFixed(2) + ' GiB ' +
-      (worker.gpu_peak_bytes ? 'peak GPU' : 'recommended') : 'Memory unavailable';
+      (worker.gpu_peak_bytes ? 'peak GPU allocation' : worker.memory_budget_bytes ? 'worker budget' : 'recommended') : 'Memory unavailable';
     row.append(value);
     list.append(row);
   }

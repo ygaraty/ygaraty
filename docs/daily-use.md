@@ -92,7 +92,12 @@ Click the model name in the header to switch between connected sessions.
 Switching keeps the thread. Your next message sends its history to the
 selected model. Click the status next to **Compare** for worker connectivity,
 memory and session speed. A recommendation is a planning estimate.
-Peak GPU memory appears when the worker reports it.
+For native Qwen4, **peak GPU allocation** is the highest allocation sampled
+between tasks. Metal reports device allocations for the worker process.
+Vulkan includes host-visible stage buffers. These figures can include shared
+memory. A **worker budget** is a planning limit reported by the contributor
+when measured allocations are unavailable. Older workers may need an update
+to report measured allocations.
 
 Chat checks the connection automatically. Click **Reconnect** to check now.
 If the server stopped, restart it first. Reopen the same host and port in
@@ -125,6 +130,8 @@ For foreground sessions or a tab you already have open, use private links.
 2. In the first tab, click **Compare**, paste the link, then click **Add model**.
 3. Select the second session under **Compare with** and close Settings.
    Each send includes the conversation and system instructions for both models.
+
+![Qwen4 and Qwen3.5 answering the same prompt with timing details](assets/compare.png)
 
 Both replies stream together and stay in local history. **Highlight differences** compares shorter
 answers. Click **Performance** to compare time to first token, output

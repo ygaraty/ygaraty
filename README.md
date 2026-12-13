@@ -108,11 +108,17 @@ ygaraty logs -f     # tail live logs
 ygaraty stop        # cleanly stop the background server & worker
 ```
 
-### 3. Split a model across SSH workers
+### 3. Use SSH workers
 
-With [two configured profiles](docs/ssh.md#split-a-model-across-ssh-workers),
-the coordinator stays on your computer. The workers handle model storage
-and inference. The same command works with `qwen3-coder-30b`.
+For Qwen4 with one [trusted SSH profile](docs/ssh.md#lightweight-qwen4-coordinator),
+keep the web chat and API on this computer and the weights on the worker.
+
+```sh
+ygaraty run qwen4-35b-a3b --remote studio --open-chat
+```
+
+To split a model across [two configured profiles](docs/ssh.md#split-a-model-across-ssh-workers),
+repeat `--remote` in layer order. The coordinator stays on your computer. The same command works with `qwen3-coder-30b`.
 
 ```sh
 ygaraty run qwen3.8-27b --remote first --remote second --open-chat

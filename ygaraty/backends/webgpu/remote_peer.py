@@ -76,6 +76,14 @@ def check():
     root = Path.home() / ".cache/ygaraty"
     while not root.exists():
         root = root.parent
+    from ygaraty.backends.webgpu.checkpoints import source
+
+    cache = getattr(source, "hf_cache_root", lambda: root / "hf")().resolve()
+    while not cache.exists():
+        cache = cache.parent
+    runs = Path.home() / ".cache/ygaraty/runs"
+    prepared = [p.parent.name for p in runs.glob("*/bootstrap.json")
+                if re.fullmatch("[a-f0-9]{20}", p.parent.name)]
     memory = None
     shared = 0
     available = None
@@ -193,6 +201,9 @@ def check():
                 available_gib=available,
                 shared_gib=shared,
                 free_bytes=shutil.disk_usage(root).free,
+                cache_free_bytes=shutil.disk_usage(cache).free,
+                shared_disk=cache.stat().st_dev == root.stat().st_dev,
+                prepared=prepared,
                 cached=cached,
             )
         )

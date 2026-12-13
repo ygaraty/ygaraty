@@ -432,7 +432,13 @@ class Session:
         out["state"] = "ready" if self.warmed and all(w["ready"] for w in out["workers"]) else "unavailable"
         for worker in out["workers"]:
             worker["stage"] = chr(ord("A") + worker["slot"])
-            worker["state"] = "ready" if worker["ready"] else "waiting"
+            worker["state"] = "failed" if worker["failed"] else "ready" if worker["ready"] else "waiting"
+            caps = self.slots[worker["slot"]].capabilities or {}
+            budget = caps.get("memory_budget_bytes")
+            if type(budget) is int and 0 < budget < 2**53:
+                worker["memory_budget_bytes"] = budget
+            if caps.get("backend") in ("metal", "vulkan"):
+                worker["backend"] = caps["backend"]
         if self.distributed_plan is not None:
             out["plan"] = self.distributed_plan.to_dict()
         return out
@@ -466,8 +472,9 @@ class Session:
                 },
                 "workers": [
                     {"stage": chr(ord("A") + w["slot"]),
-                     "state": "failed" if w["failed"] else "ready" if w["ready"] else "waiting",
-                     "gpu_peak_bytes": w["gpuPeakBytes"], "layers": w["layers"]}
+                     "state": w["state"],
+                     "gpu_peak_bytes": w["gpuPeakBytes"], "layers": w["layers"],
+                     "memory_budget_bytes": w.get("memory_budget_bytes"), "backend": w.get("backend")}
                     for w in workers
                 ],
             },

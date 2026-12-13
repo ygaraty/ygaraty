@@ -46,6 +46,21 @@ ygaraty remote remove studio
 
 Removing a profile keeps cached models and does not stop running sessions.
 
+### Reading the resource estimates
+
+A single-worker launch checks the worker’s available disk and memory.
+For a known model and quantization, the estimates account for cached weights,
+prepared workspaces and whether the download and workspace share a disk.
+An estimate can exceed the remaining download when there is a partial file.
+The transfer checks the selected files before downloading. Custom paths and
+unregistered quantizations may have no estimate.
+
+For lightweight Qwen4, check `ygaraty logs PORT` after the worker reads its
+model. The estimate uses the tensor sizes and requested context and slots.
+The n-gram table stays on disk. Allow extra room for GPU scratch buffers and
+other applications. Check `ygaraty status PORT` for the worker’s measured
+peak allocation or its budget once connected.
+
 ## Lightweight Qwen4 coordinator
 
 With one SSH worker, the names `qwen4` and `qwen4-35b-a3b` start chat,

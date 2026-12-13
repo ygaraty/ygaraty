@@ -340,6 +340,12 @@ def worker_line(worker):
     elif state == "waiting":
         state = "waiting for someone to open the link"
     text = f"Worker {stage}: {state}"
+    peak = worker.get("gpuPeakBytes") or worker.get("gpu_peak_bytes")
+    budget = worker.get("memory_budget_bytes")
+    if peak:
+        text += f" · {peak / 2**30:.2f} GiB peak GPU allocation"
+    elif budget:
+        text += f" · {budget / 2**30:.2f} GiB worker budget"
     if worker.get("coordinator") == "late":
         text += (
             "; coordinator late (last heard "

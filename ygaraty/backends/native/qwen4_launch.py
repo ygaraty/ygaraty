@@ -128,6 +128,10 @@ def run(args, resolved=None):
     from ..webgpu.cli import ensure_keys
     from ..webgpu.config import save_config
 
+    # Check user-selected sharing before synthesizing the loopback chat URL.
+    no_auth = getattr(args, "no_auth", False)
+    if no_auth and (args.lan or args.public or args.public_url or args.host not in ("127.0.0.1", "localhost", "::1")):
+        raise ValueError("--no-auth is only allowed on loopback (127.0.0.1 / localhost)")
     args.workers = args.contributors
     if args.workers not in (1, 2) or args.slots not in (1, 2, 4):
         raise ValueError(
@@ -232,9 +236,6 @@ def run(args, resolved=None):
             args.tls = None
     if args.share and args.host not in ("127.0.0.1", "localhost"):
         raise ValueError("Use a loopback --host for the public Qwen4 tunnel")
-    no_auth = getattr(args, "no_auth", False)
-    if no_auth and (args.lan or args.public or args.public_url or args.host not in ("127.0.0.1", "localhost", "::1")):
-        raise ValueError("--no-auth is only allowed on loopback (127.0.0.1 / localhost)")
     ensure_keys(args.keys)
     mtp_drafts = getattr(args, "mtp_drafts", 1)
     if getattr(args, "speculative", "auto") == "off":

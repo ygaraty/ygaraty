@@ -319,6 +319,7 @@ typedef struct {
     fn_stage_commit_verify commit_verify;
     fn_stage_reset reset;
     fn_stage_destroy destroy;
+    uint64_t (*allocated_bytes)(void *);
     fn_stage_set_sampling set_sampling;
     fn_mtp_load mtp_load;
     fn_mtp_step mtp_step;
@@ -360,6 +361,9 @@ static void stage_open(NativeStage *s, const char *lib_path, const char *shader_
     check(s->dl != NULL, dlerror() ? dlerror() : "dlopen native stage failed");
     const char *pfx = is_vulkan ? "qwen4_vulkan_stage_" : "qwen4_metal_stage_";
     char name[64];
+    // Older stage libraries do not expose allocation counters.
+    snprintf(name, sizeof(name), "%sallocated_bytes", pfx);
+    s->allocated_bytes = (uint64_t (*)(void *))dlsym(s->dl, name);
     snprintf(name, sizeof(name), "%screate", pfx);
     s->create = (fn_stage_create)sym(s->dl, name);
     snprintf(name, sizeof(name), "%sforward", pfx);
@@ -653,7 +657,8 @@ int main(int argc, char **argv) {
         char h_task[64], h_sec[64], h_peak[64], h_dig[128];
         snprintf(h_task, sizeof(h_task), "X-Task: %u", task_id);
         snprintf(h_sec, sizeof(h_sec), "X-Seconds: %.6f", elapsed);
-        snprintf(h_peak, sizeof(h_peak), "X-GPU-Peak-Bytes: 0");
+        uint64_t allocated = stage.allocated_bytes ? stage.allocated_bytes(stage.handle) : 0;
+        snprintf(h_peak, sizeof(h_peak), "X-GPU-Peak-Bytes: %llu", (unsigned long long)allocated);
         snprintf(h_dig, sizeof(h_dig), "X-Logits-SHA256: %s", digest_hex);
 
         HttpReply ex = http_post(curl, url, "/qwen4/exchange", auth_hdr, worker_hdr,

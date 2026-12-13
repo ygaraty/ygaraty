@@ -146,7 +146,14 @@ class NativeStageFFI:
                     raise RuntimeError(f"qwen4_metal_mtp_load failed ({rc})")
                 self.has_mtp = True
 
+    def allocated_bytes(self) -> int:
+        return self._allocated(self._handle) if self._allocated is not None else 0
+
     def _bind_core(self, prefix: str) -> None:
+        self._allocated = getattr(self._lib, prefix + "allocated_bytes", None)
+        if self._allocated is not None:
+            self._allocated.argtypes = [ctypes.c_void_p]
+            self._allocated.restype = ctypes.c_uint64
         self._fn_create = getattr(self._lib, prefix + "create")
         self._fn_create.argtypes = [
             ctypes.c_char_p,
@@ -745,7 +752,7 @@ def run_native_contributor(
                 {
                     "X-Task": str(task),
                     "X-Seconds": f"{seconds:.6f}",
-                    "X-GPU-Peak-Bytes": "0",
+                    "X-GPU-Peak-Bytes": str(stage.allocated_bytes()),
                     "X-Logits-SHA256": digest,
                 },
             )

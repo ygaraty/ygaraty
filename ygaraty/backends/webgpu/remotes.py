@@ -294,6 +294,58 @@ def run(args):
     return 0
 
 
+def remote_resources(args, report, tag, compact):
+    """Report estimates only for the selected worker and matching registry quant."""
+    from . import catalog, model_registry
+    from .storage import fresh_bundle_bytes
+
+    name = args.model.lower()
+    record = model_registry.load().models.get("qwen4-35b-a3b" if name == "qwen4" else name)
+    if not record or not record.hf or args.remote_model:
+        return
+    hf = record.hf
+    quant = "IQ2_S" if compact else args.quant or hf.quant
+    if not hf.download_bytes or not quant or quant.upper() != (hf.quant or "").upper():
+        return
+    cached = compact or any(
+        item["name"].lower() in (record.model_id.lower(), hf.repo.lower())
+        and quant.upper() in [q.upper() for q in item["quants"]]
+        for item in report.get("cached", [])
+    )
+    download = 0 if cached else hf.download_bytes
+    prepare = 0
+    if record.family != "qwen4":
+        if args.coordinator == "local":
+            # Other native workers receive stage data from the local coordinator.
+            return
+        if tag not in report.get("prepared", []):
+            prepare = fresh_bundle_bytes(hf.download_bytes)
+    free = report["free_bytes"]
+    cache_free = report.get("cache_free_bytes", free)
+    shortage = (download + prepare > free if report.get("shared_disk", True)
+                else download > cache_free or prepare > free)
+    print(f"  Worker disk · {download / 2**30:.2f} GiB download · "
+          f"{prepare / 2**30:.2f} GiB preparation (estimated)")
+    if shortage:
+        # A partial download or a previously prepared model can reduce actual demand.
+        print("  Warning · Estimated worker disk exceeds free space. "
+              "Check the remote cache and available space.")
+    if record.family != "qwen4":
+        estimate = catalog.estimate(record, None, args.context, args.slots)
+        memory_hint(estimate["estimated_ram_bytes"], report.get("available_gib"))
+
+
+def memory_hint(required, available):
+    if not required:
+        return
+    text = f"  Worker memory · {required / 2**30:.2f} GiB estimated"
+    if available is not None:
+        text += f" · {available:.2f} GiB available"
+        if required > available * 2**30:
+            text += " · may not fit"
+    print(text, flush=True)
+
+
 def start(argv, args):
     from .preview import plan
 
@@ -428,11 +480,13 @@ def start(argv, args):
             ]
         ).encode()
     ).hexdigest()[:20]
+    remote_resources(args, report, tag, compact)
     root = daemon.sessions_file().parent / "remote" / tag
     workspace = (args.workspace or root).resolve()
     job = dict(
         profile=profile,
         compact=compact,
+        available_gib=report.get("available_gib"),
         coordinator=args.coordinator,
         quant=args.quant,
         workspace=str(workspace),
@@ -626,6 +680,15 @@ def supervise(args, job):
                 print("Reading Qwen4 tokenizer and verifying weights on the worker…", flush=True)
                 checkpoint, ngram = job.get("compact") or (args.remote_model, None)
                 metadata = fetch_qwen4_metadata(job["profile"], checkpoint, ngram, args.quant)
+                from ygaraty.compiler.gguf_planner import extract_gguf_profile
+
+                # PLE rows are read from disk on demand, not resident on the GPU.
+                profile = extract_gguf_profile(metadata["manifest"], context=args.context or 32768)
+                resident = profile.embed_bytes + profile.head_bytes + profile.drafter_bytes + sum(
+                    layer.trunk_bytes + layer.moe_bytes + layer.kv_per_slot_bytes * args.slots
+                    for layer in profile.layers
+                )
+                memory_hint(resident, job.get("available_gib"))
                 worker_model = metadata.pop("checkpoint")
                 payload["ngram"] = metadata.pop("ngram")
                 env["YGARATY_QWEN4_SSH_METADATA"] = "1"

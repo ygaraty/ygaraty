@@ -1,7 +1,7 @@
 # Ygaraty polish roadmap
 
 Start with the path from installation to a successful reply. Check each release
-with a cold cache, a warm cache and a disconnected worker. P0 through P7 are implemented. The checks below cover the main user workflows.
+with a cold cache, a warm cache and a disconnected worker. P0 through P8 are implemented. The checks below cover the main user workflows.
 
 ## P0 · Reliable first conversation
 
@@ -109,3 +109,25 @@ See [split inference over SSH](ssh.md#split-a-model-across-ssh-workers).
   Verify model identity on join and retain it across tunnel reconnects.
 - Keep explicit remote coordination and local checkpoints available.
   See [SSH setup](ssh.md#lightweight-qwen4-coordinator).
+
+## P8 · Release checks and worker resources
+
+- Report native Qwen4 GPU allocations separately from worker budgets.
+  Estimate remote disk and memory using the worker’s cache and model layout.
+- Verify a live reply after reconnect, restart and SSH loss. Compare two
+  streaming sessions in the browser and verify both export formats.
+- Exercise a clean installation, a cold download and a cached relaunch.
+  Refresh the [chat screenshots](daily-use.md) and first-run recording.
+
+### Review of P0–P8
+
+| Scope | Checks and remaining limits |
+| --- | --- |
+| P0–P1 | Installed the runtime wheel in a new environment. Downloaded Qwen3.5-0.8B into an empty cache, opened web chat and recorded a terminal reply on a warm relaunch. Tested loopback authentication boundaries. |
+| P2–P3 | Checked SSH profiles, placement, transfer and shutdown tests. The earlier live split covered Qwen3.8-27B. Qwen3-Coder-30B still needs a live split on hosts with sufficient memory. |
+| P4–P5 | Verified Qwen4 streaming after manual reconnect, a full restart and loss of the SSH tunnel. Checked status, worker diagnostics, logs and completion tests. |
+| P6–P7 | Compared local Qwen3.5-0.8B and remote Qwen4 in Chrome. Verified both streams, performance, exports, mobile layout and continuing with B. Single-worker Qwen4 kept its weights on the worker. |
+| P8 | Verified allocation reporting on a native Metal worker. The Vulkan counter passed a compile check. A hardware run on Vulkan remains unverified. |
+
+These checks cover the development branch. They do not establish throughput
+guarantees or support for other model layouts.
