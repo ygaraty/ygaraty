@@ -14,7 +14,19 @@ time and stop the server. Ctrl+D leaves the server running.
 
 Add `--open-chat` to open an authenticated tab. If a reload asks for a key,
 use the private link from `/links` or run `ygaraty open` for a background
-session. Never paste the owner key into a conversation.
+session. The browser removes the key from the address bar after opening
+the link. To copy it again without opening a new tab, use the session ID,
+port or PID shown by `ygaraty ps`.
+
+```sh
+ygaraty ps
+ygaraty open 8765 --copy
+```
+
+With a single background session, `ygaraty open --copy` is enough.
+On Linux, use `wl-copy` on Wayland or `xclip` or `xsel` on X11.
+Treat the clipboard contents like a password. Never paste the link into
+a conversation.
 
 ![An answer with downloadable Python code](assets/web-chat.png)
 
@@ -71,16 +83,21 @@ Public tunnels and fetching new models still require a network connection.
 ## Compare two sessions
 
 Start two authenticated loopback sessions on separate ports, with distinct
-workspaces. Check the combined memory budget first. In the first tab open
-**Settings → Models & export**. Paste the second session’s private chat
-link from **Copy private link** in its tab or `/links` in its terminal,
-then choose **Add model**. Only use
-sessions you trust. Keys for added sessions stay in this tab until reload.
+workspaces. Check the combined memory budget first. Only connect sessions you trust.
 
-Choose an active model or enable **Compare with**. Each send includes the
-conversation and system instructions for both models. The primary reply
-stays in history. **Branch with this answer** saves the alternative in a
-new thread. **Branch** on an earlier answer also keeps the original intact.
+1. In the second tab, open **Settings → Connection and API key** and
+   click the copy icon beside **Private chat link**. You can also use
+   `ygaraty open PORT --copy` for a background session or `/links` in its terminal.
+2. In the first tab, click **Compare**, paste the link, then click **Add model**.
+3. Select the second session under **Compare with** and close Settings.
+   Each send includes the conversation and system instructions for both models.
+
+Both replies stay in local history. **Highlight differences** compares shorter
+answers. Use **Stats** on either card to see timing details. By default, the
+next turn uses answer A. **Continue with A** or **Continue with B** selects
+that reply and model for single-model chat. **Branch** creates a new thread
+with that answer on the active model. **Stop comparing** keeps earlier pairs.
+Keys for added sessions stay in this tab until reload.
 
 Use **+** to insert a UTF-8 text file (.txt, .md, .csv, .json, .py or .js,
 up to 32 KiB). Review the draft before sending. The text becomes part of

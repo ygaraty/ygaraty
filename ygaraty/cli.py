@@ -30,7 +30,7 @@ HELP = """Manage models
 Manage sessions
   remote               Manage SSH worker profiles
   ps                   List background sessions
-  open [TARGET]        Open a background session in your browser
+  open [TARGET]        Open chat or use --copy for the private link
   logs [TARGET]        Show background session logs
   stop [TARGET]        Stop a background session
   status [URL]         Check server readiness and worker statistics

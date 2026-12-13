@@ -419,7 +419,7 @@ textarea#message:focus{outline:none}
 }
 [hidden]{display:none!important}
 :focus-visible{outline:2px solid var(--accent);outline-offset:3px}
-body:not(.metrics) .message:not(.error) .stats, body:not(.metrics) #live-stats{display:none}
+body:not(.metrics) #answer > .message:not(.error) .stats, body:not(.metrics) #live-stats{display:none}
 #settings-drawer{max-height:56dvh;overflow:auto}
 .settings-tools,#settings-drawer details{max-width:48rem;margin:0 auto}
 .settings-tools,.history-tools{display:flex;align-items:center;justify-content:space-between;gap:.45rem}
@@ -512,10 +512,53 @@ textarea#message{font-size:16px;min-width:0;padding:.4rem;max-height:min(28dvh,1
   #model-name{max-width:55vw}
 }
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
-.comparison{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}
-.comparison .message{min-width:0;width:100%;margin:0}
+.session-field{grid-column:1/-1}
+#link-status{color:var(--forest);font-size:.8rem}
+#link-status:empty{display:none}
+#compare-toggle[aria-pressed=true]{color:var(--accent-hover);border-color:currentColor}
+.shared-prompt,.comparison{flex:none;width:100%;max-width:69rem;margin:0 auto}
+.shared-prompt{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:.9rem 1.25rem}
+.shared-prompt summary{cursor:pointer;font-weight:600;list-style:none;display:grid;grid-template-columns:1fr auto;align-items:center}
+.shared-prompt summary::-webkit-details-marker{display:none}
+.shared-prompt summary::after{content:'⌄  Show full prompt';grid-area:1/2;font-size:.85rem;color:var(--muted);font-weight:500}
+.shared-prompt[open] summary::after{content:'⌃  Collapse'}
+.shared-prompt summary span{grid-column:1/-1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:400;margin-top:.3rem}
+.shared-prompt[open] summary span{display:none}
+.shared-prompt .message.user{max-width:none;align-items:start}
+.shared-prompt .user .bubble{max-width:100%;color:inherit;background:none;padding:.6rem 0 0}
+.comparison{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1.15rem;container-type:inline-size}
+.pair-title,.pair-head,.pair-actions,.pair-title label{display:flex;align-items:center;gap:.65rem}
+.pair-title{grid-column:1/-1;justify-content:space-between;font:500 1.7rem var(--font-serif);letter-spacing:-.03em}
+.pair-title label{font:500 .85rem var(--font-sans);letter-spacing:normal;color:var(--muted);cursor:pointer}
+.pair-title input{appearance:none;cursor:pointer;background:var(--muted);padding:3px;border-radius:20px;margin:0}
+.pair-title input:checked{background:var(--accent)}
+.pair-title input::before{content:'';display:block;width:13px;height:13px;background:white;border-radius:50%;margin-right:13px}
+.pair-title input:checked::before{margin:0 0 0 13px}
+.comparison .message{min-width:0;width:100%;margin:0;align-items:stretch;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:1.2rem;gap:1rem}
+.comparison .assistant::before{display:none}
+.pair-head{line-height:1.4}
+.pair-head span{color:var(--accent-hover);background:color-mix(in srgb,currentColor 13%,transparent);border-radius:11px;width:2.4rem;height:2.4rem;display:grid;place-items:center;flex:none;font:550 1.18rem var(--font-serif)}
+.comparison .assistant:last-child .pair-head span{color:var(--forest)}
+.pair-head strong{overflow-wrap:anywhere;font-size:1.1rem;font-weight:600}
+.pair-head small{display:block;color:var(--muted);font: .76rem var(--font-mono);margin-top:.22rem}
+.pair-head.chosen span::after{content:'✓';font:12px var(--font-sans)}
+.pair-head button{margin-left:auto;background:none;border-color:transparent}
+.comparison .assistant .stats:not([hidden]){display:block}
+.comparison .code-block{border-radius:10px;margin:.45rem 0;max-width:100%}
+.comparison .code-block:only-child{margin:0}
+.comparison .code-block,.comparison .code-head{background:color-mix(in srgb,var(--code-bg) 55%,var(--panel));border:none}
+.comparison .code-head{background:none}
+.comparison .code-copy{border:none;background:none;color:var(--muted)}
+.comparison .code-block pre{font-size:.91rem;line-height:1.75}
+.comparison mark{box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 18%,transparent);background:color-mix(in srgb,var(--accent) 18%,transparent);color:inherit;border-radius:3px}
+.comparison.no-diff mark{background:none;box-shadow:none}
+.pair-actions{margin-top:auto;flex-wrap:wrap}
+.pair-actions button{padding:.45rem .72rem;color:var(--text)}
+.pair-actions .use-answer{margin-left:auto;background:var(--user);color:var(--user-text)}
+.comparison:not(:last-child) .use-answer{display:none}
 #attach{align-self:center}
-@media(max-width:700px){.comparison{grid-template-columns:1fr}}
+@container (max-width:44rem){.comparison .message{grid-column:1/-1;padding:.9rem}.pair-title{font-size:1.35rem}.pair-title label{font-size:.78rem}}
+@media(max-width:540px){.top-right #status{max-width:100%}.top-right{justify-content:flex-end}.shared-prompt{padding:.8rem}.comparison{gap:.7rem}}
 </style>
 
 <aside id="sidebar" class="collapsed" aria-label="Conversations">
@@ -544,6 +587,7 @@ textarea#message{font-size:16px;min-width:0;padding:.4rem;max-height:min(28dvh,1
       </div>
       <div class="top-right">
         <span id="status" role="status">Connecting…</span>
+        <button type="button" id="compare-toggle" aria-pressed="false" aria-controls="models-panel" class="icon-btn">Compare</button>
         <button type="button" id="toggle-settings" aria-controls="settings-drawer" aria-expanded="false" class="icon-btn">Settings</button>
         <button type="button" id="clear" class="icon-btn">New chat</button>
       </div>
@@ -569,6 +613,14 @@ textarea#message{font-size:16px;min-width:0;padding:.4rem;max-height:min(28dvh,1
             <button type="button" id="show-key">Show</button>
             <button type="button" id="copy-key" class="copy-control" aria-label="Copy API key" title="Copy API key"><svg aria-hidden="true" viewBox="0 0 24 24"><g class="sheets"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h3"/></g><path class="check" d="m4 12 5 5L20 6"/></svg></button>
           </div>
+        </div>
+        <div class="field session-field">
+          <label for="session-link">Private chat link</label>
+          <div class="field-row">
+            <input id="session-link" readonly aria-describedby="link-status">
+            <button type="button" id="copy-session" class="copy-control" aria-label="Copy private chat link" title="Copy private chat link"><svg aria-hidden="true" viewBox="0 0 24 24"><g class="sheets"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h3"/></g><path class="check" d="m4 12 5 5L20 6"/></svg></button>
+          </div>
+          <span id="link-status" role="status"></span>
         </div>
         <div class="field url-field">
           <label for="api-url">Base URL (OpenAI-compatible)</label>
@@ -633,10 +685,10 @@ textarea#message{font-size:16px;min-width:0;padding:.4rem;max-height:min(28dvh,1
             </div>
           </div>
         </div>
-        <p id="compare-note" class="settings-note" hidden>Both models receive the full conversation. Branch to keep the second answer.</p>
+        <p id="compare-note" class="settings-note" hidden>Both models receive the full conversation. Choose an answer to continue with one model. Otherwise both receive answer A on the next turn.</p>
         <div class="field model-link">
           <div class="link-heading">
-            <label for="peer">Private link</label>
+            <label for="peer">Another session’s private link</label>
             <button type="button" id="copy-link">Copy private link</button>
           </div>
           <div class="connect-row">

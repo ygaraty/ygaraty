@@ -285,6 +285,10 @@ def add_parsers(commands):
 
     op = commands.add_parser("open", help="Open a running background session's web chat in your browser")
     op.add_argument("target", nargs="?", help="Session ID, port, or PID")
+    op.add_argument(
+        "--copy", action="store_true",
+        help="Copy the chat link (including the private key when enabled) without opening a browser",
+    )
 
 
 def run_ps(args) -> int:
@@ -385,10 +389,47 @@ def run_logs(args) -> int:
     return 0
 
 
+def copy_chat_link(url):
+    """Keep the private fragment out of terminal output and process arguments."""
+    system = platform.system()
+    if system == "Darwin":
+        commands = [["pbcopy"]]
+    elif system == "Windows":
+        commands = [["clip.exe"]]
+    else:
+        commands = []
+        if os.environ.get("WAYLAND_DISPLAY"):
+            commands.append(["wl-copy"])
+        if os.environ.get("DISPLAY"):
+            commands.extend([["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]])
+    for command in commands:
+        executable = shutil.which(command[0])
+        if not executable:
+            continue
+        try:
+            subprocess.run(
+                [executable, *command[1:]], input=url, text=True, check=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+            )
+            return
+        except (OSError, subprocess.SubprocessError):
+            continue
+    hint = "Use Settings → Models & export → Copy private link in chat."
+    if system == "Linux":
+        hint += " For CLI copying, install wl-clipboard, xclip or xsel in a desktop session."
+    raise ValueError(f"Clipboard unavailable. {hint}")
+
+
 def run_open(args) -> int:
     sessions = load_sessions(prune=True)
     entry = _resolve_target(sessions, getattr(args, "target", None))
-    url = chat_link(current_session(entry))
+    current = current_session(entry)
+    url = chat_link(current)
+    if getattr(args, "copy", False):
+        copy_chat_link(url)
+        label = "Chat link" if current.get("no_auth") else "Private chat link"
+        print(f"{label} copied for {entry['id']}.")
+        return 0
     print(url.split("#")[0])
     try:
         webbrowser.open(url)

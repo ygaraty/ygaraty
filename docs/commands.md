@@ -101,7 +101,7 @@ state without pruning sessions or printing chat links and credentials.
 | `ygaraty ls` | List cached models. |
 | `ygaraty rm TARGET [--dry-run]` | Remove a model from Ygaraty’s cache. |
 | `ygaraty ps` | List background sessions, state and IDs. A starting session may still be downloading weights. |
-| `ygaraty open [TARGET]` | Open a background session’s web chat. |
+| `ygaraty open [TARGET] [--copy]` | Open web chat or copy its link directly to the clipboard. Authenticated links include the owner key. |
 | `ygaraty logs [TARGET]` | Read background logs. Add `--follow` to stream them. |
 | `ygaraty stop [TARGET]` | Stop a background session by ID, port or PID. |
 | `ygaraty connect [TARGET]` | Print API client examples for a session. |

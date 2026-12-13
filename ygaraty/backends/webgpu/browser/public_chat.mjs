@@ -66,6 +66,13 @@ function highlight(code, language) {
   }).join('');
 }
 
+function codeBlock(code, language) {
+  return '<div class="code-block"><div class="code-head"><span>' + escapeHtml(language || 'text') + '</span>' +
+    '<button type="button" class="code-copy download">Download</button>' +
+    '<button type="button" class="code-copy">Copy</button></div><pre><code>' +
+    highlight(code, language) + '</code></pre></div>';
+}
+
 function renderRich(markdown, thoughtSeconds) {
   if (!markdown) return '';
   const slots = [];
@@ -93,14 +100,7 @@ function renderRich(markdown, thoughtSeconds) {
   // 1. Fenced code blocks (including an unclosed block while streaming)
   src = src.replace(/```([a-zA-Z0-9_+#.-]*)\n([\s\S]*?)(?:```|$)/g, (_, lang, code) => {
     const clean = code.replace(/\n$/, '');
-    const label = escapeHtml(lang || 'text');
-
-    return hold(
-      `<div class="code-block"><div class="code-head"><span>${label}</span>` +
-      '<button type="button" class="code-copy download">Download</button>' +
-      '<button type="button" class="code-copy">Copy</button></div>' +
-      `<pre><code>${highlight(clean, lang)}</code></pre></div>`
-    );
+    return hold(codeBlock(clean, lang));
   });
 
   // 2. Inline code
@@ -296,7 +296,7 @@ async function refreshStatus() {
         if (origin !== apiOrigin || credential !== $('key').value) return;
         $('model').value = info.data[0]?.id || '';
         if (enhanced) remember(origin, credential, $('model').value);
-        if ($('model-name')) $('model-name').textContent = $('model').value;
+        else if ($('model-name')) $('model-name').textContent = $('model').value;
       }
     } catch (error) {
       if (origin !== apiOrigin) return;
@@ -439,31 +439,39 @@ function renderHistoryList() {
 
 // --- Clipboard & UI Controls ------------------------------------------------
 
-async function copyText(value, button) {
-  try { await navigator.clipboard.writeText(value); }
-  catch {
-    if (IS_BROWSER) {
-      const tmp = document.createElement('textarea');
+async function writeClipboard(value) {
+  try {
+    await navigator.clipboard.writeText(value);
+    return true;
+  } catch {
+    if (!IS_BROWSER) return false;
+    const tmp = document.createElement('textarea');
+    const previous = document.activeElement;
+    try {
+      tmp.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
       tmp.value = value;
       document.body.append(tmp);
       tmp.select();
-      document.execCommand?.('copy');
+      return !!document.execCommand?.('copy');
+    } catch {
+      return false;
+    } finally {
       tmp.remove();
+      previous?.focus({preventScroll:true});
     }
   }
+}
+
+async function copyText(value, button) {
+  const ok = await writeClipboard(value);
   if (button) {
     const label = button.textContent;
-    button.textContent = 'Copied';
+    button.textContent = ok ? 'Copied' : 'Copy failed';
     setTimeout(() => { button.textContent = label; }, 1500);
   }
 }
 async function copy(id, button) {
-  const value = $(id).value;
-  try { await navigator.clipboard.writeText(value); }
-  catch {
-    const input = $(id), type = input.type;
-    input.type = 'text'; input.select?.(); document.execCommand?.('copy'); input.type = type;
-  }
+  if (!await writeClipboard($(id).value)) return;
   button.classList.add('copied');
   setTimeout(() => button.classList.remove('copied'), 1500);
 }
@@ -670,6 +678,11 @@ function addMessageActions(row, {role, text, index, truncated = false}) {
 function renderWholeThread() {
   $('answer').replaceChildren();
   messages.forEach((m, idx) => {
+    if (enhanced && m.comparison) {
+      const layout = comparisonLayout(addMessage('assistant'), m.comparison.names);
+      finishComparison(layout, m, idx);
+      return;
+    }
     const {row} = addMessage(m.role, m.content);
     addMessageActions(row, {role: m.role, text: m.content, index: idx});
   });
@@ -717,7 +730,7 @@ $('message').oninput = () => {
 async function sendMessage(text) {
   if (controller || !ready || !text) return;
   controller = new AbortController();
-  if (enhanced) $('active-model').disabled = $('compare-model').disabled = true;
+  if (enhanced) $('compare-toggle').disabled = $('active-model').disabled = $('compare-model').disabled = true;
   $('send').disabled = true;
   $('stop').disabled = false;
   autoScroll = true;
@@ -732,9 +745,9 @@ async function sendMessage(text) {
   reply.row.classList?.add('streaming');
   setStatus('Generating…', IS_BROWSER ? 'busy' : 'ready');
 
-  const payload = {messages: pending, conversation_id: conversation, stream: true};
+  const payload = {messages: chatTurns(pending), conversation_id: conversation, stream: true};
   const sysPrompt = $('system-prompt')?.value?.trim?.();
-  if (sysPrompt) payload.messages = [{role: 'system', content: sysPrompt}, ...pending];
+  if (sysPrompt) payload.messages = [{role: 'system', content: sysPrompt}, ...payload.messages];
   const maxTokEl = $('max-tokens');
   if (maxTokEl && Number(maxTokEl.value) > 0) payload.max_tokens = Number(maxTokEl.value);
   const tempEl = $('temperature');
@@ -750,7 +763,7 @@ async function sendMessage(text) {
   const started = now();
   try {
     const comparison = enhanced && $('compare-model').value
-      ? compare(reply.row, payload, pending, controller.signal) : null;
+      ? compare(reply, payload, controller.signal) : null;
     const response = await fetch(apiOrigin + '/v1/chat/completions', {
       redirect: 'error',
       method: 'POST',
@@ -802,6 +815,7 @@ async function sendMessage(text) {
       }
     }
     if (!completed) throw Error('Response interrupted');
+    reply.row.classList?.remove('streaming');
     const ended = now();
     const tokens = usage?.completion_tokens || chunks;
     const rate = first != null && tokens > 1 && ended > first ? (tokens - 1) / (ended - first) : null;
@@ -810,19 +824,27 @@ async function sendMessage(text) {
       lastCompletionTokens = usage.completion_tokens || tokens;
       updateContextMeter(lastPromptTokens + lastCompletionTokens);
     }
-    addStats(reply.row, formatStats({ttft: first == null ? null : first - started, tokens, rate}, network));
+    const stats = formatStats({ttft: first == null ? null : first - started, tokens, rate}, network);
     messages = [...pending, {role: 'assistant', content: answer}];
-    addMessageActions(reply.row, {
-      role: 'assistant',
-      text: answer,
-      index: messages.length - 1,
-      truncated: finishReason === 'length',
-    });
     if (!usage) updateContextMeter();
     persistCurrent();
+    let result;
     if (comparison) {
       setStatus('Comparing…', 'busy');
-      await comparison;
+      result = await comparison;
+    }
+    if (result) {
+      const turn = messages.at(-1);
+      turn.comparison = {names: result.names, alternate: result.content, stats:[stats, result.stats]};
+      finishComparison(result.layout, turn, messages.length - 1);
+      persistCurrent();
+      scrollDown();
+    } else {
+      addStats(reply.row, stats);
+      addMessageActions(reply.row, {
+        role: 'assistant', text: answer, index: messages.length - 1,
+        truncated: finishReason === 'length',
+      });
     }
     setStatus('Ready', 'ready');
     if (IS_BROWSER) refreshStatus();
@@ -859,7 +881,7 @@ async function sendMessage(text) {
     if ($('live-stats')) $('live-stats').textContent = '';
     controller = null;
     if (enhanced) {
-      $('active-model').disabled = false;
+      $('compare-toggle').disabled = $('active-model').disabled = false;
       $('compare-model').disabled = $('compare-model').options.length === 1;
     }
     $('send').disabled = !ready;
@@ -924,7 +946,20 @@ function updateModels() {
   other.value = selected;
   if (!other.value) other.selectedIndex = 0;
   other.disabled = !!controller || other.options.length === 1;
-  $('compare-note').hidden = !other.value;
+  syncComparison();
+}
+
+function syncComparison() {
+  const other = $('compare-model');
+  const enabled = !!other.value;
+  $('compare-note').hidden = !enabled;
+  $('compare-toggle').setAttribute('aria-pressed', String(enabled));
+  $('compare-toggle').textContent = enabled ? 'Stop comparing' : 'Compare';
+  $('message').placeholder = enabled ? 'Ask both models…' : 'Ask anything…';
+  $('session-link').value = (apiOrigin || location.origin) + '/chat#key=••••••';
+  $('model-name').textContent = enabled
+    ? [$('active-model'), other].map(el => el.selectedOptions[0]?.text.split(' · ')[0]).join(' vs ')
+    : $('model').value;
 }
 
 function branch(turns) {
@@ -933,19 +968,189 @@ function branch(turns) {
   persistCurrent('Branch · ');
 }
 
-async function compare(primary, payload, pending, signal) {
-  const origin = $('compare-model').value;
-  const peer = peers.get(origin === location.origin ? '' : origin);
+// Keep number literals, duplicate keys and strings intact when aligning JSON replies.
+function comparisonJSON(text) {
+  const raw = (text.trim().match(/^\x60{3}(?:json)?\s*\n([\s\S]*)\n\x60{3}$/i)?.[1] ?? text).trim();
+  if (!raw.startsWith('{') && !raw.startsWith('[')) return null;
+  try { JSON.parse(raw); } catch { return null; }
+  let depth = 0, out = '';
+  const newline = () => '\n' + '  '.repeat(depth);
+  // Keep short numeric arrays on one line without parsing numbers into floats.
+  const tokens = raw.match(/"(?:\\.|[^"\\])*"|\[[\d.eE+,\s-]{0,48}\]|\{\s*\}|[{}[\],:]|[^\s{}[\],:"]+/g);
+  for (const token of tokens) {
+    if (token.length > 1 && token.startsWith('[')) {
+      out += token.replace(/\s/g, '').replace(/,/g, ', ');
+    } else if (token.startsWith('{') && token.endsWith('}')) {
+      out += '{}';
+    } else if (token === '{' || token === '[') {
+      if (++depth > 48) return null;
+      out += token + newline();
+    } else if (token === '}' || token === ']') {
+      depth--;
+      out += newline() + token;
+    } else if (token === ',') out += ',' + newline();
+    else out += token === ':' ? ': ' : token;
+  }
+  return out;
+}
+
+function comparisonContent(bubble, text) {
+  const json = comparisonJSON(text);
+  if (json == null) return setBubbleContent(bubble, text, true);
+  // Avoid interpreting JSON strings as Markdown.
+  bubble.innerHTML = codeBlock(json, 'JSON');
+}
+
+// Bound the longest-common-subsequence table for long responses.
+function differences(a, b) {
+  if (a.length * b.length > 500000) return null;
+  const width = b.length + 1;
+  const table = new Uint16Array((a.length + 1) * width);
+  const changed = [new Set(a.keys()), new Set(b.keys())];
+  for (let i = a.length; i--;) {
+    for (let j = b.length; j--;) {
+      const k = i * width + j;
+      table[k] = a[i] === b[j] ? 1 + table[k + width + 1] : Math.max(table[k + width], table[k + 1]);
+    }
+  }
+  let i = 0, j = 0;
+  while (i < a.length && j < b.length) {
+    const k = i * width + j;
+    if (a[i] === b[j]) {
+      changed[0].delete(i++);
+      changed[1].delete(j++);
+    } else if (table[k + width] >= table[k + 1]) i++;
+    else j++;
+  }
+  return changed;
+}
+
+function highlightComparison(pair, bubbles) {
+  const groups = bubbles.map(bubble => {
+    const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT);
+    const tokens = [];
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      if (node.parentElement.closest('.code-head,.katex,.think-block')) continue;
+      for (const match of node.data.matchAll(/[\p{L}\p{N}_]+|[^\s]/gu)) {
+        tokens.push({node, offset:match.index, value:match[0]});
+        if (tokens.length > 2000) return null;
+      }
+    }
+    return tokens;
+  });
+  if (groups.some(group => !group?.length)) return;
+  const diff = differences(...groups.map(group => group.map(token => token.value)));
+  if (!diff || !diff.some(set => set.size)) return;
+  diff.forEach((indices, side) => {
+    for (const index of [...indices].reverse()) {
+      const {node, offset, value} = groups[side][index];
+      const part = node.splitText(offset);
+      part.splitText(value.length);
+      const mark = document.createElement('mark');
+      part.replaceWith(mark);
+      mark.append(part);
+    }
+  });
+  const label = document.createElement('label');
+  const toggle = document.createElement('input');
+  toggle.type = 'checkbox';
+  toggle.checked = true;
+  toggle.onchange = () => pair.classList.toggle('no-diff', !toggle.checked);
+  label.append(toggle, 'Highlight differences');
+  pair.querySelector('.pair-title').append(label);
+}
+
+function comparisonLayout(primary, names) {
+  const prompt = primary.row.previousElementSibling;
+  const details = document.createElement('details');
+  details.className = 'shared-prompt';
+  const summary = document.createElement('summary');
+  const preview = document.createElement('span');
+  preview.textContent = prompt.querySelector('.bubble').textContent.slice(0, 250).replace(/\n+/g, '  ·  ');
+  summary.append('Your prompt', preview);
+  prompt.before(details);
+  details.append(summary, prompt);
   const pair = document.createElement('div');
   pair.className = 'comparison';
-  primary.before(pair);
+  const title = document.createElement('div');
+  title.className = 'pair-title';
+  title.textContent = 'Responses';
+  primary.row.before(pair);
   const alt = addMessage('assistant', 'Waiting…');
-  pair.append(primary, alt.row);
-  for (const [row, name] of [[primary, peers.get(apiOrigin)?.name], [alt.row, peer.name]]) {
-    const label = document.createElement('strong');
-    label.textContent = name;
-    row.prepend(label);
-  }
+  pair.append(title, primary.row, alt.row);
+  const cards = [primary, alt];
+  cards.forEach(({row}, i) => {
+    const head = document.createElement('div');
+    head.className = 'pair-head';
+    const badge = document.createElement('span');
+    badge.textContent = i ? 'B' : 'A';
+    const name = document.createElement('strong');
+    const host = document.createElement('small');
+    const parts = names[i].split(' · ');
+    host.textContent = parts.pop();
+    name.textContent = parts.join(' · ');
+    name.append(host);
+    head.append(badge, name);
+    row.prepend(head);
+  });
+  return {pair, cards};
+}
+
+function finishComparison({pair, cards}, turn, index) {
+  const {names, stats, alternate, chosen = 0} = turn.comparison;
+  cards.forEach(({row, bubble}, i) => {
+    const text = i === chosen ? turn.content : alternate;
+    comparisonContent(bubble, text);
+    const head = row.querySelector('.pair-head');
+    const info = addStats(row, stats[i]);
+    info.hidden = true;
+    const show = historyButton('Stats', () => {
+      info.hidden = !info.hidden;
+      show.setAttribute('aria-expanded', String(!info.hidden));
+    });
+    show.setAttribute('aria-expanded', 'false');
+    head.append(show);
+    const actions = document.createElement('div');
+    actions.className = 'pair-actions';
+    if (!bubble.querySelector('.code-block:only-child')) {
+      actions.append(historyButton('Copy', e => copyText(text, e.currentTarget)));
+    }
+    actions.append(historyButton('+ Branch', () =>
+      branch([...messages.slice(0, index), {role:'assistant', content:text}])));
+    const use = historyButton('Continue with ' + (i ? 'B' : 'A') + ' →', () => {
+      if (controller || index !== messages.length - 1) return;
+      const match = [...peers].find(([, peer]) => peer.name === names[i]);
+      if (!match) {
+        settings(true);
+        $('models-panel').open = true;
+        $('peer-note').textContent = 'Reconnect ' + names[i] + ' to continue, or branch to use the active model.';
+        $('peer').focus();
+        return;
+      }
+      if (i !== chosen) turn.comparison.alternate = turn.content;
+      turn.comparison.chosen = i;
+      turn.content = text;
+      $('active-model').value = match[0];
+      $('active-model').dispatchEvent(new Event('change'));
+      persistCurrent();
+      renderWholeThread();
+      $('message').focus();
+    }, 'msg-btn use-answer');
+    actions.append(use);
+    row.append(actions);
+    if (turn.comparison.chosen === i) head.classList.add('chosen');
+  });
+  highlightComparison(pair, cards.map(card => card.bubble));
+}
+
+async function compare(primary, payload, signal) {
+  const origin = $('compare-model').value;
+  const peer = peers.get(origin === location.origin ? '' : origin);
+  const names = [peers.get(apiOrigin).name, peer.name];
+  const layout = comparisonLayout(primary, names);
+  const alt = layout.cards[1];
+  const start = now();
   try {
     const result = await fetch(origin + '/v1/chat/completions', {
       method: 'POST', signal, redirect: 'error', credentials: 'omit',
@@ -953,11 +1158,13 @@ async function compare(primary, payload, pending, signal) {
       body: JSON.stringify({...payload, stream:false, conversation_id:crypto.randomUUID()}),
     });
     if (!result.ok) throw Error();
-    const content = (await result.json()).choices[0].message.content;
+    const body = await result.json();
+    const content = body.choices[0].message.content;
     if (typeof content !== 'string') throw Error();
-    setBubbleContent(alt.bubble, content, true);
-    alt.row.append(historyButton('Branch with this answer', () =>
-      branch([...pending, {role:'assistant', content}])));
+    comparisonContent(alt.bubble, content);
+    const tokens = body.usage?.completion_tokens;
+    const stats = (now() - start).toFixed(2) + ' s total' + (tokens ? ' · ' + tokens + ' tokens' : '');
+    return {layout, names, content, stats};
   } catch {
     alt.bubble.textContent = signal.aborted ? 'Comparison stopped.' : 'Comparison failed. Check the second session.';
   }
@@ -972,8 +1179,12 @@ function privateLink(value) {
   return {origin:url.origin, key};
 }
 
+function chatTurns(turns) {
+  return turns.map(({role, content}) => ({role, content}));
+}
+
 function transcript(turns, format) {
-  const rows = turns.map(({role, content}) => ({role, content}));
+  const rows = chatTurns(turns);
   return format === 'json' ? JSON.stringify(rows, null, 2)
     : rows.map(m => '## ' + m.role + '\n\n' + m.content).join('\n\n');
 }
@@ -987,7 +1198,21 @@ async function attachment(file) {
 
 if (enhanced) {
   navigator.serviceWorker?.register('/sw.js').catch(() => {});
-  $('compare-model').onchange = () => { $('compare-note').hidden = !$('compare-model').value; };
+  $('compare-model').onchange = syncComparison;
+  $('compare-toggle').onclick = () => {
+    if ($('compare-model').value) {
+      $('compare-model').value = '';
+      syncComparison();
+      $('message').focus();
+      return;
+    }
+    settings(true);
+    $('models-panel').open = true;
+    const target = $('compare-model').disabled ? $('peer') : $('compare-model');
+    target.focus();
+    target.scrollIntoView({block:'nearest'});
+  };
+  syncComparison();
   const peerFeedback = (message, invalid = false) => {
     $('peer-note').textContent = message;
     $('peer-note').classList.toggle('error', invalid);
@@ -1000,11 +1225,27 @@ if (enhanced) {
       $('connect').click();
     }
   };
-  $('copy-link').onclick = () => {
-    const key = $('key').value;
-    if (key) copyText((apiOrigin || location.origin) + '/chat#key=' + encodeURIComponent(key), $('copy-link'));
-    else peerFeedback('Connect with a private key to copy this link.');
-  };
+  for (const id of ['copy-session', 'copy-link']) {
+    $(id).onclick = async () => {
+      const key = $('key').value;
+      const button = $(id);
+      const feedback = id === 'copy-session' ? $('link-status') : $('peer-note');
+      if (!key) {
+        feedback.textContent = 'No key in this tab. For a background session, run ygaraty open --copy.';
+        return;
+      }
+      const link = (apiOrigin || location.origin) + '/chat#key=' + encodeURIComponent(key);
+      const ok = await writeClipboard(link);
+      feedback.textContent = ok ? 'Private link copied.' : 'Copy failed. Check clipboard permissions.';
+      if (ok) {
+        button.classList.add('copied');
+        setTimeout(() => {
+          button.classList.remove('copied');
+          if (feedback.textContent === 'Private link copied.') feedback.textContent = '';
+        }, 1800);
+      }
+    };
+  }
   $('connect').onclick = async () => {
     const value = $('peer').value.trim();
     $('connect').disabled = true;
@@ -1039,7 +1280,8 @@ if (enhanced) {
     $('compare-model').value = '';
     updateModels();
     $('show-key').textContent = 'Show';
-    $('model-name').textContent = peers.get(apiOrigin).name;
+    $('model').value = peers.get(apiOrigin).name.split(' · ')[0];
+    syncComparison();
     ready = false;
     $('send').disabled = true;
     lastPromptTokens = lastCompletionTokens = 0;

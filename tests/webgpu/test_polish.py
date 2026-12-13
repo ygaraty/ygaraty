@@ -6,12 +6,13 @@ import os
 import re
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from ygaraty.backends.webgpu import (
+    cli,
     daemon,
     diagnostics,
     models_cache,
@@ -27,6 +28,39 @@ class PolishTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
+
+    def test_open_copy_targets_port_and_keeps_secret_on_stdin(self):
+        (self.root / "keys").mkdir()
+        (self.root / "keys/owner.key").write_text("private+/\n")
+        sessions = {
+            f"model-{port}": dict(
+                id=f"model-{port}", pid=port + 1, port=port,
+                workspace=str(self.root), chat_url=f"http://127.0.0.1:{port}/chat",
+            )
+            for port in (8765, 8767)
+        }
+        output = io.StringIO()
+        with (
+            patch.object(daemon, "load_sessions", return_value=sessions),
+            patch.object(daemon.platform, "system", return_value="Darwin"),
+            patch.object(daemon.shutil, "which", return_value="/usr/bin/pbcopy"),
+            patch.object(daemon.subprocess, "run") as run,
+            patch.object(daemon.webbrowser, "open") as browser,
+            redirect_stdout(output), redirect_stderr(output),
+        ):
+            cli.main(["open", "8767", "--copy"])
+        browser.assert_not_called()
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args, (["/usr/bin/pbcopy"],))
+        self.assertEqual(run.call_args.kwargs["input"], "http://127.0.0.1:8767/chat#key=private%2B%2F")
+        self.assertIn("model-8767", output.getvalue())
+        self.assertNotIn("private", output.getvalue())
+
+    def test_copy_unavailable_keeps_key_private(self):
+        with patch.object(daemon.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(ValueError, "Clipboard unavailable") as result:
+                daemon.copy_chat_link("http://localhost/chat#key=secret")
+        self.assertNotIn("secret", str(result.exception))
 
     def test_slow_launch_publishes_actual_urls_without_secrets(self):
         path = self.root / "state.json"

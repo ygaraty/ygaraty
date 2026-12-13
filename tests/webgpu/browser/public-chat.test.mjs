@@ -29,7 +29,7 @@ function browser({hostname = 'ai.example.com', key = 'owner-key', state = 'unava
   const requests = [], timers = [], history = [], copied = [];
   const fixture = {state, authorized, network};
   let clock = 0;
-  const helpers = runInNewContext(source + '\n;({attachment,transcript,privateLink})', {
+  const helpers = runInNewContext(source + '\n;({attachment,transcript,privateLink,comparisonJSON,differences,chatTurns})', {
     URL,
     document: {getElementById: id => elements[id], createElement: () => new Node(), execCommand: () => true},
     navigator: {clipboard: {writeText: async text => copied.push(text)}},
@@ -271,4 +271,30 @@ test('attachments require small UTF-8 text files', async () => {
   await assert.rejects(helpers.attachment({...file, size:32769}));
   await assert.rejects(helpers.attachment({...file, name:'test.exe'}));
   await assert.rejects(helpers.attachment({...file, arrayBuffer:async()=>Buffer.from([0])}));
+});
+
+test('comparison aligns fenced and raw JSON without rounding numbers or changing strings', () => {
+  const {comparisonJSON} = browser().helpers;
+  const raw = '{"id":9007199254740993,"text":"[ 1,2 ]","rejected":[2,3]}';
+  const formatted = comparisonJSON(raw);
+  assert.equal(comparisonJSON('```json\n' + raw + '\n```'), formatted);
+  assert.match(formatted, /9007199254740993/);
+  assert.ok(formatted.includes('"[ 1,2 ]"'));
+  assert.ok(formatted.includes('"rejected": [2, 3]'));
+  assert.equal(comparisonJSON('{"bad":}'), null);
+  assert.equal(comparisonJSON('Here is some prose'), null);
+});
+
+test('differences skip common tokens and bound large comparisons', () => {
+  const {differences} = browser().helpers;
+  const [a, b] = differences(['balance','0','rejected','2'], ['balance','1','rejected']);
+  assert.deepEqual([...a], [1,3]);
+  assert.deepEqual([...b], [1]);
+  assert.equal(differences(Array(1000), Array(1000)), null);
+});
+
+test('only the selected reply enters follow-up requests', () => {
+  const {chatTurns} = browser().helpers;
+  const turn = {role:'assistant', content:'B', comparison:{alternate:'A', chosen:1, names:['one','two']}};
+  assert.equal(JSON.stringify(chatTurns([turn])), '[{"role":"assistant","content":"B"}]');
 });
