@@ -387,7 +387,7 @@ def clean_route(route, stages):
     return out
 
 
-REPORTED_BACKENDS = {"direct Metal", "wgpu-native", "Browser WebGPU", "Deno WebGPU", "Node WebGPU",
+REPORTED_BACKENDS = {"direct Metal", "Vulkan", "wgpu-native", "Browser WebGPU", "Deno WebGPU", "Node WebGPU",
                      "Kyse Metal", "Metal", "OpenCL", "NumPy CPU", "CuPy CUDA"}
 
 
@@ -1847,6 +1847,9 @@ class SessionProtocol:
             backend = (contributor.get("ready") or {}).get("backend") or contributor.get("backend")
             if isinstance(backend, str) and backend in REPORTED_BACKENDS:
                 record["backend"] = backend
+            allocated = (contributor.get("ready") or {}).get("allocated")
+            if type(allocated) is int and 0 < allocated < 2**53:
+                record["allocated_bytes"] = allocated
             progress = contributor.get("progress")
             if progress:
                 record["progress"] = dict(
@@ -1912,6 +1915,7 @@ class SessionProtocol:
                 stages=[
                     dict(
                         stage=STAGE_NAMES[k],
+                        layers=self.stages[k].get("layers"),
                         contributor=o,
                         ready=o in active_ids
                         and "ready" in self.contributors[o]

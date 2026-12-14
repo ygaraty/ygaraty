@@ -124,7 +124,7 @@ validation = "Native Metal Tape (0.97 s short TTFT, 88.0 tok/s 786-tok prefill, 
 
 [models."inkling-2-mini".hf]
 metadata_repo = "thinkingmachines/Inkling-2-Mini"
-download_bytes = 17633159168
+download_bytes = 17627940768
 state_16k_kib = 1048576
 repo = "ggml-org/Inkling-2-Mini-GGUF"
 quant = "IQ4_NL"

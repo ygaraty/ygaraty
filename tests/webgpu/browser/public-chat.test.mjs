@@ -19,6 +19,7 @@ class Node {
   append(...nodes) { for (const node of nodes) { node.parent = this; this.children.push(node); } }
   replaceChildren() { this.children = []; }
   remove() { if (this.parent) this.parent.children = this.parent.children.filter(n => n !== this); }
+  setAttribute(name, value) { this[name] = value; }
   focus() {}
 }
 
@@ -29,7 +30,7 @@ function browser({hostname = 'ai.example.com', key = 'owner-key', state = 'unava
   const requests = [], timers = [], history = [], copied = [];
   const fixture = {state, authorized, network};
   let clock = 0;
-  const helpers = runInNewContext(source + '\n;({attachment,transcript,privateLink,comparisonJSON,differences,chatTurns})', {
+  const helpers = runInNewContext(source + '\n;({attachment,transcript,privateLink,comparisonJSON,differences,chatTurns,settings,workerPanel})', {
     URL,
     document: {getElementById: id => elements[id], createElement: () => new Node(), execCommand: () => true},
     navigator: {clipboard: {writeText: async text => copied.push(text)}},
@@ -56,6 +57,27 @@ function browser({hostname = 'ai.example.com', key = 'owner-key', state = 'unava
   }));
   return {elements, requests, timers, history, fixture, copied, thread, helpers};
 }
+
+test('opening Settings collapses all sections without resetting field values', () => {
+  const {elements, helpers} = browser();
+  const sections = [{}, {}, {}];
+  const drawer = elements['settings-drawer'] = {querySelectorAll: () => sections};
+  for (const id of ['worker-panel', 'model-panel', 'worker-toggle', 'switch-model', 'toggle-settings']) {
+    elements[id] = new Node(id);
+    elements[id].setAttribute = (name, value) => { elements[id][name] = value; };
+  }
+  helpers.settings(true);
+  for (const section of sections) section.open = true;
+  drawer.scrollTop = 120;
+  helpers.settings(false);
+  assert.equal(drawer.hidden, true);
+  helpers.settings(true);
+  assert.equal(drawer.hidden, false);
+  assert.equal(elements['toggle-settings']['aria-expanded'], 'true');
+  assert.equal(drawer.scrollTop, 0);
+  assert.ok(sections.every(section => section.open === false));
+  assert.equal(elements.key.value, 'owner-key');
+});
 
 test('private link supplies key, removes fragment, waits then enables chat', async () => {
   const b = browser();
@@ -251,6 +273,44 @@ test('retry resends one failed turn and keeps a newer draft', async () => {
   assert.equal(b.elements.message.value, 'draft');
   assert.equal(b.requests.filter(r => r.url === '/v1/chat/completions').length, 2);
   assert.equal(b.thread().length, 2);
+});
+
+test('split recovery keeps planned ranges, progress and an explicit retry', async () => {
+  const b = browser({state: 'ready', stream: () => new Response('')});
+  await settle();
+  const {elements, fixture, helpers} = b;
+  const completions = () => b.requests.filter(r => r.url === '/v1/chat/completions');
+  const first = {stage:'A', layers:[0,14], state:'ready', backend:'vulkan'};
+  const second = {stage:'B', layers:[14,48], state:'waiting'};
+  fixture.details = {workers:[first, second]};
+  fixture.state = 'unavailable';
+  elements.message.value = 'Original prompt';
+  await elements.chat.onsubmit({preventDefault() {}});
+  const retry = elements.answer.children[1].children.at(-1);
+  assert.match(elements.status.textContent, /Reconnecting · 1\/2 workers ready/);
+  assert.equal(retry.disabled, true);
+  assert.equal(elements.message.value, 'Original prompt');
+  await retry.onclick();
+  assert.equal(completions().length, 1);
+  for (const id of ['worker-speed','worker-summary','worker-list']) elements[id] = new Node(id);
+  helpers.workerPanel(fixture.details);
+  const title = () => elements['worker-list'].children[1].children[0];
+  assert.match(title().textContent, /Waiting to rejoin/);
+  assert.match(title().children[0].textContent, /layers 14–47/);
+  Object.assign(second, {state:'downloading', percent:45});
+  await b.timers.at(-1)();
+  helpers.workerPanel(fixture.details);
+  assert.equal(title().children[1].value, 45);
+  assert.match(elements.status.textContent, /Downloading 45%/);
+  second.state = fixture.state = 'ready';
+  await b.timers.at(-1)();
+  assert.equal(elements.status.textContent, '2/2 workers ready');
+  assert.equal(completions().length, 1);
+  assert.equal(retry.disabled, false);
+  await retry.onclick();
+  assert.equal(completions().length, 2);
+  assert.deepEqual(JSON.parse(completions()[1].options.body).messages,
+    [{role:'user', content:'Original prompt'}]);
 });
 
 test('model links stay local and exports contain only visible turns', () => {

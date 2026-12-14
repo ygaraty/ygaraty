@@ -1065,13 +1065,21 @@ static void connect_to(const char *link) {
             curl_easy_setopt(handles[i], CURLOPT_CAINFO, cert);
     }
 }
+static uint32_t activation_width(J *stage_image, J *config) {
+    // Inkling sends residual block streams alongside the current stream.
+    // The compiler records their combined width in the stage image.
+    if (field(stage_image, "range") && field(stage_image, "hidden"))
+        return number(stage_image, "hidden");
+    return number(config, "hidden");
+}
+
 static void verify_assignment(J *a) {
     check(json_object_equal(need(a, "manifest"), need(image, "manifest")),
           "assignment manifest differs from compiled image");
     J *f = need(a, "fixture"), *range = field(image, "range");
     J *config = need(need(image, "manifest"), "config");
     model_layers = number(config, "layers");
-    uint32_t hidden = number(config, "hidden");
+    uint32_t hidden = activation_width(image, config);
     size_t chunks = chunk_limit();
     check(model_layers && hidden && chunks && chunks <= UINT32_MAX / sizeof(float) / hidden,
           "invalid stage dimensions");

@@ -19,10 +19,10 @@ from urllib.parse import urlsplit
 
 from . import daemon, remotes
 from .model_registry import load
-from .split_peer import blocks
+from .split_peer import CHUNK, blocks
 from .status_command import fetch_status
 
-MODELS = ("qwen3.8-27b", "qwen3-coder-30b")
+MODELS = ("qwen3.8-27b", "qwen3-coder-30b", "inkling-2-mini")
 
 
 def validate(args):
@@ -61,7 +61,7 @@ def validate(args):
         )
     context = args.context if args.context is not None else 2048
     if not 1 <= args.port <= 65535 or not 1 <= context <= (
-        16384 if record.family == "qwen35" else 32768
+        32768 if record.family == "qwen3moe" else 16384
     ):
         raise ValueError("Invalid split context or port")
     tokens = args.generate if args.generate is not None else min(1024, context)
@@ -79,8 +79,15 @@ def validate(args):
             raise ValueError(
                 f"Provide {count + 1} increasing --splits boundaries from 0 to {record.layers}"
             )
+    if record.family == "inkling2":
+        if count != 2 or bounds not in (None, [0, 18, 24]):
+            raise ValueError(
+                "Inkling-2-Mini requires two workers and --splits 0,18,24 to keep its loop together"
+            )
+        bounds = [0, 18, 24]
     return dict(
         model=args.model,
+        workers=args.remote,
         context=context,
         tokens=tokens,
         repo=record.hf.repo,
@@ -138,6 +145,11 @@ def budget(report, limit):
     if small_apu and shared > gpu and free is not None and ram is not None:
         # agent/vulkan_device.cpp allocates from the largest coherent heap.
         # Budget that heap alone. VRAM and GTT are not one contiguous pool.
+        # Credit half of the shrinkable pool outside MemAvailable. This
+        # increases only the host RAM allowance, never the GTT ceiling.
+        if report.get("system") == "Linux":
+            extra = report.get("gpu_reclaim_extra_gib") or 0
+            ram += 0.5 * max(0, min(extra, report.get("gpu_reclaim_gib") or 0))
         gpu = min(free * 0.60, ram * 0.35)
     else:
         extra = shared / 8 if small_apu else 0
@@ -163,17 +175,38 @@ class PlacementError(ValueError):
     """The layer layout is valid but current worker budgets are too small."""
 
 
-def placement(header, model, budgets, previous=None):
-    from ygaraty.compiler.gguf_planner import (
-        WorkerProfile,
-        evaluate_stage,
-        extract_gguf_profile,
-        plan_distributed_stages,
-    )
+def resident_profile(header, model):
+    from ygaraty.compiler.gguf_planner import extract_gguf_profile
 
     profile = extract_gguf_profile(header, context=model["context"])
     if profile.num_layers != model["layers"]:
         raise ValueError("Worker GGUF has unexpected geometry")
+    if profile.family == "inkling2":
+        cfg = header["config"]
+        weights = header["tensors"]
+        # Native Inkling uses one FP16 key/value pair per layer visit.
+        kv = 4 * cfg["head_dim"] * cfg["kv_heads"] * model["context"]
+        head = weights["output_res_query.weight"]["nbytes"]
+        if "output.weight" not in weights:
+            head += weights["token_embd.weight"]["nbytes"]
+        profile = replace(
+            profile,
+            embed_bytes=profile.embed_bytes
+            + weights["token_embd_norm.weight"]["nbytes"],
+            head_bytes=profile.head_bytes + head,
+            layers=tuple(
+                replace(
+                    layer,
+                    kv_per_slot_bytes=kv
+                    * (
+                        cfg["passes"]
+                        if cfg["loop_start"] <= layer.index < cfg["loop_end"]
+                        else 1
+                    ),
+                )
+                for layer in profile.layers
+            ),
+        )
     # Native split images keep all experts resident. Only active_weight_bytes
     # should scale with routed tokens, never the placement memory budget.
     if profile.experts > 1:
@@ -188,6 +221,70 @@ def placement(header, model, budgets, previous=None):
                 for layer in profile.layers
             ),
         )
+    return profile
+
+
+def placement_error(header, model, budgets, stages):
+    from ygaraty.compiler.gguf_planner import (
+        WorkerProfile,
+        plan_distributed_stages,
+        usable_memory,
+    )
+
+    names = model.get("workers") or [chr(65 + i) for i in range(len(budgets))]
+    details = []
+    for stage, limit, name in zip(stages, budgets, names):
+        details.append(
+            f"{name} layers {stage.first}–{stage.last - 1} need "
+            f"{stage.estimated_gpu_bytes / 2**30:.2f} GiB, "
+            f"{usable_memory(limit) / 2**30:.2f} GiB usable"
+        )
+    workers = [WorkerProfile(value) for value in budgets]
+    context = model["context"]
+    hint = "Free GPU memory or add another --remote."
+    if model.get("family") == "inkling2":
+        return PlacementError(
+            "Inkling split exceeds the GPU budget. "
+            + ". ".join(details)
+            + ". Free memory on the worker or reduce --context."
+        )
+    while context >= 64:
+        if context != model["context"] or model["bounds"]:
+            profile = resident_profile(header, dict(model, context=context))
+            plan = plan_distributed_stages(profile, workers)
+            if plan.fits_all:
+                options = []
+                if context != model["context"]:
+                    options.append(f"--context {context}")
+                    if model.get("tokens", 0) >= context:
+                        options.append(f"--generate {context - 1}")
+                if list(plan.bounds) != model["bounds"]:
+                    options.append(
+                        "--splits " + ",".join(map(str, plan.bounds))
+                    )
+                hint = "Try " + " ".join(options) + "."
+                break
+        context //= 2
+    return PlacementError(
+        (
+            "Requested split exceeds the GPU budget. "
+            if model["bounds"]
+            else "No layer split fits the current GPU budgets. "
+        )
+        + ". ".join(details)
+        + ". "
+        + hint
+    )
+
+
+def placement(header, model, budgets, previous=None):
+    from ygaraty.compiler.gguf_planner import (
+        WorkerProfile,
+        evaluate_stage,
+        plan_distributed_stages,
+    )
+
+    profile = resident_profile(header, model)
     workers = [WorkerProfile(value) for value in budgets]
     bounds = model["bounds"]
     if bounds is None:
@@ -200,7 +297,10 @@ def placement(header, model, budgets, previous=None):
                 first, last = pair
                 if not all(type(value) is int for value in pair):
                     break
-                if first != candidate[-1] or not first < last <= profile.num_layers:
+                if (
+                    first != candidate[-1]
+                    or not first < last <= profile.num_layers
+                ):
                     break
                 stage = evaluate_stage(profile, workers[i], i, first, last)
                 if not stage.fits_memory:
@@ -211,17 +311,14 @@ def placement(header, model, budgets, previous=None):
                     return candidate
         plan = plan_distributed_stages(profile, workers)
         if not plan.fits_all:
-            raise PlacementError(
-                "No layer split fits the current GPU budgets. Free GPU memory, "
-                "reduce --context or add another --remote."
-            )
+            raise placement_error(header, model, budgets, plan.stages)
         return list(plan.bounds)
-    for i, worker in enumerate(workers):
-        stage = evaluate_stage(profile, worker, i, bounds[i], bounds[i + 1])
-        if not stage.fits_memory:
-            raise PlacementError(
-                f"Stage {chr(65 + i)} exceeds its GPU budget. Reduce context or adjust --splits."
-            )
+    stages = [
+        evaluate_stage(profile, worker, i, bounds[i], bounds[i + 1])
+        for i, worker in enumerate(workers)
+    ]
+    if not all(stage.fits_memory for stage in stages):
+        raise placement_error(header, model, budgets, stages)
     return bounds
 
 
@@ -233,6 +330,8 @@ def ranges(header, first, last, size):
         match = re.match(r"blk\.(\d+)\.", name)
         if match:
             include = first <= int(match[1]) < last
+        elif name == "token_embd_norm.weight":
+            include = first == 0
         elif name == "token_embd.weight":
             include = first == 0 or (
                 last == header["config"]["layers"]
@@ -264,7 +363,10 @@ def peer(profile, action, job):
         if action != "receive":
             proc.stdin.close()
         yield proc
-        if proc.wait(timeout=30):
+        code = proc.wait(timeout=30)
+        if remotes.transport_lost(code):
+            raise ConnectionError(f"SSH lost during {action}")
+        if code:
             raise ValueError(
                 f"Remote {action} failed. Check the worker log above."
             )
@@ -330,7 +432,16 @@ def preflight(profile, name, request, src):
     candidate = check.get("candidate")
     if candidate and candidate["digest"] == query(src, "digest", request):
         return candidate["path"]
+    request["skip"] = 0
+    chunks = check.get("chunks")
+    if chunks:
+        expected = query(src, "chunks", dict(request, limit=len(chunks)))
+        for saved, original in zip(chunks, expected):
+            if saved != original:
+                break
+            request["skip"] += CHUNK
     required, free = check["space"]
+    required -= request["skip"]
     if required > free:
         raise ValueError(
             f"{name} needs {required / 2**30:.2f} GiB for its stage, "
@@ -340,25 +451,140 @@ def preflight(profile, name, request, src):
 
 def distribute(src, dst, job, progress):
     total = sum(n for _, n in job["ranges"])
-    progress(f"transferring 0% of {total / 2**30:.2f} GiB")
+    done = job.get("skip", 0)
+    percent = done * 100 // total
+    progress(
+        f"transferring {percent}% · {(total - done) / 2**20:.1f} MiB remaining"
+    )
     with (
         peer(dst, "receive", job) as receiver,
         peer(src, "send", job) as sender,
     ):
-        done = percent = 0
         last = time.monotonic()
-        for data in blocks(sender.stdout, total):
+        for data in blocks(sender.stdout, total - done):
             receiver.stdin.write(data)
             done += len(data)
-            if done * 100 // total >= percent + 5 or time.monotonic() - last >= 15:
+            if (
+                done * 100 // total >= percent + 5
+                or time.monotonic() - last >= 15
+            ):
                 percent = done * 100 // total
                 last = time.monotonic()
-                progress(f"transferring {percent}% · {done >> 20}/{total >> 20} MiB")
-        receiver.stdin.write(sender.stdout.read(32))
+                progress(
+                    f"transferring {percent}% · {(total - done) / 2**20:.1f} MiB remaining"
+                )
+        receiver.stdin.write(b"".join(blocks(sender.stdout, 32)))
         receiver.stdin.close()
         response = receiver.stdout.readline(8192)
     progress("transferred")
     return json.loads(response)
+
+
+def transfer_stage(src, dst, name, job, progress):
+    for attempt in range(4):
+        try:
+            if attempt:
+                path = preflight(dst, name, job, src)
+                if path:
+                    progress("cached")
+                    return path
+            return distribute(src, dst, job, progress)
+        except (ConnectionError, EOFError):
+            if attempt == 3:
+                raise ValueError(
+                    f"{name} transfer interrupted. Retry with ygaraty restart."
+                ) from None
+            progress(f"transfer interrupted · retry {attempt + 1}/3")
+            time.sleep(2 ** (attempt + 1))
+
+
+def probe_workers(args, profiles):
+    reports = []
+    budgets = []
+    for name, p in zip(args.remote, profiles):
+        report = remotes.probe(p)
+        if not args.dry_run:
+            print(f"  {name} · {remotes.describe(report)}", flush=True)
+        remotes.check_runtime(report, "join", split=True)
+        if not report["native"] or report["backend"] not in (
+            "metal",
+            "vulkan",
+        ):
+            raise ValueError(f"{name} needs a native Metal or Vulkan toolchain")
+        reports.append(report)
+        budgets.append(budget(report, args.memory_gb))
+        if not args.dry_run:
+            print(
+                f"    Placement budget · {budgets[-1] / 2**30:.2f} GiB",
+                flush=True,
+            )
+    return reports, budgets
+
+
+def live_preview(args, profiles, model, roles):
+    from ygaraty.compiler.gguf_planner import (
+        WorkerProfile,
+        evaluate_stage,
+        usable_memory,
+    )
+
+    reports, budgets = probe_workers(args, profiles)
+    model = dict(model, preview=True)
+    # Check the actual layouts in worker order. A read-only preview needs
+    # no free space for a download, even if the cache inventory is stale.
+    for src, worker in enumerate(profiles):
+        header = query(worker, "describe", model)
+        if header:
+            break
+    else:
+        raise ValueError(
+            f"Live preview needs a cached {model['quant']} GGUF. "
+            f"Run ygaraty pull {args.model} on a worker and retry."
+        )
+    bounds = placement(header, model, budgets)
+    profile = resident_profile(header, model)
+    rows = []
+    for i, (name, limit) in enumerate(zip(args.remote, budgets)):
+        first, last = bounds[i : i + 2]
+        stage = evaluate_stage(profile, WorkerProfile(limit), i, first, last)
+        parts = ranges(header, first, last, model["size"])
+        request = dict(model, path=header["path"], ranges=parts, pins=[])
+        hit = i == src or bool(
+            preflight(profiles[i], name, request, profiles[src])
+        )
+        total = sum(size for _, size in parts)
+        saved = request.get("skip", 0)
+        rows.append(
+            dict(
+                name=name,
+                layers=[first, last],
+                backend=reports[i]["backend"],
+                budget_bytes=limit,
+                usable_bytes=usable_memory(limit),
+                required_bytes=stage.estimated_gpu_bytes,
+                headroom_bytes=usable_memory(limit) - stage.estimated_gpu_bytes,
+                cache="hit" if hit else "partial" if saved else "miss",
+                stage_bytes=total,
+                transfer_bytes=0 if hit else total - saved,
+            )
+        )
+    roles.update(splits=bounds, source=args.remote[src], stages=rows)
+    if args.json:
+        print(json.dumps(roles))
+    else:
+        print(
+            f"{args.model} · local coordinator · FP32 relay · source {args.remote[src]}"
+        )
+        for row in rows:
+            first, last = row["layers"]
+            print(
+                f"  {row['name']} · {row['backend']} · layers {first}–{last - 1} · "
+                f"{row['required_bytes'] / 2**30:.2f} GiB required · "
+                f"{row['headroom_bytes'] / 2**30:.2f} GiB headroom · "
+                f"cache {row['cache']} · {row['transfer_bytes'] / 2**20:.1f} MiB to transfer"
+            )
+        print("Preview only. No weights transferred or workers started.")
+    return 0
 
 
 def start_split(argv, args):
@@ -383,6 +609,8 @@ def start_split(argv, args):
             context=model["context"],
             port=args.port,
         )
+        if args.live:
+            return live_preview(args, profiles, model, roles)
         print(
             json.dumps(roles)
             if args.json
@@ -401,24 +629,7 @@ def start_split(argv, args):
     print(
         f"Coordinator · local · 127.0.0.1:{args.port} · FP32 relay", flush=True
     )
-    reports = []
-    budgets = []
-    for name, p in zip(args.remote, profiles):
-        report = remotes.probe(p)
-        print(f"  {name} · {remotes.describe(report)}", flush=True)
-        remotes.check_runtime(report, "join", split=True)
-        if not report["native"] or report["backend"] not in (
-            "metal",
-            "vulkan",
-        ):
-            raise ValueError(
-                f"{name} needs a native Metal or Vulkan toolchain"
-            )
-        reports.append(report)
-        budgets.append(budget(report, args.memory_gb))
-        print(
-            f"    Placement budget · {budgets[-1] / 2**30:.2f} GiB", flush=True
-        )
+    reports, budgets = probe_workers(args, profiles)
     index = source_index(reports, model)
     print(
         f"  Model source · {args.remote[index]} · {model['quant']}", flush=True
@@ -437,7 +648,8 @@ def start_split(argv, args):
             budgets=budgets,
             previous=(
                 json.loads(os.environ.pop("YGARATY_SPLIT_RANGES", "null"))
-                if restart else None
+                if restart
+                else None
             ),
             source=index,
             workspace=str(args.workspace),
@@ -482,9 +694,7 @@ class Progress:
 def join(profile, path, port, invite):
     remote_port = 20000 + secrets.randbelow(40000)
     forward = f"127.0.0.1:{remote_port}:127.0.0.1:{port}"
-    link = (
-        urlsplit(invite)._replace(netloc=f"127.0.0.1:{remote_port}").geturl()
-    )
+    link = urlsplit(invite)._replace(netloc=f"127.0.0.1:{remote_port}").geturl()
     cmd = remotes.ssh(profile, "-R", forward)
     proc = subprocess.Popen(
         cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL
@@ -588,9 +798,7 @@ def host(args, model, root, profiles, paths, progress, bundle):
                         proc.stdin.write(b".\n")
                         proc.stdin.flush()
             if time.monotonic() > deadline:
-                raise ValueError(
-                    "Timed out waiting for coordinator or workers"
-                )
+                raise ValueError("Timed out waiting for coordinator or workers")
             try:
                 owner = (keys / "owner.key").read_text().strip()
                 invite = (keys / "contributor.url").read_text().strip()
@@ -639,7 +847,6 @@ def host(args, model, root, profiles, paths, progress, bundle):
                 if time.monotonic() - healthy_since > 60:
                     retries = [0] * len(paths)
                 retry_at = [0.0] * len(paths)
-                healthy_since = None
                 deadline = time.monotonic() + 180
                 if args.open_chat and not opened:
                     opened = True
@@ -724,8 +931,11 @@ def supervise(args, model, job):
             else:
                 pending[i] = request
         for i, request in pending.items():
-            paths[i] = distribute(
-                profiles[src], profiles[i], request,
+            paths[i] = transfer_stage(
+                profiles[src],
+                profiles[i],
+                args.remote[i],
+                request,
                 lambda phase: progress.update(i, phase),
             )
         host(

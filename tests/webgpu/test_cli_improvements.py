@@ -85,6 +85,26 @@ class WorkersViewTests(unittest.TestCase):
         self.assertEqual(b["route"], "relay (WebRTC pending)")
         self.assertEqual(workers_text(workers), "A ready, B 45% (late)")
 
+    def test_vulkan_allocation_is_labelled_as_load_not_peak(self):
+        from ygaraty.backends.webgpu._legacy.qwen_protocol import REPORTED_BACKENDS
+        from ygaraty.backends.webgpu.terminal_chat import worker_line
+
+        self.assertIn("Vulkan", REPORTED_BACKENDS)
+        record = dict(state="active", assignment=dict(stage="A"), backend="Vulkan",
+                      allocated_bytes=2 << 30)
+        worker, = workers_view(dict(roster=roster(record, required=1)))
+        self.assertEqual(worker["backend"], "Vulkan")
+        self.assertIn("2.00 GiB allocated at load", worker_line(worker))
+
+    def test_waiting_worker_keeps_planned_layers_during_recovery(self):
+        status = dict(
+            roster=roster(dict(state="active", assignment=dict(stage="A")), required=2),
+            stages=[dict(layers=[0, 14]), dict(layers=[14, 48])],
+        )
+        first, second = workers_view(status)
+        self.assertEqual(first["layers"], [0, 14])
+        self.assertEqual(second, dict(stage="B", state="waiting", layers=[14, 48]))
+
     def test_empty_slots_and_one_worker(self):
         waiting = workers_view(dict(roster=roster(required=2), stages=[]))
         self.assertEqual([w["state"] for w in waiting], ["waiting"] * 2)

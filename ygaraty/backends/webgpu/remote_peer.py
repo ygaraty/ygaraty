@@ -63,27 +63,73 @@ def diagnostics_tail(text):
             continue
         if re.search(
             r"(?i)error:|^ygaraty-qwen4-worker:|^Qwen4 warmup"
-            r"|^\[metal|^Coordinator HTTP",
+            r"|^\[metal|^Coordinator HTTP|^Native contributor:|^C agent:"
+            r"|^GPU admission failed:|^Reservation declined:|^\[vk_stage\]"
+            r"|^Resolved tape |^\w+Error:",
             line,
         ):
             yield line[:320]
 
 
-def check():
-    from ygaraty.backends.webgpu import diagnostics, models_cache
+def uncounted_gpu_kib(mem, zones, page_kib):
+    """Bound GPU reclaim by excluding any possible overlap with MemAvailable."""
+    # Lower bound on Linux si_mem_available without GPU or slab reclaim:
+    # free + file cache minus low watermarks and the upper bound on reserves.
+    reserve = 0
+    groups = re.split(r"(?m)^Node \d+, zone\s+", zones)[1:]
+    if not groups:
+        return 0
+    for group in groups:
+        low = re.search(r"(?m)^\s*low\s+(\d+)", group)
+        high = re.search(r"(?m)^\s*high\s+(\d+)", group)
+        protection = re.search(r"protection: \(([0-9, ]+)\)", group)
+        if not (low and high and protection):
+            return 0
+        reserve += (
+            int(low[1]) + int(high[1]) + max(map(int, protection[1].split(",")))
+        )
+    baseline = (
+        mem["MemFree"]
+        + mem["Active(file)"]
+        + mem["Inactive(file)"]
+        - reserve * page_kib
+    )
+    overlap = max(0, mem["MemAvailable"] - baseline)
+    return max(
+        0,
+        min(mem["GPUReclaim"] - overlap, mem["MemTotal"] - mem["MemAvailable"]),
+    )
 
-    report = diagnostics.collect_doctor_report()
-    root = Path.home() / ".cache/ygaraty"
-    while not root.exists():
-        root = root.parent
-    from ygaraty.backends.webgpu.checkpoints import source
 
-    cache = getattr(source, "hf_cache_root", lambda: root / "hf")().resolve()
-    while not cache.exists():
-        cache = cache.parent
-    runs = Path.home() / ".cache/ygaraty/runs"
-    prepared = [p.parent.name for p in runs.glob("*/bootstrap.json")
-                if re.fullmatch("[a-f0-9]{20}", p.parent.name)]
+def linux_memory():
+    try:
+        mem = {
+            key: int(value)
+            for key, value in re.findall(
+                r"(?m)^([^:\n]+):\s+(\d+) kB", Path("/proc/meminfo").read_text()
+            )
+        }
+    except (OSError, ValueError):
+        return {}
+    result = {}
+    if "MemAvailable" in mem:
+        result["available_ram_gib"] = mem["MemAvailable"] / 2**20
+    if "GPUReclaim" in mem:
+        result["gpu_reclaim_gib"] = mem["GPUReclaim"] / 2**20
+        try:
+            zones = Path("/proc/zoneinfo").read_text()
+            result["gpu_reclaim_extra_gib"] = (
+                uncounted_gpu_kib(
+                    mem, zones, os.sysconf("SC_PAGE_SIZE") // 1024
+                )
+                / 2**20
+            )
+        except (KeyError, OSError, ValueError):
+            pass
+    return result
+
+
+def gpu_memory(report):
     memory = None
     shared = 0
     shared_free = None
@@ -144,6 +190,67 @@ def check():
                 if values:
                     total, free = max(values)
                     memory, available = total / 1024, free / 1024
+    return memory, available, shared, shared_free
+
+
+def inventory():
+    """Lightweight SSH listing, independent of installed Ygaraty and caches."""
+    import platform
+
+    system, arch = platform.system(), platform.machine()
+    unified = system == "Darwin" and arch == "arm64"
+    processor = arch
+    ram = available = None
+    try:
+        if system == "Darwin":
+            processor = subprocess.check_output(
+                ["sysctl", "-n", "machdep.cpu.brand_string"], text=True
+            ).strip() or arch
+        elif system == "Linux":
+            for line in Path("/proc/cpuinfo").read_text().splitlines():
+                key, _, value = line.partition(":")
+                if key.strip() == "model name":
+                    processor = value.strip()
+                    break
+    except (OSError, subprocess.SubprocessError):
+        pass
+    counters = linux_memory() if system == "Linux" else {}
+    ram = counters.get("available_ram_gib")
+    try:
+        _, available, _, _ = gpu_memory(
+            dict(os=system, arch=arch, ram_gib=None, available_ram_gib=ram)
+        )
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        pass
+    if unified:
+        ram, available = available, None
+    return dict(
+        processor=processor,
+        available_ram_gib=ram,
+        available_vram_gib=available,
+        gpu_reclaim_gib=counters.get("gpu_reclaim_gib"),
+        unified_memory=unified,
+    )
+
+
+def check():
+    from ygaraty.backends.webgpu import diagnostics, models_cache
+
+    report = diagnostics.collect_doctor_report()
+    root = Path.home() / ".cache/ygaraty"
+    while not root.exists():
+        root = root.parent
+    from ygaraty.backends.webgpu.checkpoints import source
+
+    cache = getattr(source, "hf_cache_root", lambda: root / "hf")().resolve()
+    while not cache.exists():
+        cache = cache.parent
+    runs = Path.home() / ".cache/ygaraty/runs"
+    prepared = [p.parent.name for p in runs.glob("*/bootstrap.json")
+                if re.fullmatch("[a-f0-9]{20}", p.parent.name)]
+    if report["os"] == "Linux":
+        report.update(linux_memory())
+    memory, available, shared, shared_free = gpu_memory(report)
     cached = []
     for row in models_cache.list_cached_models():
         item = {k: row[k] for k in ("name", "quants", "size_bytes")}
@@ -219,6 +326,8 @@ def check():
                 available_gib=available,
                 shared_gib=shared,
                 shared_free_gib=shared_free,
+                gpu_reclaim_gib=report.get("gpu_reclaim_gib"),
+                gpu_reclaim_extra_gib=report.get("gpu_reclaim_extra_gib"),
                 free_bytes=shutil.disk_usage(root).free,
                 cache_free_bytes=shutil.disk_usage(cache).free,
                 shared_disk=cache.stat().st_dev == root.stat().st_dev,
@@ -360,7 +469,9 @@ def run(job):
 if __name__ == "__main__":
     os.umask(0o077)
     job = json.loads(sys.stdin.buffer.readline())
-    if job.get("check"):
+    if job.get("inventory"):
+        print(json.dumps(inventory()))
+    elif job.get("check"):
         check()
     elif job.get("qwen4_metadata"):
         import contextlib

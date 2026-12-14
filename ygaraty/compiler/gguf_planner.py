@@ -313,6 +313,11 @@ def extract_gguf_profile(
     )
 
 
+def usable_memory(budget, headroom_ratio=0.12, headroom_bytes=256 * MIB):
+    """Memory left for resident weights and state after planner reserves."""
+    return max(0, int(budget * (1.0 - headroom_ratio)) - headroom_bytes)
+
+
 def evaluate_stage(
     profile: ModelProfile,
     worker: WorkerProfile,
@@ -343,11 +348,7 @@ def evaluate_stage(
     )
     kv_per_slot = sum(layer.kv_per_slot_bytes for layer in slice_layers)
 
-    # Usable budget after safety headroom (20% or headroom_ratio + fixed floor).
-    usable = max(
-        0,
-        int(worker.memory_budget_bytes * (1.0 - headroom_ratio)) - headroom_bytes,
-    )
+    usable = usable_memory(worker.memory_budget_bytes, headroom_ratio, headroom_bytes)
     mandatory = trunk_bytes + drafter + kv_per_slot
     fits_memory = mandatory <= usable
     remaining = max(0, usable - mandatory)
