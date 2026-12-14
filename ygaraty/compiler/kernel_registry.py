@@ -372,6 +372,37 @@ for entry, threads, bindings, push in (
         push_bytes=push,
     )
 
+for entry, threads, bindings, push in (
+    ("ink_embed_q8_0_b", 128, 4, 16),
+    ("ink_mix_b", 128, 3, 48),
+    ("ink_mix_norm_b", 128, 4, 48),
+    ("ink_ctrl_down_b", 128, 4, 32),
+    ("ink_ctrl_mix_b", 128, 6, 32),
+    ("ink_ctrl_down3_b", 128, 6, 32),
+    ("ink_ctrl_mix3_b", 128, 10, 32),
+    ("ink_rms_norm_b", 128, 3, 16),
+    ("ink_rms_norm3_b", 128, 5, 32),
+    ("ink_gemm_q8_0", 128, 3, 32),
+    ("ink_kv_conv_b", 128, 9, 32),
+    ("ink_post_conv_stream_b", 128, 4, 32),
+    ("ink_moe_reduce_conv_stream_b", 128, 4, 32),
+    ("ink_qkv_prep_b", 128, 7, 48),
+    ("ink_attn_b", 32, 7, 48),
+    ("ink_router_topk_b", 128, 5, 32),
+    ("ink_fgu_iq4nl_b", 128, 4, 32),
+    ("ink_fgu_q8_0_b", 128, 4, 32),
+    ("ink_down_iq4nl_b", 128, 5, 32),
+    ("ink_down_q8_0_b", 128, 5, 32),
+    ("ink_stream_op_b", 128, 2, 16),
+):
+    KERNEL_REGISTRY[entry] = KernelSpec(
+        entry, entry, "SHADER_" + entry, metal_threads=(threads, 1, 1),
+        vulkan_bindings=("storage",) * bindings,
+        metal_source=METAL_PACKED_DIR / "inkling2_prefill.metal",
+        vulkan_source=VULKAN_QWEN35_SOURCE.parent / "inkling2_prefill_vulkan.comp",
+        push_bytes=push,
+    )
+
 KERNEL_REGISTRY["q35_prefill_q4k"] = KernelSpec(
     "q35_prefill_q4k", "q35_prefill_q4k", "SHADER_q35_prefill_q4k",
     metal_threads=(128, 1, 1), vulkan_bindings=("storage",) * 3,

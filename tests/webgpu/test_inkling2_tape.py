@@ -160,12 +160,20 @@ class Inkling2NativeTapeTests(unittest.TestCase):
             "ink_softcap",
             "ink_dense_gemv_q8_0",
             "ink_proj3_q8_0",
+            "ink_gemm_q8_0",
+            "ink_attn_b",
+            "ink_fgu_iq4nl_b",
+            "ink_down_iq4nl_b",
+            "ink_moe_reduce_conv_stream_b",
         ):
             self.assertIn(expected, kernels)
         self.assertIn("ids", portable)
         self.assertIn("logits", portable)
         self.assertIn("token", portable)
         self.assertIn("prefillSingle", portable)
+        self.assertIn("prefillFour", portable)
+        self.assertIn("prefillTiles", portable)
+        self.assertEqual(sorted(portable["prefillTiles"].keys()), ["16", "64"])
         self.assertLess(
             len(portable["prefillSingle"][0]["commands"]),
             len(portable["programs"][0][0]["commands"]),
