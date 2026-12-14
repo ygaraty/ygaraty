@@ -34,7 +34,7 @@ def matching_stages(stages, capabilities, delivery, files, *, reasons=None):
                 return "This image requires coordinator relay routing"
             if f["conversations"] != 1:
                 return f"This image supports one chat slot; the session requires {f['conversations']}"
-            if f["kv"] != "f16":
+            if f["kv"] != "f16" and not (stage["manifest"]["plan"]["family"] == "inkling2" and f["kv"] == "f32"):
                 return "This image requires an FP16 KV cache"
             if len(stages) > 1 and f["wire"] != "f32":
                 return "Split images require FP32 activations between stages"

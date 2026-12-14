@@ -27,7 +27,7 @@ on supported Linux GPUs. You can also invite browser workers over WebGPU.
 
 Install the coordinator CLI with **Python 3.12+**, **Git**, and **curl**.
 For [managed SSH runs](docs/ssh.md), install Python and Ygaraty on each
-worker too. Inkling-2-Mini workers also need Deno for WebGPU.
+worker too.
 Standalone native Metal and Vulkan contributor binaries can run without
 Python or Deno.
 

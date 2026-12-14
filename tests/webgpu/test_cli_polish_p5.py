@@ -130,7 +130,7 @@ class CliPolishTests(unittest.TestCase):
             self.assertEqual(self.invoke("logs", "8765", "-n", "0")[0], "")
 
     def test_inkling_worker_runtime_and_diagnostics(self):
-        self.report.update(native=False, deno="deno 2")
+        self.report.update(native=True, deno="deno 2")
         with (
             patch.object(remotes, "probe", return_value=self.report),
             patch.object(remotes.socket, "socket"),
@@ -141,10 +141,13 @@ class CliPolishTests(unittest.TestCase):
                 self.assertIn("deno 2", self.invoke(*command, "studio")[0])
             for mode in ("remote", "local"):
                 self.invoke("run", "inkling-2-mini", "--remote", "studio", "--coordinator", mode)
-                self.assertEqual(start.call_args.kwargs["remote_job"]["runtime"], "deno")
-        self.assertEqual(remotes.check_worker(self.report, "ggml-org/Inkling-2-Mini-GGUF"), "deno")
+                self.assertEqual(start.call_args.kwargs["remote_job"]["runtime"], "native")
+        self.assertEqual(remotes.check_worker(self.report, "ggml-org/Inkling-2-Mini-GGUF"), "native")
+        no_native = dict(self.report, native=False)
         with self.assertRaisesRegex(ValueError, "native toolchain"):
-            remotes.check_worker(self.report, "qwen3.5-0.8b")
+            remotes.check_worker(no_native, "ggml-org/Inkling-2-Mini-GGUF")
+        with self.assertRaisesRegex(ValueError, "native toolchain"):
+            remotes.check_worker(no_native, "qwen3.5-0.8b")
 
     def test_local_coordinator_sends_selected_runtime_to_ssh(self):
         with (
@@ -160,7 +163,7 @@ class CliPolishTests(unittest.TestCase):
         ):
             link = ssh.return_value
             link.poll.return_value = link.returncode = 1
-            for model, runtime in [("inkling-2-mini", "deno"), ("s5-nano", "native")]:
+            for model, runtime in [("inkling-2-mini", "native"), ("s5-nano", "native")]:
                 self.invoke("run", model, "--remote", "studio", "--coordinator", "local")
                 args = start.call_args.args[1]
                 with self.assertRaisesRegex(ValueError, "Remote process exited"):

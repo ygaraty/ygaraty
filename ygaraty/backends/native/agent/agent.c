@@ -1096,7 +1096,9 @@ static void verify_assignment(J *a) {
               number(f, "stages") == (range ? number(image, "stages") : 1) && number(f, "conversations") == 1 &&
               number(f, "max_positions") == number(image, "capacity") &&
               number(f, "max_tokens") <= chunk_limit() &&
-              !strcmp(str(need(f, "kv")), "f16") && !json_object_get_boolean(field(f, "batch")) &&
+              (!strcmp(str(need(f, "kv")), "f16") ||
+               (!strcmp(str(need(f, "kv")), "f32") && number(image, "format") == 2)) &&
+              !json_object_get_boolean(field(f, "batch")) &&
               !json_object_get_boolean(field(f, "digests")),
           "unsupported assignment");
     J *files = need(image, "files"), *hashes = need(a, "hashes"), *sizes = need(a, "file_bytes");

@@ -907,7 +907,7 @@ def _run(args, quiet_json=False):
             args.workspace,
             args.gguf,
             args.context or 4096,
-            args.generate if args.generate is not None else 128,
+            args.generate if args.generate is not None else (512 if profile.family == "inkling2" else 128),
             args.host,
             args.port,
             metadata_repo=metadata_repo,

@@ -56,26 +56,31 @@ def stage_recipe(engine, backend="metal"):
             if index not in matching_stages(stages, caps, "spaces" if engine.storage else "local", engine.files, reasons=reasons):
                 reason = reasons[index]
                 continue
-            if m["plan"]["family"] not in ("qwen35", "qwen3moe", "kolibri1"):
+            if m["plan"]["family"] not in ("qwen35", "qwen3moe", "kolibri1", "inkling2"):
                 reason = f"{runtime} does not support model family {m['plan']['family']}"
                 continue
             if f["max_tokens"] > 64:
                 reason = f"{runtime} supports chunks up to 64 tokens; the session requires {f['max_tokens']}"
                 continue
             config = m["config"]
-            geometry = (config["layers"], config["hidden"], config["intermediate"])
-            targets = {
-                (24, 1024, 3584): ("dense", 4096),
-                (32, 4096, 12288): ("packed", 512),
-                (32, 2560, 9216): ("packed", 16384),
-                (64, 5120, 17408): ("tape", 16384),
-                (48, 2048, 12288): ("tape", 32768),
-                (50, 1024, 2304): ("tape", 16384),
-            }
-            if geometry not in targets:
-                reason = f"Unsupported {runtime} model geometry {geometry}"
-                continue
-            target, capacity = targets[geometry]
+            is_inkling2 = m["plan"]["family"] == "inkling2"
+            if is_inkling2:
+                geometry = (config["layers"], config["hidden"], config["top_k"] * 2 * config["expert_ffn"])
+                target, capacity = "tape", 16384
+            else:
+                geometry = (config["layers"], config["hidden"], config["intermediate"])
+                targets = {
+                    (24, 1024, 3584): ("dense", 4096),
+                    (32, 4096, 12288): ("packed", 512),
+                    (32, 2560, 9216): ("packed", 16384),
+                    (64, 5120, 17408): ("tape", 16384),
+                    (48, 2048, 12288): ("tape", 32768),
+                    (50, 1024, 2304): ("tape", 16384),
+                }
+                if geometry not in targets:
+                    reason = f"Unsupported {runtime} model geometry {geometry}"
+                    continue
+                target, capacity = targets[geometry]
             if f["max_positions"] > capacity and backend == "metal" and len(stages) == 1:
                 pieces = {n: [engine.files[n][2], engine.hashes[n]] for n in stage["names"]}
                 if stage_identity(m, pieces) in VERIFIED.values():
@@ -87,14 +92,20 @@ def stage_recipe(engine, backend="metal"):
                 if backend not in ("metal", "vulkan"):
                     reason = "Format 2 Tape sessions require a Metal or Vulkan contributor"
                     continue
-                if len(stages) != 1 and geometry not in ((64, 5120, 17408), (48, 2048, 12288)):
-                    reason = "Format 2 split Tape sessions require Qwen3.8-27B or Qwen3-Coder-30B-A3B"
+                if len(stages) != 1 and not is_inkling2 and geometry not in ((64, 5120, 17408), (48, 2048, 12288)):
+                    reason = "Format 2 split Tape sessions require Qwen3.8-27B, Qwen3-Coder-30B-A3B, or Inkling-2"
                     continue
                 if stage["layers"][0] == 0:
-                    chunks = (m.get("embed") or {}).get("chunks")
-                    if not chunks or chunks[0].get("kind") not in ("Q4_K", "Q6_K"):
-                        reason = "Quantized Metal Tape requires Q4_K or Q6_K embeddings"
-                        continue
+                    if is_inkling2:
+                        emb = (m.get("tensors") or {}).get("token_embd.weight") or {}
+                        if emb.get("kind") != "Q8_0":
+                            reason = "Inkling-2 native Tape requires Q8_0 embeddings"
+                            continue
+                    else:
+                        chunks = (m.get("embed") or {}).get("chunks")
+                        if not chunks or chunks[0].get("kind") not in ("Q4_K", "Q6_K"):
+                            reason = "Quantized Metal Tape requires Q4_K or Q6_K embeddings"
+                            continue
             if target == "dense":
                 if backend != "metal":
                     reason = "Linux standalone C supports packed 9B and S5 stages; use --runtime deno-native for dense stages"

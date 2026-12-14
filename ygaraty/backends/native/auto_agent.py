@@ -57,6 +57,7 @@ def source_key(target, sdk=None):
     if target == "tape":
         paths.extend(package.joinpath("models/qwen").glob("*.py"))
         paths.append(package / "models/bienenelfe_tape.py")
+        paths.append(package / "models/inkling2_tape.py")
         paths.extend(package.joinpath("compiler/vulkan_kernels").glob("*"))
     h = hashlib.sha256(platform.machine().encode())
     if sdk is not None:
@@ -95,7 +96,7 @@ def cached(directory, name, build):
 
 def supports_tensor_prefill(recipe, backend="metal"):
     cfg = recipe["stage"]["manifest"]["config"]
-    if (cfg["layers"], cfg["hidden"], cfg["intermediate"]) not in {
+    if (cfg.get("layers"), cfg.get("hidden"), cfg.get("intermediate")) not in {
         (24, 1024, 3584),
         (32, 2560, 9216),
         (32, 4096, 12288),
@@ -114,14 +115,19 @@ def supports_tensor_prefill(recipe, backend="metal"):
 
 def build_image(recipe, output, backend="metal", *, tensor_prefill=False, local_gguf=None, verify_drafts=0):
     from .prepare_agent import main as compile_image
-    from ..webgpu.distribution import _compile_assigned_stage
+    from ..webgpu.distribution import _compile_assigned_stage, _inkling2_stage_plan
 
     i, n = recipe["index"], recipe["stages"]
     if type(n) != int or type(i) != int or not 0 <= i < n <= 26:
         raise ValueError("Invalid native stage range")
     stage = recipe["stage"]
     manifest = stage["manifest"]
-    if _compile_assigned_stage(stage, i, n-1) != manifest["plan"]:
+    expected_plan = (
+        _inkling2_stage_plan(manifest, i)
+        if (manifest.get("config") or {}).get("family") == "inkling2"
+        else _compile_assigned_stage(stage, i, n - 1)
+    )
+    if expected_plan != manifest["plan"]:
         raise ValueError("Stage plan differs from local compiler")
     # Only this stage is recorded. Other positions preserve owner indices.
     stages = [None] * n

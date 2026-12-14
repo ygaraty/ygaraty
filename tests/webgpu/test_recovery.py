@@ -100,22 +100,22 @@ class RecoveryTests(unittest.TestCase):
                 recovery.restart(self.row, True)
             stop.assert_not_called()
 
-    def test_inkling_restart_checks_deno_before_stopping(self):
+    def test_inkling_restart_checks_native_before_stopping(self):
         profile = dict(destination="studio")
         argv = ["run", "inkling-2-mini", "--remote", "studio"]
         self.row.update(model="inkling-2-mini", coordinator="remote", remote="studio",
                         restart=recovery.recipe(argv, dict(profile=profile)))
         with (
             patch.object(remotes, "lookup", return_value=profile),
-            patch.object(remotes, "probe", return_value=dict(native=True)) as probe,
+            patch.object(remotes, "probe", return_value=dict(native=False, deno="deno 2")) as probe,
             patch.object(daemon, "_stop_entry") as stop,
             patch.object(daemon, "unregister_session"),
             patch.object(recovery.subprocess, "run", return_value=SimpleNamespace(returncode=0)),
         ):
-            with self.assertRaisesRegex(ValueError, "Deno"):
+            with self.assertRaisesRegex(ValueError, "native toolchain"):
                 recovery.restart(self.row, True)
             stop.assert_not_called()
-            probe.return_value = dict(native=False, deno="deno 2")
+            probe.return_value = dict(native=True)
             recovery.restart(self.row, True)
             stop.assert_called_once()
 

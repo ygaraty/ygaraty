@@ -78,124 +78,155 @@ def compile_session_image(recipe, *, backend="metal", projection_tile=None, tens
 
     total_layers = cfg["layers"]
     first, last = stage.get("layers") or [0, total_layers]
-    if first == 0 and manifest.get("embed"):
-        add("token_embd.weight", manifest["embed"]["chunks"])
-    head_info = manifest.get("head") or {}
-    if last == total_layers and head_info:
-        if not head_info.get("shared_embedding"):
-            add("output.weight", head_info["chunks"])
-        add("output_norm.weight", [head_info["norm"]])
-    for layer in manifest["layers"]:
-        grouped_exps = {}
-        for name, info in layer["tensors"].items():
-            if cfg.get("family") in ("qwen3moe", "kolibri1", "bienenelfe1") and name.startswith(("ffn_gate_exps.", "ffn_up_exps.", "ffn_down_exps.")):
-                parts_tok = name.split(".")
-                if len(parts_tok) == 3 and parts_tok[1].isdigit() and parts_tok[2] == "weight":
-                    grouped_exps.setdefault(parts_tok[0], []).append((int(parts_tok[1]), info))
-                    continue
-            add(f"blk.{layer['index']}.{name}", [info])
-        for kind_prefix, indexed_parts in grouped_exps.items():
-            ordered = [p for _, p in sorted(indexed_parts, key=lambda x: x[0])]
-            full_name = f"blk.{layer['index']}.{kind_prefix}.weight"
-            add(full_name, ordered)
-            flat_rows, cols = tensors[full_name]["shape"]
-            experts = int(cfg["experts"])
-            tensors[full_name]["shape"] = [experts, flat_rows // experts, cols]
+    is_inkling2 = cfg.get("family") == "inkling2"
+    if is_inkling2:
+        from ygaraty.models.inkling2_tape import lower_inkling2_to_stage_ir
 
-    is_bienenelfe = cfg.get("family") in ("kolibri1", "bienenelfe1")
-    is_moe = cfg.get("family") == "qwen3moe"
-    if is_bienenelfe:
-        from ygaraty.models.bienenelfe_tape import build_bienenelfe_tape
-        config = dict(
-            cfg,
-            family="bienenelfe1",
-            hc=1,
-            rope_base=float(cfg.get("rope_theta", cfg.get("rope_base", 2000.0))),
-            rotary=int(cfg.get("rotary", cfg.get("head_dim", 128))),
-            tied_embeddings=bool(head_info.get("shared_embedding", cfg.get("tied_embeddings", False))),
-            recurrent=[False] * total_layers,
-        )
-        model = dict(config=config, tensors=tensors)
+        for tname, info in manifest["tensors"].items():
+            tensors[tname] = dict(kind=info["kind"], shape=list(info["shape"]), nbytes=int(info["bytes"]))
+            sections[tname] = [info["file"]]
+        model = dict(config=dict(cfg), tensors=tensors)
         capacity = fixture["max_positions"]
-        can_tensor = False
-        tile_width = None
-        tape = build_bienenelfe_tape(
+        ir = lower_inkling2_to_stage_ir(
             model,
-            first,
-            last,
+            first=first,
+            last=last,
             context=capacity,
-            fold_rms_norm=True,
+            admission=recipe,
+            sections=sections,
         )
-        v_drafts = 0
-    elif is_moe:
-        from ygaraty.models.qwen import build_qwen3moe_tape
-        config = dict(
-            cfg,
-            family="qwen3moe",
-            hc=1,
-            rope_base=float(cfg.get("rope_theta", cfg.get("rope_base", 10000000.0))),
-            rotary=int(cfg.get("rotary", cfg.get("head_dim", 128))),
-            tied_embeddings=bool(head_info.get("shared_embedding", cfg.get("tied_embeddings", False))),
-            recurrent=[False] * total_layers,
-        )
-        model = dict(config=config, tensors=tensors)
-        capacity = fixture["max_positions"]
-        can_tensor = bool(tensor_prefill and backend in ("metal", "vulkan"))
-        tile_width = projection_tile or (256 if can_tensor else None)
-        tape = build_qwen3moe_tape(
-            model,
-            first,
-            last,
-            context=capacity,
-            fold_rms_norm=True,
-        )
-        v_drafts = 0
+        is_moe = False
+        is_bienenelfe = False
+        config = dict(cfg)
     else:
-        from ..webgpu.memory import qwen_geometry
-        geometry = qwen_geometry(cfg)
-        recurrent_by_idx = {l["index"]: l["type"] == "linear" for l in manifest["layers"]}
-        config = dict(cfg, family="qwen35", hc=1, heads=geometry["heads"],
-                      kv_heads=geometry["kv_heads"], head_dim=256, dh=128,
-                      kh=cfg.get("linear_k_heads", 16), vh=geometry["linear_v"], kernel=4,
-                      tied_embeddings=bool(head_info.get("shared_embedding", cfg.get("tied_embeddings", False))),
-                      recurrent=[recurrent_by_idx.get(i, (i % 4) != 3) for i in range(total_layers)])
-        model = dict(config=config, tensors=tensors)
-        capacity = fixture["max_positions"]
-        can_tensor = bool(tensor_prefill and backend in ("metal", "vulkan"))
-        tile_width = projection_tile
-        if can_tensor and tile_width is None and recipe.get("stages", 1) > 1:
-            max_tok = int(fixture["max_tokens"])
-            tile_width = next((w for w in (32, 64, 128, 256, 512) if w >= max_tok), 512)
-        fuse_decode = bool(
-            (can_tensor or not tensor_prefill)
-            and config["hidden"] >= 1024
-            and config["hidden"] <= 5120
-            and config["hidden"] % 256 == 0
-            and config["intermediate"] % 256 == 0
-        )
-        tape = build_qwen35_tape(
-            model,
-            first,
-            last,
-            context=capacity,
-            fuse_projections=fuse_decode,
-            fold_rms_norm=fuse_decode,
-        )
-        draft_cfg = fixture.get("draft") or {}
-        v_drafts = int(verify_drafts or draft_cfg.get("k", 0))
-    ir = lower_tape_to_stage_ir(tape, model, first=first, last=last, context=capacity,
-                                admission=recipe, tile_attention=True, projection_tile=tile_width,
-                                tensor_prefill=can_tensor, verify_drafts=v_drafts)
+        if first == 0 and manifest.get("embed"):
+            add("token_embd.weight", manifest["embed"]["chunks"])
+        head_info = manifest.get("head") or {}
+        if last == total_layers and head_info:
+            if not head_info.get("shared_embedding"):
+                add("output.weight", head_info["chunks"])
+            add("output_norm.weight", [head_info["norm"]])
+        for layer in manifest["layers"]:
+            grouped_exps = {}
+            for name, info in layer["tensors"].items():
+                if cfg.get("family") in ("qwen3moe", "kolibri1", "bienenelfe1") and name.startswith(("ffn_gate_exps.", "ffn_up_exps.", "ffn_down_exps.")):
+                    parts_tok = name.split(".")
+                    if len(parts_tok) == 3 and parts_tok[1].isdigit() and parts_tok[2] == "weight":
+                        grouped_exps.setdefault(parts_tok[0], []).append((int(parts_tok[1]), info))
+                        continue
+                add(f"blk.{layer['index']}.{name}", [info])
+            for kind_prefix, indexed_parts in grouped_exps.items():
+                ordered = [p for _, p in sorted(indexed_parts, key=lambda x: x[0])]
+                full_name = f"blk.{layer['index']}.{kind_prefix}.weight"
+                add(full_name, ordered)
+                flat_rows, cols = tensors[full_name]["shape"]
+                experts = int(cfg["experts"])
+                tensors[full_name]["shape"] = [experts, flat_rows // experts, cols]
+
+        is_bienenelfe = cfg.get("family") in ("kolibri1", "bienenelfe1")
+        is_moe = cfg.get("family") == "qwen3moe"
+        if is_bienenelfe:
+            from ygaraty.models.bienenelfe_tape import build_bienenelfe_tape
+            config = dict(
+                cfg,
+                family="bienenelfe1",
+                hc=1,
+                rope_base=float(cfg.get("rope_theta", cfg.get("rope_base", 2000.0))),
+                rotary=int(cfg.get("rotary", cfg.get("head_dim", 128))),
+                tied_embeddings=bool(head_info.get("shared_embedding", cfg.get("tied_embeddings", False))),
+                recurrent=[False] * total_layers,
+            )
+            model = dict(config=config, tensors=tensors)
+            capacity = fixture["max_positions"]
+            can_tensor = False
+            tile_width = None
+            tape = build_bienenelfe_tape(
+                model,
+                first,
+                last,
+                context=capacity,
+                fold_rms_norm=True,
+            )
+            v_drafts = 0
+        elif is_moe:
+            from ygaraty.models.qwen import build_qwen3moe_tape
+            config = dict(
+                cfg,
+                family="qwen3moe",
+                hc=1,
+                rope_base=float(cfg.get("rope_theta", cfg.get("rope_base", 10000000.0))),
+                rotary=int(cfg.get("rotary", cfg.get("head_dim", 128))),
+                tied_embeddings=bool(head_info.get("shared_embedding", cfg.get("tied_embeddings", False))),
+                recurrent=[False] * total_layers,
+            )
+            model = dict(config=config, tensors=tensors)
+            capacity = fixture["max_positions"]
+            can_tensor = bool(tensor_prefill and backend in ("metal", "vulkan"))
+            tile_width = projection_tile or (256 if can_tensor else None)
+            tape = build_qwen3moe_tape(
+                model,
+                first,
+                last,
+                context=capacity,
+                fold_rms_norm=True,
+            )
+            v_drafts = 0
+        else:
+            from ..webgpu.memory import qwen_geometry
+            geometry = qwen_geometry(cfg)
+            recurrent_by_idx = {l["index"]: l["type"] == "linear" for l in manifest["layers"]}
+            config = dict(cfg, family="qwen35", hc=1, heads=geometry["heads"],
+                          kv_heads=geometry["kv_heads"], head_dim=256, dh=128,
+                          kh=cfg.get("linear_k_heads", 16), vh=geometry["linear_v"], kernel=4,
+                          tied_embeddings=bool(head_info.get("shared_embedding", cfg.get("tied_embeddings", False))),
+                          recurrent=[recurrent_by_idx.get(i, (i % 4) != 3) for i in range(total_layers)])
+            model = dict(config=config, tensors=tensors)
+            capacity = fixture["max_positions"]
+            can_tensor = bool(tensor_prefill and backend in ("metal", "vulkan"))
+            tile_width = projection_tile
+            if can_tensor and tile_width is None and recipe.get("stages", 1) > 1:
+                max_tok = int(fixture["max_tokens"])
+                tile_width = next((w for w in (32, 64, 128, 256, 512) if w >= max_tok), 512)
+            fuse_decode = bool(
+                (can_tensor or not tensor_prefill)
+                and config["hidden"] >= 1024
+                and config["hidden"] <= 5120
+                and config["hidden"] % 256 == 0
+                and config["intermediate"] % 256 == 0
+            )
+            tape = build_qwen35_tape(
+                model,
+                first,
+                last,
+                context=capacity,
+                fuse_projections=fuse_decode,
+                fold_rms_norm=fuse_decode,
+            )
+            draft_cfg = fixture.get("draft") or {}
+            v_drafts = int(verify_drafts or draft_cfg.get("k", 0))
+        ir = lower_tape_to_stage_ir(tape, model, first=first, last=last, context=capacity,
+                                    admission=recipe, tile_attention=True, projection_tile=tile_width,
+                                    tensor_prefill=can_tensor, verify_drafts=v_drafts)
     if last < total_layers and fixture["max_tokens"] > 1:
         x_buf = ir["buffers"][ir["x"]]
-        x_buf["size"] = max(x_buf["size"], fixture["max_tokens"] * config["hidden"] * 4)
+        wire_hidden = ir.get("hidden", config["hidden"])
+        x_buf["size"] = max(x_buf["size"], fixture["max_tokens"] * wire_hidden * 4)
     if local_gguf is not None:
         import hashlib
         from pathlib import Path
+        from ygaraty.models.bienenelfe_tape import inspect_bienenelfe_gguf
+        from ygaraty.models.inkling2_tape import inspect_inkling2_gguf
         from ygaraty.models.qwen import inspect_qwen3moe_gguf, inspect_qwen35_gguf
 
         gguf_path = Path(local_gguf).expanduser().resolve()
-        inspector = inspect_qwen3moe_gguf if is_moe else inspect_qwen35_gguf
+        if is_inkling2:
+            inspector = inspect_inkling2_gguf
+        elif is_bienenelfe:
+            inspector = inspect_bienenelfe_gguf
+        elif is_moe:
+            inspector = inspect_qwen3moe_gguf
+        else:
+            inspector = inspect_qwen35_gguf
         gguf_tensors = inspector(gguf_path)["tensors"]
         with gguf_path.open("rb") as handle:
             for buffer in ir["buffers"]:
