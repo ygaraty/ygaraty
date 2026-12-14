@@ -186,7 +186,7 @@ def lower_inkling2_to_stage_ir(
     builder.buffer("mix_buf", 4 * hidden * 4)
     builder.buffer("msg_buf", 4 * hidden * 4)
     builder.buffer("ctl_buf", 3 * hidden * 4)
-    builder.buffer("ctl_gate", max(gate_rank, 16) * 4)
+    builder.buffer("ctl_gate", max(3 * gate_rank, 48) * 4)
     builder.buffer("xin_buf", 3 * hidden * 4)
     builder.buffer("q_buf", q_dim * 4)
     builder.buffer("k_raw", kv_dim * 4)
@@ -295,6 +295,19 @@ def lower_inkling2_to_stage_ir(
             push=[hidden, len(slot_list), n_queries, _f32_bits(norm_eps), *padded],
         )
 
+    def _emit_mix_norm(slot_list: list[int], query_tensor: str, norm_tensor: str, dst_buf: str, dst_off: int):
+        if len(slot_list) > 8:
+            raise ValueError(f"ink_mix_norm supports at most 8 slots, got {len(slot_list)}")
+        wq = _weight(f"w_{query_tensor}", query_tensor)
+        wn = _weight(f"w_{norm_tensor}", norm_tensor)
+        padded = slot_list + [0] * (8 - len(slot_list))
+        builder.emit_dispatch(
+            "ink_mix_norm",
+            ["streams", wq, wn, dst_buf],
+            (1, 1, 1),
+            push=[hidden, len(slot_list), dst_off, _f32_bits(eps), *padded],
+        )
+
     def _emit_ctrl(il: int, which: str, x_buf: str, x_off: int, m_off: int, out_buf: str, out_off: int):
         base = f"blk.{il}.loop_{which}_ctrl_"
         wd = _weight(f"w_{base}down", base + "down.weight")
@@ -305,6 +318,22 @@ def lower_inkling2_to_stage_ir(
         builder.emit_dispatch("ink_ctrl_mix", [x_buf, "msg_buf", wg, wf, "ctl_gate", out_buf],
                               (_ceildiv(hidden, 128), 1, 1), push=push)
 
+    def _emit_ctrl3(il: int, x_buf: str, x_offs: list[int], out_buf: str):
+        wds, wgs, wfs = [], [], []
+        for which in ("q", "k", "v"):
+            base = f"blk.{il}.loop_{which}_ctrl_"
+            wds.append(_weight(f"w_{base}down", base + "down.weight"))
+            wgs.append(_weight(f"w_{base}gain", base + "gain.weight"))
+            wfs.append(_weight(f"w_{base}forget", base + "forget.weight"))
+        push = [hidden, gate_rank, x_offs[0], x_offs[1], x_offs[2], _f32_bits(norm_eps), 0, 0]
+        builder.emit_dispatch("ink_ctrl_down3", [x_buf, "msg_buf", *wds, "ctl_gate"], (gate_rank, 3, 1), push=push)
+        builder.emit_dispatch(
+            "ink_ctrl_mix3",
+            [x_buf, "msg_buf", wgs[0], wfs[0], wgs[1], wfs[1], wgs[2], wfs[2], "ctl_gate", out_buf],
+            (_ceildiv(hidden, 128), 3, 1),
+            push=push,
+        )
+
     def _emit_norm(src_buf: str, src_off: int, weight_tensor: str, dst_buf: str, dst_off: int):
         wn = _weight(f"w_{weight_tensor}", weight_tensor)
         builder.emit_dispatch(
@@ -314,17 +343,40 @@ def lower_inkling2_to_stage_ir(
             push=[hidden, src_off, dst_off, _f32_bits(eps)],
         )
 
-    def _emit_conv(visit: int, tag: str, x_buf: str, w_tensor: str, dyn_buf: str,
-                   has_dyn: bool, channels: int, out_buf: str):
+    def _emit_norm3(src_buf: str, src_offs: list[int], w_tensors: list[str], dst_buf: str):
+        wns = [_weight(f"w_{t}", t) for t in w_tensors]
+        builder.emit_dispatch(
+            "ink_rms_norm3",
+            [src_buf, *wns, dst_buf],
+            (3, 1, 1),
+            push=[hidden, src_offs[0], src_offs[1], src_offs[2], _f32_bits(eps), 0, 0, 0],
+        )
+
+    def _emit_kv_conv(visit: int, wk_tensor: str, wv_tensor: str, has_dyn: bool):
+        hist_name = f"conv_hist_{visit}_kv"
+        builder.buffer(hist_name, 2 * max(conv_k - 1, 1) * kv_dim * 4)
+        builder.mark_reset(hist_name)
+        wk = _weight(f"w_{wk_tensor}", wk_tensor)
+        wv = _weight(f"w_{wv_tensor}", wv_tensor)
+        dk = "dyn_k" if has_dyn else "dummy_f32"
+        dv = "dyn_v" if has_dyn else "dummy_f32"
+        builder.emit_dispatch(
+            "ink_kv_conv_step",
+            ["k_raw", "v_raw", wk, wv, dk, dv, hist_name, "k_buf", "v_buf"],
+            (_ceildiv(kv_dim, 128), 2, 1),
+            push=[kv_dim, conv_k, kv_heads if has_dyn else 1, 1 if has_dyn else 0, 0, 0, 0, 0],
+        )
+
+    def _emit_post_conv_stream(visit: int, tag: str, x_buf: str, w_tensor: str, dst_slot: int, src_slot: int, mode: int):
         hist_name = f"conv_hist_{visit}_{tag}"
-        builder.buffer(hist_name, max(conv_k - 1, 1) * channels * 4)
+        builder.buffer(hist_name, max(conv_k - 1, 1) * hidden * 4)
         builder.mark_reset(hist_name)
         wc = _weight(f"w_{w_tensor}", w_tensor)
         builder.emit_dispatch(
-            "ink_conv_step",
-            [x_buf, wc, dyn_buf, hist_name, out_buf],
-            (_ceildiv(channels, 128), 1, 1),
-            push=[channels, conv_k, kv_heads if has_dyn else 1, 1 if has_dyn else 0, 0, 0, 0, 0],
+            "ink_post_conv_stream",
+            [x_buf, wc, hist_name, "streams"],
+            (_ceildiv(hidden, 128), 1, 1),
+            push=[hidden, conv_k, dst_slot, src_slot, mode, 0, 0, 0],
         )
 
     def _emit_stream_op(dst_slot: int, src_slot: int, mode: int, rhs_buf: str = "dummy_f32"):
@@ -383,32 +435,38 @@ def lower_inkling2_to_stage_ir(
         pref = f"blk.{il}."
         inp = cur
 
-        # 1. Attention residual mix
+        # 1-3. Attention residual mix + optional loop controllers + pre-attention RMSNorm
         has_attn_res = (pref + "attn_res_query.weight") in tensors
-        if has_attn_res:
-            q_cnt = 1 if is_sliding else 3
-            _emit_mix([*blocks, cur], pref + "attn_res_query.weight", q_cnt, "mix_buf")
-            src_buf = "mix_buf"
-            src_offs = [0, 0, 0] if is_sliding else [0, hidden, 2 * hidden]
+        if has_attn_res and is_sliding and not has_msg:
+            _emit_mix_norm([*blocks, cur], pref + "attn_res_query.weight", pref + "attn_norm.weight", "xin_buf", 0)
+            off_q = off_k = off_v = 0
         else:
-            src_buf = "streams"
-            src_offs = [cur * hidden] * 3
+            if has_attn_res:
+                q_cnt = 1 if is_sliding else 3
+                _emit_mix([*blocks, cur], pref + "attn_res_query.weight", q_cnt, "mix_buf")
+                src_buf = "mix_buf"
+                src_offs = [0, 0, 0] if is_sliding else [0, hidden, 2 * hidden]
+            else:
+                src_buf = "streams"
+                src_offs = [cur * hidden] * 3
 
-        # 2. Optional loop controllers (p > 0)
-        if has_msg:
-            for j, which in enumerate(("q", "k", "v")):
-                _emit_ctrl(il, which, src_buf, src_offs[j], j * hidden, "ctl_buf", j * hidden)
-            src_buf = "ctl_buf"
-            src_offs = [0, hidden, 2 * hidden]
+            if has_msg:
+                _emit_ctrl3(il, src_buf, src_offs, "ctl_buf")
+                src_buf = "ctl_buf"
+                src_offs = [0, hidden, 2 * hidden]
 
-        # 3. Pre-attention RMSNorm
-        distinct = 1 if (is_sliding and not has_msg) else 3
-        for j in range(distinct):
-            norm_t = pref + ("attn_norm.weight" if is_sliding else f"attn_{'qkv'[j]}_inp_norm.weight")
-            _emit_norm(src_buf, src_offs[j], norm_t, "xin_buf", j * hidden)
-        off_q = 0
-        off_k = 0 if distinct == 1 else hidden
-        off_v = 0 if distinct == 1 else 2 * hidden
+            distinct = 1 if (is_sliding and not has_msg) else 3
+            if distinct == 1:
+                _emit_norm(src_buf, src_offs[0], pref + "attn_norm.weight", "xin_buf", 0)
+            else:
+                norm_ts = [
+                    pref + ("attn_norm.weight" if is_sliding else f"attn_{'qkv'[j]}_inp_norm.weight")
+                    for j in range(3)
+                ]
+                _emit_norm3(src_buf, src_offs, norm_ts, "xin_buf")
+            off_q = 0
+            off_k = 0 if distinct == 1 else hidden
+            off_v = 0 if distinct == 1 else 2 * hidden
 
         # 4. Q, K, V, R, Sinks, Gate projections (+ dynamic conv taps on full layers)
         _proj3_or_gemv(
@@ -427,11 +485,8 @@ def lower_inkling2_to_stage_ir(
             _dense_gemv(pref + "attn_k_conv_proj.weight", "xin_buf", off_k, "dyn_k")
             _dense_gemv(pref + "attn_v_conv_proj.weight", "xin_buf", off_v, "dyn_v")
 
-        # 5. Causal 4-tap depthwise conv on K and V
-        _emit_conv(v, "k", "k_raw", pref + "attn_k_conv.weight", "dyn_k" if not is_sliding else "dummy_f32",
-                   not is_sliding, kv_dim, "k_buf")
-        _emit_conv(v, "v", "v_raw", pref + "attn_v_conv.weight", "dyn_v" if not is_sliding else "dummy_f32",
-                   not is_sliding, kv_dim, "v_buf")
+        # 5. Fused causal 4-tap depthwise conv on K and V
+        _emit_kv_conv(v, pref + "attn_k_conv.weight", pref + "attn_v_conv.weight", not is_sliding)
 
         # 6. Q/K/R L2 clip + log_scale + V RMSNorm + FP16 KV write
         kv_name = f"kv_f16_v{v}"
@@ -469,35 +524,28 @@ def lower_inkling2_to_stage_ir(
         )
         builder.emit_dispatch(
             "ink_attention_merge",
-            ["attn_partials", "attn_o"],
+            ["attn_partials", "gate_buf", "attn_o"],
             (heads, 1, 1),
             push=attn_push,
             push_patches=[(3, "position")],
         )
-        builder.emit_dispatch(
-            "ink_gate_mul",
-            ["attn_o", "gate_buf"],
-            (_ceildiv(q_dim, 128), 1, 1),
-            push=[q_dim, 0, 0, 0],
-        )
 
-        # 8. Attention output projection + post-conv + block stream update
+        # 8. Attention output projection + fused post-conv & block stream update
         _dense_gemv(pref + "attn_output.weight", "attn_o", 0, "a_raw")
-        _emit_conv(v, "a", "a_raw", pref + "attn_post_conv.weight", "dummy_f32", False, hidden, "a_out")
         if il % res_block == 0:
             blocks.append(inp)
             cur = _alloc_slot()
-            _emit_stream_op(cur, 0, 0, "a_out")
+            _emit_post_conv_stream(v, "a", "a_raw", pref + "attn_post_conv.weight", cur, 0, 0)
         else:
-            _emit_stream_op(cur, inp, 2, "a_out")
+            _emit_post_conv_stream(v, "a", "a_raw", pref + "attn_post_conv.weight", cur, inp, 2)
 
         # 9. FFN residual mix + optional loop controller + RMSNorm
-        _emit_mix([*blocks, cur], pref + "ffn_res_query.weight", 1, "mix_buf")
         if has_msg:
+            _emit_mix([*blocks, cur], pref + "ffn_res_query.weight", 1, "mix_buf")
             _emit_ctrl(il, "ffn", "mix_buf", 0, 3 * hidden, "ctl_buf", 0)
             _emit_norm("ctl_buf", 0, pref + "ffn_norm.weight", "ffn_in", 0)
         else:
-            _emit_norm("mix_buf", 0, pref + "ffn_norm.weight", "ffn_in", 0)
+            _emit_mix_norm([*blocks, cur], pref + "ffn_res_query.weight", pref + "ffn_norm.weight", "ffn_in", 0)
 
         # 10. Sparse MoE: router + gate/up SiTU + down + post-conv + residual add
         w_router = _weight(f"w_{pref}ffn_gate_inp", pref + "ffn_gate_inp.weight")
@@ -540,8 +588,7 @@ def lower_inkling2_to_stage_ir(
                 dn_exp, 0, 0, 0,
             ],
         )
-        _emit_conv(v, "f", "mlp_raw", pref + "ffn_post_conv.weight", "dummy_f32", False, hidden, "mlp_out")
-        _emit_stream_op(cur, cur, 2, "mlp_out")
+        _emit_post_conv_stream(v, "f", "mlp_raw", pref + "ffn_post_conv.weight", cur, cur, 2)
 
     # Execute visits in [first, last)
     # Prelude layers [first, min(last, loop_start))
@@ -576,8 +623,7 @@ def lower_inkling2_to_stage_ir(
         builder.data["prefillSingle"] = copy.deepcopy(decode_program)
 
     if last == num_layers:
-        _emit_mix([*blocks, cur], "output_res_query.weight", 1, "mix_buf")
-        _emit_norm("mix_buf", 0, "output_norm.weight", "h_final", 0)
+        _emit_mix_norm([*blocks, cur], "output_res_query.weight", "output_norm.weight", "h_final", 0)
         _dense_gemv("output.weight", "h_final", 0, "logits")
         builder.emit_dispatch(
             "ink_softcap",

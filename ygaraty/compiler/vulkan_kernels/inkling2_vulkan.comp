@@ -50,8 +50,9 @@ float sum32(float x, uint tid) {
 #endif
 
 #if defined(SHADER_ink_embed_q8_0) || defined(SHADER_ink_mix) || \
-    defined(SHADER_ink_ctrl_down) || defined(SHADER_ink_rms_norm) || \
-    defined(SHADER_ink_qkv_prep)
+    defined(SHADER_ink_mix_norm) || defined(SHADER_ink_ctrl_down) || \
+    defined(SHADER_ink_ctrl_down3) || defined(SHADER_ink_rms_norm) || \
+    defined(SHADER_ink_rms_norm3) || defined(SHADER_ink_qkv_prep)
 shared float s_wg_sums[32];
 float wg_sum(float x) {
     float part = subgroupAdd(x);
@@ -290,6 +291,212 @@ void main() {
 }
 #endif
 
+#ifdef SHADER_ink_rms_norm3
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer SrcBuf { float src[]; };
+layout(set = 0, binding = 1, std430) readonly buffer W0Buf { float w0[]; };
+layout(set = 0, binding = 2, std430) readonly buffer W1Buf { float w1[]; };
+layout(set = 0, binding = 3, std430) readonly buffer W2Buf { float w2[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer DstBuf { float dst[]; };
+layout(push_constant) uniform Push {
+    uint hidden;
+    uint srcOff0;
+    uint srcOff1;
+    uint srcOff2;
+    float eps;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} p;
+
+void main() {
+    uint tg = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint soff = (tg == 0u) ? p.srcOff0 : ((tg == 1u) ? p.srcOff1 : p.srcOff2);
+    uint doff = tg * p.hidden;
+    float sq = 0.0;
+    for (uint i = tid; i < p.hidden; i += 128u) {
+        float v = src[soff + i];
+        sq += v * v;
+    }
+    float inv = inversesqrt(wg_sum(sq) / float(p.hidden) + p.eps);
+    for (uint i = tid; i < p.hidden; i += 128u) {
+        float wi = (tg == 0u) ? w0[i] : ((tg == 1u) ? w1[i] : w2[i]);
+        dst[doff + i] = src[soff + i] * inv * wi;
+    }
+}
+#endif
+
+#ifdef SHADER_ink_mix_norm
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer StreamsBuf { float streams[]; };
+layout(set = 0, binding = 1, std430) readonly buffer QueryBuf { float query[]; };
+layout(set = 0, binding = 2, std430) readonly buffer NormBuf { float w_norm[]; };
+layout(set = 0, binding = 3, std430) buffer DstBuf { float dst[]; };
+layout(push_constant) uniform Push {
+    uint hidden;
+    uint nSlots;
+    uint dstOff;
+    float eps;
+    uvec4 slots0;
+    uvec4 slots1;
+} p;
+
+uint get_slot(uint idx) {
+    return (idx < 4u) ? p.slots0[idx] : p.slots1[idx - 4u];
+}
+
+shared float sh_inv_rms[8];
+shared float sh_weights[8];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float inv_sqrt_h = inversesqrt(float(p.hidden));
+    for (uint s = 0u; s < p.nSlots; ++s) {
+        uint base = get_slot(s) * p.hidden;
+        float sq = 0.0;
+        for (uint i = tid; i < p.hidden; i += 128u) {
+            float v = streams[base + i];
+            sq += v * v;
+        }
+        float inv = inversesqrt(wg_sum(sq) / float(p.hidden) + 1e-6);
+        if (tid == 0u) sh_inv_rms[s] = inv;
+    }
+    barrier();
+
+    float max_s = -3.402823e38;
+    float sc[8];
+    for (uint s = 0u; s < p.nSlots; ++s) {
+        uint base = get_slot(s) * p.hidden;
+        float acc = 0.0;
+        for (uint i = tid; i < p.hidden; i += 128u) {
+            acc += streams[base + i] * query[i];
+        }
+        float val = wg_sum(acc) * sh_inv_rms[s] * inv_sqrt_h;
+        sc[s] = val;
+        if (val > max_s) max_s = val;
+    }
+    if (tid == 0u) {
+        float den = 0.0;
+        for (uint s = 0u; s < p.nSlots; ++s) {
+            float e = exp(sc[s] - max_s);
+            sh_weights[s] = e;
+            den += e;
+        }
+        for (uint s = 0u; s < p.nSlots; ++s) {
+            sh_weights[s] /= den;
+        }
+    }
+    barrier();
+
+    float sq_o = 0.0;
+    for (uint i = tid; i < p.hidden; i += 128u) {
+        float acc = 0.0;
+        for (uint s = 0u; s < p.nSlots; ++s) {
+            acc += sh_weights[s] * (streams[get_slot(s) * p.hidden + i] * sh_inv_rms[s]);
+        }
+        dst[p.dstOff + i] = acc;
+        sq_o += acc * acc;
+    }
+    float inv_o = inversesqrt(wg_sum(sq_o) / float(p.hidden) + p.eps);
+    for (uint i = tid; i < p.hidden; i += 128u) {
+        dst[p.dstOff + i] = dst[p.dstOff + i] * inv_o * w_norm[i];
+    }
+}
+#endif
+
+#ifdef SHADER_ink_ctrl_down3
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer XBuf { float x_buf[]; };
+layout(set = 0, binding = 1, std430) readonly buffer MBuf { float m_buf[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Wd0Buf { float wd0[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Wd1Buf { float wd1[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Wd2Buf { float wd2[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer GOutBuf { float g_out[]; };
+layout(push_constant) uniform Push {
+    uint hidden;
+    uint gateRank;
+    uint xOff0;
+    uint xOff1;
+    uint xOff2;
+    float eps;
+    uint pad0;
+    uint pad1;
+} p;
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint j = gl_WorkGroupID.y;
+    if (r >= p.gateRank || j >= 3u) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint xOff = (j == 0u) ? p.xOff0 : ((j == 1u) ? p.xOff1 : p.xOff2);
+    uint mOff = j * p.hidden;
+    uint wd_base = r * (2u * p.hidden);
+    float sq_x = 0.0, sq_m = 0.0;
+    for (uint i = tid; i < p.hidden; i += 128u) {
+        float vx = x_buf[xOff + i];
+        float vm = m_buf[mOff + i];
+        sq_x += vx * vx;
+        sq_m += vm * vm;
+    }
+    float inv_x = inversesqrt(wg_sum(sq_x) / float(p.hidden) + p.eps);
+    float inv_m = inversesqrt(wg_sum(sq_m) / float(p.hidden) + p.eps);
+    float acc = 0.0;
+    for (uint i = tid; i < p.hidden; i += 128u) {
+        float wx = (j == 0u) ? wd0[wd_base + i] : ((j == 1u) ? wd1[wd_base + i] : wd2[wd_base + i]);
+        float wm = (j == 0u) ? wd0[wd_base + p.hidden + i] : ((j == 1u) ? wd1[wd_base + p.hidden + i] : wd2[wd_base + p.hidden + i]);
+        acc += (x_buf[xOff + i] * inv_x) * wx + (m_buf[mOff + i] * inv_m) * wm;
+    }
+    float tot = wg_sum(acc);
+    if (tid == 0u) g_out[j * p.gateRank + r] = tot;
+}
+#endif
+
+#ifdef SHADER_ink_ctrl_mix3
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer XBuf { float x_buf[]; };
+layout(set = 0, binding = 1, std430) readonly buffer MBuf { float m_buf[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Wg0Buf { float wg0[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Wf0Buf { float wf0[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Wg1Buf { float wg1[]; };
+layout(set = 0, binding = 5, std430) readonly buffer Wf1Buf { float wf1[]; };
+layout(set = 0, binding = 6, std430) readonly buffer Wg2Buf { float wg2[]; };
+layout(set = 0, binding = 7, std430) readonly buffer Wf2Buf { float wf2[]; };
+layout(set = 0, binding = 8, std430) readonly buffer GInBuf { float g_in[]; };
+layout(set = 0, binding = 9, std430) writeonly buffer OutBuf { float out_buf[]; };
+layout(push_constant) uniform Push {
+    uint hidden;
+    uint gateRank;
+    uint xOff0;
+    uint xOff1;
+    uint xOff2;
+    float eps;
+    uint pad0;
+    uint pad1;
+} p;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint j = gl_GlobalInvocationID.y;
+    if (idx >= p.hidden || j >= 3u) return;
+    uint xOff = (j == 0u) ? p.xOff0 : ((j == 1u) ? p.xOff1 : p.xOff2);
+    uint mOff = j * p.hidden;
+    uint base = idx * p.gateRank;
+    uint gbase = j * p.gateRank;
+    float sg = 0.0, sf = 0.0;
+    for (uint r = 0u; r < p.gateRank; ++r) {
+        float gv = g_in[gbase + r];
+        float wg = (j == 0u) ? wg0[base + r] : ((j == 1u) ? wg1[base + r] : wg2[base + r]);
+        float wf = (j == 0u) ? wf0[base + r] : ((j == 1u) ? wf1[base + r] : wf2[base + r]);
+        sg += wg * gv;
+        sf += wf * gv;
+    }
+    float vx = x_buf[xOff + idx];
+    float vm = m_buf[mOff + idx];
+    out_buf[j * p.hidden + idx] = vx - tanh(sf) * vx + tanh(sg) * vm;
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // 5. Causal Depthwise Conv Step
 // ---------------------------------------------------------------------------
@@ -335,6 +542,107 @@ void main() {
     }
     if (K > 1u) {
         hist[(K - 2u) * C + c] = cur;
+    }
+}
+#endif
+
+#ifdef SHADER_ink_kv_conv_step
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer KRawBuf { float k_raw[]; };
+layout(set = 0, binding = 1, std430) readonly buffer VRawBuf { float v_raw[]; };
+layout(set = 0, binding = 2, std430) readonly buffer WkBuf { float wk[]; };
+layout(set = 0, binding = 3, std430) readonly buffer WvBuf { float wv[]; };
+layout(set = 0, binding = 4, std430) readonly buffer DynKBuf { float dyn_k[]; };
+layout(set = 0, binding = 5, std430) readonly buffer DynVBuf { float dyn_v[]; };
+layout(set = 0, binding = 6, std430) buffer HistKvBuf { float hist_kv[]; };
+layout(set = 0, binding = 7, std430) writeonly buffer KOutBuf { float k_buf[]; };
+layout(set = 0, binding = 8, std430) writeonly buffer VOutBuf { float v_buf[]; };
+layout(push_constant) uniform Push {
+    uint channels;
+    uint K;
+    uint heads;
+    uint hasDyn;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    uint pad3;
+} p;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    uint is_v = gl_GlobalInvocationID.y;
+    if (c >= p.channels || is_v >= 2u) return;
+    uint K = p.K;
+    uint C = p.channels;
+    uint hoff = is_v * max(K - 1u, 1u) * C;
+    float cur = (is_v == 0u) ? k_raw[c] : v_raw[c];
+    float wlast = (is_v == 0u) ? wk[c * K + (K - 1u)] : wv[c * K + (K - 1u)];
+    float acc = cur * wlast;
+    for (uint k = 0u; k + 1u < K; ++k) {
+        float wk_v = (is_v == 0u) ? wk[c * K + k] : wv[c * K + k];
+        acc += hist_kv[hoff + k * C + c] * wk_v;
+    }
+    if (p.hasDyn != 0u) {
+        uint head = c / (C / p.heads);
+        float d0 = (is_v == 0u) ? dyn_k[head * K] : dyn_v[head * K];
+        acc += cur * d0;
+        for (uint lag = 1u; lag < K; ++lag) {
+            float dl = (is_v == 0u) ? dyn_k[head * K + lag] : dyn_v[head * K + lag];
+            acc += hist_kv[hoff + (K - 1u - lag) * C + c] * dl;
+        }
+    }
+    float scale = inversesqrt(float((p.hasDyn != 0u ? 2u : 1u) * K + 1u));
+    float val = (cur + acc) * scale;
+    if (is_v == 0u) k_buf[c] = val;
+    else v_buf[c] = val;
+    for (uint k = 0u; k + 2u < K; ++k) {
+        hist_kv[hoff + k * C + c] = hist_kv[hoff + (k + 1u) * C + c];
+    }
+    if (K > 1u) {
+        hist_kv[hoff + (K - 2u) * C + c] = cur;
+    }
+}
+#endif
+
+#ifdef SHADER_ink_post_conv_stream
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer XBuf { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer WBuf { float w[]; };
+layout(set = 0, binding = 2, std430) buffer HistBuf { float hist[]; };
+layout(set = 0, binding = 3, std430) buffer StreamsBuf { float streams[]; };
+layout(push_constant) uniform Push {
+    uint channels;
+    uint K;
+    uint dstSlot;
+    uint srcSlot;
+    uint mode;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} p;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= p.channels) return;
+    uint K = p.K;
+    uint C = p.channels;
+    float cur = x[c];
+    float acc = cur * w[c * K + (K - 1u)];
+    for (uint k = 0u; k + 1u < K; ++k) {
+        acc += hist[k * C + c] * w[c * K + k];
+    }
+    float val = (cur + acc) * inversesqrt(float(K + 1u));
+    for (uint k = 0u; k + 2u < K; ++k) {
+        hist[k * C + c] = hist[(k + 1u) * C + c];
+    }
+    if (K > 1u) {
+        hist[(K - 2u) * C + c] = cur;
+    }
+    uint dst = p.dstSlot * C + c;
+    if (p.mode == 0u) {
+        streams[dst] = val;
+    } else {
+        streams[dst] = streams[p.srcSlot * C + c] + val;
     }
 }
 #endif
@@ -521,7 +829,8 @@ void main() {
 #ifdef SHADER_ink_attention_merge
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) readonly buffer PartialBuf { float partial_in[]; };
-layout(set = 0, binding = 1, std430) writeonly buffer OutBuf { float out_h[]; };
+layout(set = 0, binding = 1, std430) readonly buffer GateBuf { float gate_buf[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer OutBuf { float out_h[]; };
 layout(push_constant) uniform Push {
     uint heads;
     uint kvHeads;
@@ -551,7 +860,8 @@ void main() {
         high = next;
         row_off += p.dim + 4u;
     }
-    out_h[head * p.dim + j] = acc / den;
+    uint oidx = head * p.dim + j;
+    out_h[oidx] = (acc / den) / (1.0 + exp(-gate_buf[oidx]));
 }
 #endif
 
@@ -1022,16 +1332,10 @@ DEF_READERS(p2, W2)
         for (uint k = lane >> 3u; k < kb; k += 4u) { \
             vec4 v = x4[xb4 + 8u * k + lane8]; \
             uint boff = k * 34u; \
-            float d0 = PFX##_f16(w0 + boff); \
             int pk0 = int(PFX##_u32(w0 + boff + 2u + 4u * lane8)); \
-            vec4 q0 = vec4(bitfieldExtract(pk0, 0, 8), bitfieldExtract(pk0, 8, 8), \
-                           bitfieldExtract(pk0, 16, 8), bitfieldExtract(pk0, 24, 8)); \
-            acc0 += d0 * dot(q0, v); \
-            float d1 = PFX##_f16(w1 + boff); \
+            acc0 += PFX##_f16(w0 + boff) * dot(vec4(bitfieldExtract(pk0, 0, 8), bitfieldExtract(pk0, 8, 8), bitfieldExtract(pk0, 16, 8), bitfieldExtract(pk0, 24, 8)), v); \
             int pk1 = int(PFX##_u32(w1 + boff + 2u + 4u * lane8)); \
-            vec4 q1 = vec4(bitfieldExtract(pk1, 0, 8), bitfieldExtract(pk1, 8, 8), \
-                           bitfieldExtract(pk1, 16, 8), bitfieldExtract(pk1, 24, 8)); \
-            acc1 += d1 * dot(q1, v); \
+            acc1 += PFX##_f16(w1 + boff) * dot(vec4(bitfieldExtract(pk1, 0, 8), bitfieldExtract(pk1, 8, 8), bitfieldExtract(pk1, 16, 8), bitfieldExtract(pk1, 24, 8)), v); \
         } \
         acc0 = sum32(acc0, tid); \
         acc1 = sum32(acc1, tid); \

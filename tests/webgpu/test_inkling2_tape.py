@@ -138,15 +138,19 @@ class Inkling2NativeTapeTests(unittest.TestCase):
         for expected in (
             "ink_embed_q8_0",
             "ink_mix",
+            "ink_mix_norm",
             "ink_ctrl_down",
             "ink_ctrl_mix",
+            "ink_ctrl_down3",
+            "ink_ctrl_mix3",
             "ink_rms_norm",
-            "ink_conv_step",
+            "ink_rms_norm3",
+            "ink_kv_conv_step",
+            "ink_post_conv_stream",
             "ink_qkv_prep",
             "ink_rel_table",
             "ink_attention_tile",
             "ink_attention_merge",
-            "ink_gate_mul",
             "ink_router_topk",
             "ink_fgu_iq4nl",
             "ink_fgu_q8_0",
@@ -166,7 +170,7 @@ class Inkling2NativeTapeTests(unittest.TestCase):
             len(portable["prefillSingle"][0]["commands"]),
             len(portable["programs"][0][0]["commands"]),
         )
-        self.assertEqual(len(portable["recurrentStates"]), 48 * 4)
+        self.assertEqual(len(portable["recurrentStates"]), 48 * 3)
 
     def test_two_worker_split_0_18_24(self):
         manifest = _synthetic_inkling2_manifest(layers=24)
