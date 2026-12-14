@@ -161,6 +161,7 @@ class Inkling2NativeTapeTests(unittest.TestCase):
             "ink_dense_gemv_q8_0",
             "ink_proj3_q8_0",
             "ink_gemm_q8_0",
+            "ink_gemm_q8_0_t32",
             "ink_attn_b",
             "ink_fgu_iq4nl_b",
             "ink_down_iq4nl_b",
@@ -173,7 +174,7 @@ class Inkling2NativeTapeTests(unittest.TestCase):
         self.assertIn("prefillSingle", portable)
         self.assertIn("prefillFour", portable)
         self.assertIn("prefillTiles", portable)
-        self.assertEqual(sorted(portable["prefillTiles"].keys()), ["16", "64"])
+        self.assertEqual(sorted(portable["prefillTiles"].keys()), ["128", "16", "64"])
         self.assertLess(
             len(portable["prefillSingle"][0]["commands"]),
             len(portable["programs"][0][0]["commands"]),

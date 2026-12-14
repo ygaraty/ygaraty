@@ -383,6 +383,7 @@ for entry, threads, bindings, push in (
     ("ink_rms_norm_b", 128, 3, 16),
     ("ink_rms_norm3_b", 128, 5, 32),
     ("ink_gemm_q8_0", 128, 3, 32),
+    ("ink_gemm_q8_0_t32", 128, 3, 32),
     ("ink_kv_conv_b", 128, 9, 32),
     ("ink_post_conv_stream_b", 128, 4, 32),
     ("ink_moe_reduce_conv_stream_b", 128, 4, 32),

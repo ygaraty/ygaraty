@@ -1105,42 +1105,39 @@ void main() {
     uint row0 = gl_WorkGroupID.x * 8u + sg * 2u;
     if (row0 >= p.hidden) return;
     bool has_r1 = (row0 + 1u) < p.hidden;
+    uint slot = gl_WorkGroupID.y;
+    uint e = top_ids[slot];
+    float w = top_weights[slot];
     uint kb = p.expertFfn >> 5u;
     uint mstride4 = p.expertFfn >> 2u;
-    float tot0 = 0.0, tot1 = 0.0;
-    for (uint slot = 0u; slot < p.topK; ++slot) {
-        uint e = top_ids[slot];
-        float w = top_weights[slot];
-        uint d0 = e * p.expBytes + row0 * p.rowBytes;
-        uint d1 = has_r1 ? (d0 + p.rowBytes) : d0;
-        uint mbase4 = slot * mstride4;
-        float acc0 = 0.0, acc1 = 0.0;
+    uint d0 = e * p.expBytes + row0 * p.rowBytes;
+    uint d1 = has_r1 ? (d0 + p.rowBytes) : d0;
+    uint mbase4 = slot * mstride4;
+    float acc0 = 0.0, acc1 = 0.0;
 #if defined(SHADER_ink_down_iq4nl)
-        uint lane4 = lane & 3u;
-        for (uint k = lane >> 2u; k < kb; k += 8u) {
-            vec4 v0 = mid4[mbase4 + 8u * k + lane4];
-            vec4 v1 = mid4[mbase4 + 8u * k + 4u + lane4];
-            uint boff = k * 18u;
-            acc0 += iq4nl_dot4(d0 + boff, lane4, v0, v1);
-            acc1 += iq4nl_dot4(d1 + boff, lane4, v0, v1);
-        }
-#else
-        uint lane8 = lane & 7u;
-        for (uint k = lane >> 3u; k < kb; k += 4u) {
-            vec4 v = mid4[mbase4 + 8u * k + lane8];
-            uint boff = k * 34u;
-            acc0 += q8_0_dot4(d0 + boff, lane8, v);
-            acc1 += q8_0_dot4(d1 + boff, lane8, v);
-        }
-#endif
-        tot0 += w * acc0;
-        tot1 += w * acc1;
+    uint lane4 = lane & 3u;
+    for (uint k = lane >> 2u; k < kb; k += 8u) {
+        vec4 v0 = mid4[mbase4 + 8u * k + lane4];
+        vec4 v1 = mid4[mbase4 + 8u * k + 4u + lane4];
+        uint boff = k * 18u;
+        acc0 += iq4nl_dot4(d0 + boff, lane4, v0, v1);
+        acc1 += iq4nl_dot4(d1 + boff, lane4, v0, v1);
     }
-    tot0 = sum32(tot0, tid);
-    tot1 = sum32(tot1, tid);
+#else
+    uint lane8 = lane & 7u;
+    for (uint k = lane >> 3u; k < kb; k += 4u) {
+        vec4 v = mid4[mbase4 + 8u * k + lane8];
+        uint boff = k * 34u;
+        acc0 += q8_0_dot4(d0 + boff, lane8, v);
+        acc1 += q8_0_dot4(d1 + boff, lane8, v);
+    }
+#endif
+    acc0 = sum32(acc0, tid);
+    acc1 = sum32(acc1, tid);
     if (lane == 0u) {
-        out_buf[row0] = tot0;
-        if (has_r1) out_buf[row0 + 1u] = tot1;
+        uint ob = slot * p.hidden + row0;
+        out_buf[ob] = w * acc0;
+        if (has_r1) out_buf[ob + 1u] = w * acc1;
     }
 }
 #endif

@@ -759,19 +759,19 @@ struct InkMoeParams {
 };
 
 static inline float iq4nl_dot4(device const uchar *b, uint lane4, float4 v0, float4 v1) {
-    float d = float(*reinterpret_cast<device const half *>(b));
+    half d = *reinterpret_cast<device const half *>(b);
     uchar4 pk = *reinterpret_cast<device const packed_uchar4 *>(b + 2u + 4u * lane4);
-    float4 q0 = float4(KVALUES_IQ4NL[pk.x & 15u], KVALUES_IQ4NL[pk.y & 15u],
-                       KVALUES_IQ4NL[pk.z & 15u], KVALUES_IQ4NL[pk.w & 15u]);
-    float4 q1 = float4(KVALUES_IQ4NL[pk.x >> 4u], KVALUES_IQ4NL[pk.y >> 4u],
-                       KVALUES_IQ4NL[pk.z >> 4u], KVALUES_IQ4NL[pk.w >> 4u]);
-    return d * (dot(q0, v0) + dot(q1, v1));
+    half4 q0 = half4(KVALUES_IQ4NL[pk.x & 15u], KVALUES_IQ4NL[pk.y & 15u],
+                     KVALUES_IQ4NL[pk.z & 15u], KVALUES_IQ4NL[pk.w & 15u]);
+    half4 q1 = half4(KVALUES_IQ4NL[pk.x >> 4u], KVALUES_IQ4NL[pk.y >> 4u],
+                     KVALUES_IQ4NL[pk.z >> 4u], KVALUES_IQ4NL[pk.w >> 4u]);
+    return float(d) * (dot(float4(q0), v0) + dot(float4(q1), v1));
 }
 
 static inline float q8_0_dot4(device const uchar *b, uint lane8, float4 v) {
-    float d = float(*reinterpret_cast<device const half *>(b));
+    half d = *reinterpret_cast<device const half *>(b);
     char4 q = *reinterpret_cast<device const packed_char4 *>(b + 2u + 4u * lane8);
-    return d * dot(float4(q), v);
+    return float(d) * dot(float4(q), v);
 }
 
 kernel void ink_fgu_iq4nl(device const uchar *Wgu [[buffer(0)]],
@@ -869,39 +869,36 @@ kernel void ink_down_iq4nl(device const uchar *Wd [[buffer(0)]],
                            device const float *mid [[buffer(1)]],
                            device const uint *top_ids [[buffer(2)]],
                            device const float *top_weights [[buffer(3)]],
-                           device float *out [[buffer(4)]],
+                           device float *moe_down [[buffer(4)]],
                            constant InkMoeParams &p [[buffer(5)]],
-                           uint tg [[threadgroup_position_in_grid]],
+                           uint2 tg [[threadgroup_position_in_grid]],
                            uint simd [[simdgroup_index_in_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]]) {
-    uint row0 = tg * 8u + simd * 2u;
+    uint row0 = tg.x * 8u + simd * 2u;
     if (row0 >= p.hidden) return;
     bool has_r1 = (row0 + 1u) < p.hidden;
+    uint slot = tg.y;
+    uint e = top_ids[slot];
+    float w = top_weights[slot];
     uint kb = p.expertFfn >> 5u;
     uint lane4 = lane & 3u;
-    float tot0 = 0.0f, tot1 = 0.0f;
-    for (uint slot = 0u; slot < p.topK; ++slot) {
-        uint e = top_ids[slot];
-        float w = top_weights[slot];
-        device const float4 *m4 = reinterpret_cast<device const float4 *>(mid + ulong(slot) * p.expertFfn);
-        device const uchar *d0 = Wd + ulong(e) * p.expBytes + ulong(row0) * p.rowBytes;
-        device const uchar *d1 = has_r1 ? (d0 + p.rowBytes) : d0;
-        float acc0 = 0.0f, acc1 = 0.0f;
-        for (uint k = lane >> 2u; k < kb; k += 8u) {
-            float4 v0 = m4[8u * k + lane4];
-            float4 v1 = m4[8u * k + 4u + lane4];
-            uint boff = k * 18u;
-            acc0 += iq4nl_dot4(d0 + boff, lane4, v0, v1);
-            acc1 += iq4nl_dot4(d1 + boff, lane4, v0, v1);
-        }
-        tot0 += w * acc0;
-        tot1 += w * acc1;
+    device const float4 *m4 = reinterpret_cast<device const float4 *>(mid + ulong(slot) * p.expertFfn);
+    device const uchar *d0 = Wd + ulong(e) * p.expBytes + ulong(row0) * p.rowBytes;
+    device const uchar *d1 = has_r1 ? (d0 + p.rowBytes) : d0;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint k = lane >> 2u; k < kb; k += 8u) {
+        float4 v0 = m4[8u * k + lane4];
+        float4 v1 = m4[8u * k + 4u + lane4];
+        uint boff = k * 18u;
+        acc0 += iq4nl_dot4(d0 + boff, lane4, v0, v1);
+        acc1 += iq4nl_dot4(d1 + boff, lane4, v0, v1);
     }
-    tot0 = simd_sum(tot0);
-    tot1 = simd_sum(tot1);
+    acc0 = simd_sum(acc0);
+    acc1 = simd_sum(acc1);
     if (lane == 0u) {
-        out[row0] = tot0;
-        if (has_r1) out[row0 + 1u] = tot1;
+        ulong ob = ulong(slot) * p.hidden + row0;
+        moe_down[ob] = w * acc0;
+        if (has_r1) moe_down[ob + 1u] = w * acc1;
     }
 }
 
@@ -909,38 +906,35 @@ kernel void ink_down_q8_0(device const uchar *Wd [[buffer(0)]],
                           device const float *mid [[buffer(1)]],
                           device const uint *top_ids [[buffer(2)]],
                           device const float *top_weights [[buffer(3)]],
-                          device float *out [[buffer(4)]],
+                          device float *moe_down [[buffer(4)]],
                           constant InkMoeParams &p [[buffer(5)]],
-                          uint tg [[threadgroup_position_in_grid]],
+                          uint2 tg [[threadgroup_position_in_grid]],
                           uint simd [[simdgroup_index_in_threadgroup]],
                           uint lane [[thread_index_in_simdgroup]]) {
-    uint row0 = tg * 8u + simd * 2u;
+    uint row0 = tg.x * 8u + simd * 2u;
     if (row0 >= p.hidden) return;
     bool has_r1 = (row0 + 1u) < p.hidden;
+    uint slot = tg.y;
+    uint e = top_ids[slot];
+    float w = top_weights[slot];
     uint kb = p.expertFfn >> 5u;
     uint lane8 = lane & 7u;
-    float tot0 = 0.0f, tot1 = 0.0f;
-    for (uint slot = 0u; slot < p.topK; ++slot) {
-        uint e = top_ids[slot];
-        float w = top_weights[slot];
-        device const float4 *m4 = reinterpret_cast<device const float4 *>(mid + ulong(slot) * p.expertFfn);
-        device const uchar *d0 = Wd + ulong(e) * p.expBytes + ulong(row0) * p.rowBytes;
-        device const uchar *d1 = has_r1 ? (d0 + p.rowBytes) : d0;
-        float acc0 = 0.0f, acc1 = 0.0f;
-        for (uint k = lane >> 3u; k < kb; k += 4u) {
-            float4 v = m4[8u * k + lane8];
-            uint boff = k * 34u;
-            acc0 += q8_0_dot4(d0 + boff, lane8, v);
-            acc1 += q8_0_dot4(d1 + boff, lane8, v);
-        }
-        tot0 += w * acc0;
-        tot1 += w * acc1;
+    device const float4 *m4 = reinterpret_cast<device const float4 *>(mid + ulong(slot) * p.expertFfn);
+    device const uchar *d0 = Wd + ulong(e) * p.expBytes + ulong(row0) * p.rowBytes;
+    device const uchar *d1 = has_r1 ? (d0 + p.rowBytes) : d0;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint k = lane >> 3u; k < kb; k += 4u) {
+        float4 v = m4[8u * k + lane8];
+        uint boff = k * 34u;
+        acc0 += q8_0_dot4(d0 + boff, lane8, v);
+        acc1 += q8_0_dot4(d1 + boff, lane8, v);
     }
-    tot0 = simd_sum(tot0);
-    tot1 = simd_sum(tot1);
+    acc0 = simd_sum(acc0);
+    acc1 = simd_sum(acc1);
     if (lane == 0u) {
-        out[row0] = tot0;
-        if (has_r1) out[row0 + 1u] = tot1;
+        ulong ob = ulong(slot) * p.hidden + row0;
+        moe_down[ob] = w * acc0;
+        if (has_r1) moe_down[ob + 1u] = w * acc1;
     }
 }
 

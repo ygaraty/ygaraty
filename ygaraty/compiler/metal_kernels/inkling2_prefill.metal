@@ -449,6 +449,77 @@ kernel void ink_gemm_q8_0(device const uchar *W [[buffer(0)]],
 }
 
 // ---------------------------------------------------------------------------
+// 4b. Metal simdgroup_matrix 32x32x32 Hardware Tensor Q8_0 GEMM (T % 32 == 0, rows % 32 == 0)
+// ---------------------------------------------------------------------------
+kernel void ink_gemm_q8_0_t32(device const uchar *W [[buffer(0)]],
+                              device const float *x [[buffer(1)]],
+                              device float *y [[buffer(2)]],
+                              constant InkGemmParams &p [[buffer(3)]],
+                              uint2 tg [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint simd [[simdgroup_index_in_threadgroup]]) {
+    uint r0 = tg.x * 32u;
+    uint t0 = tg.y * 32u;
+    if (r0 >= p.rows || t0 >= p.T) return;
+
+    threadgroup half sh_x[32][32];
+    threadgroup half sh_w[32][32];
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint sg_m = (simd >> 1u) * 16u;
+    uint sg_n = (simd & 1u) * 16u;
+    uint row_l = tid >> 2u;       // 0..31
+    uint col8 = (tid & 3u) * 8u;  // 0, 8, 16, 24
+
+    device const uchar *w_row = W + ulong(r0 + row_l) * p.rowBytes;
+    device const float *x_row = x + ulong(p.xOff) + ulong(t0 + row_l) * p.cols;
+    uint kb = p.cols >> 5u;
+
+    for (uint k = 0u; k < kb; ++k) {
+        // Load 8 floats -> 8 halfs into sh_x[row_l][col8..col8+7]
+        device const float4 *xp = reinterpret_cast<device const float4 *>(x_row + k * 32u + col8);
+        half4 xh0 = half4(xp[0]);
+        half4 xh1 = half4(xp[1]);
+        *reinterpret_cast<threadgroup half4 *>(&sh_x[row_l][col8]) = xh0;
+        *reinterpret_cast<threadgroup half4 *>(&sh_x[row_l][col8 + 4u]) = xh1;
+
+        // Dequantize 8 int8 -> 8 halfs into sh_w[row_l][col8..col8+7]
+        device const uchar *bp = w_row + k * 34u;
+        half d = *reinterpret_cast<device const half *>(bp);
+        char4 q0 = *reinterpret_cast<device const packed_char4 *>(bp + 2u + col8);
+        char4 q1 = *reinterpret_cast<device const packed_char4 *>(bp + 2u + col8 + 4u);
+        *reinterpret_cast<threadgroup half4 *>(&sh_w[row_l][col8]) = half4(q0) * d;
+        *reinterpret_cast<threadgroup half4 *>(&sh_w[row_l][col8 + 4u]) = half4(q1) * d;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_half8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, &sh_x[sg_m + 0u][kk], 32);
+            simdgroup_load(a1, &sh_x[sg_m + 8u][kk], 32);
+            simdgroup_load(b0, &sh_w[sg_n + 0u][kk], 32, 0, true);
+            simdgroup_load(b1, &sh_w[sg_n + 8u][kk], 32, 0, true);
+            simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+            simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+            simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+            simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device float *yo = y + ulong(t0 + sg_m) * p.rows + (r0 + sg_n);
+    simdgroup_store(acc00, yo, p.rows);
+    simdgroup_store(acc01, yo + 8u, p.rows);
+    simdgroup_store(acc10, yo + ulong(8u) * p.rows, p.rows);
+    simdgroup_store(acc11, yo + ulong(8u) * p.rows + 8u, p.rows);
+}
+
+// ---------------------------------------------------------------------------
 // 5. Batched Register-Resident Causal Depthwise Convs (KV + Post-Conv Stream)
 // ---------------------------------------------------------------------------
 struct InkConvBParams {
@@ -798,25 +869,23 @@ kernel void ink_fgu_##SUFFIX##_b(device const uchar *Wgu [[buffer(0)]], \
     uint topK = p.meta & 0xffu; \
     uint T = p.meta >> 8u; \
     uint e = tg.y; \
-    threadgroup uint hit_tok[64]; \
-    threadgroup uint hit_slot[64]; \
-    threadgroup uint n_hits; \
-    if (tid == 0u) { \
-        uint cnt = 0u; \
-        for (uint t = 0u; t < T; ++t) { \
-            for (uint s = 0u; s < topK; ++s) { \
-                if (top_ids[t * topK + s] == e) { \
-                    hit_tok[cnt] = t; \
-                    hit_slot[cnt] = s; \
-                    cnt++; \
-                    break; \
-                } \
+    threadgroup uint hit_tok[128]; \
+    threadgroup uint hit_slot[128]; \
+    threadgroup atomic_uint n_hits; \
+    if (tid == 0u) atomic_store_explicit(&n_hits, 0u, memory_order_relaxed); \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    for (uint t = tid; t < T; t += 128u) { \
+        for (uint s = 0u; s < topK; ++s) { \
+            if (top_ids[t * topK + s] == e) { \
+                uint idx = atomic_fetch_add_explicit(&n_hits, 1u, memory_order_relaxed); \
+                hit_tok[idx] = t; \
+                hit_slot[idx] = s; \
+                break; \
             } \
         } \
-        n_hits = cnt; \
     } \
     threadgroup_barrier(mem_flags::mem_threadgroup); \
-    uint nh = n_hits; \
+    uint nh = atomic_load_explicit(&n_hits, memory_order_relaxed); \
     if (nh == 0u) return; \
     uint row0 = tg.x * 8u + simd * 2u; \
     if (row0 >= p.expertFfn) return; \
@@ -829,74 +898,59 @@ kernel void ink_fgu_##SUFFIX##_b(device const uchar *Wgu [[buffer(0)]], \
     device const uchar *g1 = has_r1 ? (g0 + p.rowBytes) : g0; \
     device const uchar *u0 = ebase + ulong(p.expertFfn + row0) * p.rowBytes; \
     device const uchar *u1 = has_r1 ? (u0 + p.rowBytes) : u0; \
-    for (uint b0 = 0u; b0 < nh; b0 += 4u) { \
-        uint nb = min(4u, nh - b0); \
-        uint t0 = hit_tok[b0]; \
-        uint t1 = (nb > 1u) ? hit_tok[b0 + 1u] : t0; \
-        uint t2 = (nb > 2u) ? hit_tok[b0 + 2u] : t0; \
-        uint t3 = (nb > 3u) ? hit_tok[b0 + 3u] : t0; \
-        float sg0[4] = {0,0,0,0}, sg1[4] = {0,0,0,0}, su0[4] = {0,0,0,0}, su1[4] = {0,0,0,0}; \
+    for (uint b0 = 0u; b0 < nh; b0 += 8u) { \
+        uint nb = min(8u, nh - b0); \
+        uint ts[8]; \
+        for (uint i = 0u; i < 8u; ++i) ts[i] = (i < nb) ? hit_tok[b0 + i] : hit_tok[b0]; \
+        float sg0[8] = {0,0,0,0,0,0,0,0}, sg1[8] = {0,0,0,0,0,0,0,0}; \
+        float su0[8] = {0,0,0,0,0,0,0,0}, su1[8] = {0,0,0,0,0,0,0,0}; \
         if (IS_IQ4) { \
             uint lane4 = lane & 3u; \
             for (uint k = lane >> 2u; k < kb; k += 8u) { \
                 uint boff = k * 18u; \
                 uint xoff = 8u * k + lane4; \
-                float4 a0 = x4[ulong(t0)*h4 + xoff], a1 = x4[ulong(t0)*h4 + xoff + 4u]; \
-                float4 b_0 = x4[ulong(t1)*h4 + xoff], b_1 = x4[ulong(t1)*h4 + xoff + 4u]; \
-                float4 c0 = x4[ulong(t2)*h4 + xoff], c1 = x4[ulong(t2)*h4 + xoff + 4u]; \
-                float4 d0 = x4[ulong(t3)*h4 + xoff], d1 = x4[ulong(t3)*h4 + xoff + 4u]; \
                 device const uchar *p_g0 = g0 + boff; \
                 float dg0 = float(*reinterpret_cast<device const half *>(p_g0)); \
                 uchar4 pkg0 = *reinterpret_cast<device const packed_uchar4 *>(p_g0 + 2u + 4u * lane4); \
                 float4 qg00 = float4(KVALUES_IQ4NL_P[pkg0.x&15u],KVALUES_IQ4NL_P[pkg0.y&15u],KVALUES_IQ4NL_P[pkg0.z&15u],KVALUES_IQ4NL_P[pkg0.w&15u]) * dg0; \
                 float4 qg01 = float4(KVALUES_IQ4NL_P[pkg0.x>>4u],KVALUES_IQ4NL_P[pkg0.y>>4u],KVALUES_IQ4NL_P[pkg0.z>>4u],KVALUES_IQ4NL_P[pkg0.w>>4u]) * dg0; \
-                sg0[0] += dot(qg00, a0) + dot(qg01, a1); \
-                sg0[1] += dot(qg00, b_0) + dot(qg01, b_1); \
-                sg0[2] += dot(qg00, c0) + dot(qg01, c1); \
-                sg0[3] += dot(qg00, d0) + dot(qg01, d1); \
                 device const uchar *p_g1 = g1 + boff; \
                 float dg1 = float(*reinterpret_cast<device const half *>(p_g1)); \
                 uchar4 pkg1 = *reinterpret_cast<device const packed_uchar4 *>(p_g1 + 2u + 4u * lane4); \
                 float4 qg10 = float4(KVALUES_IQ4NL_P[pkg1.x&15u],KVALUES_IQ4NL_P[pkg1.y&15u],KVALUES_IQ4NL_P[pkg1.z&15u],KVALUES_IQ4NL_P[pkg1.w&15u]) * dg1; \
                 float4 qg11 = float4(KVALUES_IQ4NL_P[pkg1.x>>4u],KVALUES_IQ4NL_P[pkg1.y>>4u],KVALUES_IQ4NL_P[pkg1.z>>4u],KVALUES_IQ4NL_P[pkg1.w>>4u]) * dg1; \
-                sg1[0] += dot(qg10, a0) + dot(qg11, a1); \
-                sg1[1] += dot(qg10, b_0) + dot(qg11, b_1); \
-                sg1[2] += dot(qg10, c0) + dot(qg11, c1); \
-                sg1[3] += dot(qg10, d0) + dot(qg11, d1); \
                 device const uchar *p_u0 = u0 + boff; \
                 float du0 = float(*reinterpret_cast<device const half *>(p_u0)); \
                 uchar4 pku0 = *reinterpret_cast<device const packed_uchar4 *>(p_u0 + 2u + 4u * lane4); \
                 float4 qu00 = float4(KVALUES_IQ4NL_P[pku0.x&15u],KVALUES_IQ4NL_P[pku0.y&15u],KVALUES_IQ4NL_P[pku0.z&15u],KVALUES_IQ4NL_P[pku0.w&15u]) * du0; \
                 float4 qu01 = float4(KVALUES_IQ4NL_P[pku0.x>>4u],KVALUES_IQ4NL_P[pku0.y>>4u],KVALUES_IQ4NL_P[pku0.z>>4u],KVALUES_IQ4NL_P[pku0.w>>4u]) * du0; \
-                su0[0] += dot(qu00, a0) + dot(qu01, a1); \
-                su0[1] += dot(qu00, b_0) + dot(qu01, b_1); \
-                su0[2] += dot(qu00, c0) + dot(qu01, c1); \
-                su0[3] += dot(qu00, d0) + dot(qu01, d1); \
                 device const uchar *p_u1 = u1 + boff; \
                 float du1 = float(*reinterpret_cast<device const half *>(p_u1)); \
                 uchar4 pku1 = *reinterpret_cast<device const packed_uchar4 *>(p_u1 + 2u + 4u * lane4); \
                 float4 qu10 = float4(KVALUES_IQ4NL_P[pku1.x&15u],KVALUES_IQ4NL_P[pku1.y&15u],KVALUES_IQ4NL_P[pku1.z&15u],KVALUES_IQ4NL_P[pku1.w&15u]) * du1; \
                 float4 qu11 = float4(KVALUES_IQ4NL_P[pku1.x>>4u],KVALUES_IQ4NL_P[pku1.y>>4u],KVALUES_IQ4NL_P[pku1.z>>4u],KVALUES_IQ4NL_P[pku1.w>>4u]) * du1; \
-                su1[0] += dot(qu10, a0) + dot(qu11, a1); \
-                su1[1] += dot(qu10, b_0) + dot(qu11, b_1); \
-                su1[2] += dot(qu10, c0) + dot(qu11, c1); \
-                su1[3] += dot(qu10, d0) + dot(qu11, d1); \
+                for (uint bi = 0u; bi < nb; ++bi) { \
+                    float4 v0 = x4[ulong(ts[bi])*h4 + xoff], v1 = x4[ulong(ts[bi])*h4 + xoff + 4u]; \
+                    sg0[bi] += dot(qg00, v0) + dot(qg01, v1); \
+                    sg1[bi] += dot(qg10, v0) + dot(qg11, v1); \
+                    su0[bi] += dot(qu00, v0) + dot(qu01, v1); \
+                    su1[bi] += dot(qu10, v0) + dot(qu11, v1); \
+                } \
             } \
         } else { \
             uint lane8 = lane & 7u; \
             for (uint k = lane >> 3u; k < kb; k += 4u) { \
                 uint boff = k * 34u; \
                 uint xoff = 8u * k + lane8; \
-                float4 a = x4[ulong(t0)*h4 + xoff], bv = x4[ulong(t1)*h4 + xoff]; \
-                float4 cv = x4[ulong(t2)*h4 + xoff], dv = x4[ulong(t3)*h4 + xoff]; \
                 float4 qg0 = float4(*reinterpret_cast<device const packed_char4 *>(g0 + boff + 2u + 4u*lane8)) * float(*reinterpret_cast<device const half *>(g0 + boff)); \
-                sg0[0]+=dot(qg0,a); sg0[1]+=dot(qg0,bv); sg0[2]+=dot(qg0,cv); sg0[3]+=dot(qg0,dv); \
                 float4 qg1 = float4(*reinterpret_cast<device const packed_char4 *>(g1 + boff + 2u + 4u*lane8)) * float(*reinterpret_cast<device const half *>(g1 + boff)); \
-                sg1[0]+=dot(qg1,a); sg1[1]+=dot(qg1,bv); sg1[2]+=dot(qg1,cv); sg1[3]+=dot(qg1,dv); \
                 float4 qu0 = float4(*reinterpret_cast<device const packed_char4 *>(u0 + boff + 2u + 4u*lane8)) * float(*reinterpret_cast<device const half *>(u0 + boff)); \
-                su0[0]+=dot(qu0,a); su0[1]+=dot(qu0,bv); su0[2]+=dot(qu0,cv); su0[3]+=dot(qu0,dv); \
                 float4 qu1 = float4(*reinterpret_cast<device const packed_char4 *>(u1 + boff + 2u + 4u*lane8)) * float(*reinterpret_cast<device const half *>(u1 + boff)); \
-                su1[0]+=dot(qu1,a); su1[1]+=dot(qu1,bv); su1[2]+=dot(qu1,cv); su1[3]+=dot(qu1,dv); \
+                for (uint bi = 0u; bi < nb; ++bi) { \
+                    float4 v = x4[ulong(ts[bi])*h4 + xoff]; \
+                    sg0[bi] += dot(qg0, v); sg1[bi] += dot(qg1, v); \
+                    su0[bi] += dot(qu0, v); su1[bi] += dot(qu1, v); \
+                } \
             } \
         } \
         for (uint bi = 0u; bi < nb; ++bi) { \
@@ -930,26 +984,24 @@ kernel void ink_down_##SUFFIX##_b(device const uchar *Wd [[buffer(0)]], \
     uint topK = p.meta & 0xffu; \
     uint T = p.meta >> 8u; \
     uint e = tg.y; \
-    threadgroup uint hit_ts[64]; \
-    threadgroup float hit_w[64]; \
-    threadgroup uint n_hits; \
-    if (tid == 0u) { \
-        uint cnt = 0u; \
-        for (uint t = 0u; t < T; ++t) { \
-            for (uint s = 0u; s < topK; ++s) { \
-                uint ts = t * topK + s; \
-                if (top_ids[ts] == e) { \
-                    hit_ts[cnt] = ts; \
-                    hit_w[cnt] = top_weights[ts]; \
-                    cnt++; \
-                    break; \
-                } \
+    threadgroup uint hit_ts[128]; \
+    threadgroup float hit_w[128]; \
+    threadgroup atomic_uint n_hits; \
+    if (tid == 0u) atomic_store_explicit(&n_hits, 0u, memory_order_relaxed); \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    for (uint t = tid; t < T; t += 128u) { \
+        for (uint s = 0u; s < topK; ++s) { \
+            uint ts = t * topK + s; \
+            if (top_ids[ts] == e) { \
+                uint idx = atomic_fetch_add_explicit(&n_hits, 1u, memory_order_relaxed); \
+                hit_ts[idx] = ts; \
+                hit_w[idx] = top_weights[ts]; \
+                break; \
             } \
         } \
-        n_hits = cnt; \
     } \
     threadgroup_barrier(mem_flags::mem_threadgroup); \
-    uint nh = n_hits; \
+    uint nh = atomic_load_explicit(&n_hits, memory_order_relaxed); \
     if (nh == 0u) return; \
     uint row0 = tg.x * 8u + simd * 2u; \
     if (row0 >= p.hidden) return; \
@@ -959,48 +1011,44 @@ kernel void ink_down_##SUFFIX##_b(device const uchar *Wd [[buffer(0)]], \
     device const float4 *m4 = reinterpret_cast<device const float4 *>(mid); \
     device const uchar *d0 = Wd + ulong(e) * p.expBytes + ulong(row0) * p.rowBytes; \
     device const uchar *d1 = has_r1 ? (d0 + p.rowBytes) : d0; \
-    for (uint b0 = 0u; b0 < nh; b0 += 4u) { \
-        uint nb = min(4u, nh - b0); \
-        uint ts0 = hit_ts[b0]; \
-        uint ts1 = (nb > 1u) ? hit_ts[b0 + 1u] : ts0; \
-        uint ts2 = (nb > 2u) ? hit_ts[b0 + 2u] : ts0; \
-        uint ts3 = (nb > 3u) ? hit_ts[b0 + 3u] : ts0; \
-        float acc0[4] = {0,0,0,0}, acc1[4] = {0,0,0,0}; \
+    for (uint b0 = 0u; b0 < nh; b0 += 8u) { \
+        uint nb = min(8u, nh - b0); \
+        uint tss[8]; \
+        for (uint i = 0u; i < 8u; ++i) tss[i] = (i < nb) ? hit_ts[b0 + i] : hit_ts[b0]; \
+        float acc0[8] = {0,0,0,0,0,0,0,0}, acc1[8] = {0,0,0,0,0,0,0,0}; \
         if (IS_IQ4) { \
             uint lane4 = lane & 3u; \
             for (uint k = lane >> 2u; k < kb; k += 8u) { \
                 uint boff = k * 18u; \
                 uint moff = 8u * k + lane4; \
-                float4 a0 = m4[ulong(ts0)*f4 + moff], a1 = m4[ulong(ts0)*f4 + moff + 4u]; \
-                float4 b_0 = m4[ulong(ts1)*f4 + moff], b_1 = m4[ulong(ts1)*f4 + moff + 4u]; \
-                float4 c0 = m4[ulong(ts2)*f4 + moff], c1 = m4[ulong(ts2)*f4 + moff + 4u]; \
-                float4 e0 = m4[ulong(ts3)*f4 + moff], e1 = m4[ulong(ts3)*f4 + moff + 4u]; \
                 device const uchar *p0 = d0 + boff; \
                 float sc0 = float(*reinterpret_cast<device const half *>(p0)); \
                 uchar4 pk0 = *reinterpret_cast<device const packed_uchar4 *>(p0 + 2u + 4u * lane4); \
                 float4 q00 = float4(KVALUES_IQ4NL_P[pk0.x&15u],KVALUES_IQ4NL_P[pk0.y&15u],KVALUES_IQ4NL_P[pk0.z&15u],KVALUES_IQ4NL_P[pk0.w&15u]) * sc0; \
                 float4 q01 = float4(KVALUES_IQ4NL_P[pk0.x>>4u],KVALUES_IQ4NL_P[pk0.y>>4u],KVALUES_IQ4NL_P[pk0.z>>4u],KVALUES_IQ4NL_P[pk0.w>>4u]) * sc0; \
-                acc0[0]+=dot(q00,a0)+dot(q01,a1); acc0[1]+=dot(q00,b_0)+dot(q01,b_1); \
-                acc0[2]+=dot(q00,c0)+dot(q01,c1); acc0[3]+=dot(q00,e0)+dot(q01,e1); \
                 device const uchar *p1 = d1 + boff; \
                 float sc1 = float(*reinterpret_cast<device const half *>(p1)); \
                 uchar4 pk1 = *reinterpret_cast<device const packed_uchar4 *>(p1 + 2u + 4u * lane4); \
                 float4 q10 = float4(KVALUES_IQ4NL_P[pk1.x&15u],KVALUES_IQ4NL_P[pk1.y&15u],KVALUES_IQ4NL_P[pk1.z&15u],KVALUES_IQ4NL_P[pk1.w&15u]) * sc1; \
                 float4 q11 = float4(KVALUES_IQ4NL_P[pk1.x>>4u],KVALUES_IQ4NL_P[pk1.y>>4u],KVALUES_IQ4NL_P[pk1.z>>4u],KVALUES_IQ4NL_P[pk1.w>>4u]) * sc1; \
-                acc1[0]+=dot(q10,a0)+dot(q11,a1); acc1[1]+=dot(q10,b_0)+dot(q11,b_1); \
-                acc1[2]+=dot(q10,c0)+dot(q11,c1); acc1[3]+=dot(q10,e0)+dot(q11,e1); \
+                for (uint bi = 0u; bi < nb; ++bi) { \
+                    float4 v0 = m4[ulong(tss[bi])*f4 + moff], v1 = m4[ulong(tss[bi])*f4 + moff + 4u]; \
+                    acc0[bi] += dot(q00, v0) + dot(q01, v1); \
+                    acc1[bi] += dot(q10, v0) + dot(q11, v1); \
+                } \
             } \
         } else { \
             uint lane8 = lane & 7u; \
             for (uint k = lane >> 3u; k < kb; k += 4u) { \
                 uint boff = k * 34u; \
                 uint moff = 8u * k + lane8; \
-                float4 a = m4[ulong(ts0)*f4 + moff], bv = m4[ulong(ts1)*f4 + moff]; \
-                float4 cv = m4[ulong(ts2)*f4 + moff], dv = m4[ulong(ts3)*f4 + moff]; \
                 float4 q0 = float4(*reinterpret_cast<device const packed_char4 *>(d0 + boff + 2u + 4u*lane8)) * float(*reinterpret_cast<device const half *>(d0 + boff)); \
-                acc0[0]+=dot(q0,a); acc0[1]+=dot(q0,bv); acc0[2]+=dot(q0,cv); acc0[3]+=dot(q0,dv); \
                 float4 q1 = float4(*reinterpret_cast<device const packed_char4 *>(d1 + boff + 2u + 4u*lane8)) * float(*reinterpret_cast<device const half *>(d1 + boff)); \
-                acc1[0]+=dot(q1,a); acc1[1]+=dot(q1,bv); acc1[2]+=dot(q1,cv); acc1[3]+=dot(q1,dv); \
+                for (uint bi = 0u; bi < nb; ++bi) { \
+                    float4 v = m4[ulong(tss[bi])*f4 + moff]; \
+                    acc0[bi] += dot(q0, v); \
+                    acc1[bi] += dot(q1, v); \
+                } \
             } \
         } \
         for (uint bi = 0u; bi < nb; ++bi) { \

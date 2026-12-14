@@ -120,7 +120,7 @@ layers = 24
 splits = [0, 18, 24]
 memory_gb = 18
 evidence = "research/156-inkling2-mini-one-gpu-three-contributors.md"
-validation = "Native Metal Tape (0.97 s short TTFT, 66.8 tok/s 786-tok prefill, 15.4–16.0 tok/s decode single-worker on 24 GB M5, FP16 KV) & 2-worker Deno WebGPU sharded M5 [0,18) + AMD [18,24) (7.2 tok/s)"
+validation = "Native Metal Tape (0.97 s short TTFT, 88.0 tok/s 786-tok prefill, 15.6–16.0 tok/s decode single-worker on 24 GB M5, FP16 KV) & 2-worker Deno WebGPU sharded M5 [0,18) + AMD [18,24) (7.2 tok/s)"
 
 [models."inkling-2-mini".hf]
 metadata_repo = "thinkingmachines/Inkling-2-Mini"

@@ -178,9 +178,9 @@ def lower_inkling2_to_stage_ir(
         )
         return buf_name
 
-    # Shared scratch buffers (sized for max_batch=64 on full single-worker stages)
+    # Shared scratch buffers (sized for max_batch=128 on full single-worker stages)
     max_stream_slots = 16
-    max_batch = 64 if (first == 0 and last == num_layers) else 1
+    max_batch = 128 if (first == 0 and last == num_layers) else 1
     builder.buffer("ids", 512 * 4)
     builder.buffer("x", hidden * wire_hc * 4)
     builder.buffer("streams", max_stream_slots * max_batch * hidden * 4)
@@ -210,8 +210,7 @@ def lower_inkling2_to_stage_ir(
     builder.buffer("top_ids", max_batch * top_k * 4)
     builder.buffer("top_weights", max_batch * top_k * 4)
     builder.buffer("moe_mid", max_batch * top_k * expert_ffn * 4)
-    if max_batch > 1:
-        builder.buffer("moe_down", max_batch * top_k * hidden * 4)
+    builder.buffer("moe_down", max_batch * top_k * hidden * 4)
     builder.buffer("mlp_raw", hidden * 4)
     builder.buffer("mlp_out", hidden * 4)
     builder.buffer("dummy_f32", 16 * 4)
@@ -584,14 +583,23 @@ def lower_inkling2_to_stage_ir(
         )
         builder.emit_dispatch(
             dn_k,
-            [w_dn, "moe_mid", "top_ids", "top_weights", "mlp_raw"],
-            (_ceildiv(hidden, 8), 1, 1),
+            [w_dn, "moe_mid", "top_ids", "top_weights", "moe_down"],
+            (_ceildiv(hidden, 8), top_k, 1),
             push=[
                 hidden, expert_ffn, top_k, dn_exp // hidden,
                 dn_exp, 0, 0, 0,
             ],
         )
-        _emit_post_conv_stream(v, "f", "mlp_raw", pref + "ffn_post_conv.weight", cur, cur, 2)
+        hist_f = f"conv_hist_{v}_f"
+        builder.buffer(hist_f, max(conv_k - 1, 1) * hidden * 4)
+        builder.mark_reset(hist_f)
+        wf_post = _weight(f"w_{pref}ffn_post_conv.weight", pref + "ffn_post_conv.weight")
+        builder.emit_dispatch(
+            "ink_moe_reduce_conv_stream_b",
+            ["moe_down", wf_post, hist_f, "streams"],
+            (_ceildiv(hidden, 128), 1, 1),
+            push=[hidden, conv_k, cur, cur, top_k, 1, 0, 0],
+        )
 
     # Execute visits in [first, last)
     # Prelude layers [first, min(last, loop_start))
@@ -660,12 +668,20 @@ def lower_inkling2_to_stage_ir(
                 row_bytes = int(meta["nbytes"]) // rows
                 w = _weight(f"w_{tensor_name}", tensor_name)
                 if kind == "Q8_0":
-                    builder.emit_dispatch(
-                        "ink_gemm_q8_0",
-                        [w, src_buf, dst_buf],
-                        (_ceildiv(rows, 4), _ceildiv(T, 8), 1),
-                        push=[rows, cols, row_bytes, T, src_off_elems, 0, 0, 0],
-                    )
+                    if T >= 32 and (T % 32) == 0 and (rows % 32) == 0:
+                        builder.emit_dispatch(
+                            "ink_gemm_q8_0_t32",
+                            [w, src_buf, dst_buf],
+                            (rows // 32, T // 32, 1),
+                            push=[rows, cols, row_bytes, T, src_off_elems, 0, 0, 0],
+                        )
+                    else:
+                        builder.emit_dispatch(
+                            "ink_gemm_q8_0",
+                            [w, src_buf, dst_buf],
+                            (_ceildiv(rows, 4), _ceildiv(T, 8), 1),
+                            push=[rows, cols, row_bytes, T, src_off_elems, 0, 0, 0],
+                        )
                     return
                 if kind not in DENSE_GEMV:
                     raise ValueError(f"{tensor_name}: unsupported dense format {kind}")
@@ -964,6 +980,7 @@ def lower_inkling2_to_stage_ir(
         builder.data["prefillTiles"] = {
             "16": _build_batched_prefill_program(16),
             "64": _build_batched_prefill_program(64),
+            "128": _build_batched_prefill_program(128),
         }
     recurrent_ids = [
         idx for name, idx in builder.names.items()

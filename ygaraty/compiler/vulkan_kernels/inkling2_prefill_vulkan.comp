@@ -25,10 +25,10 @@ uint PFX##_u32(uint o) { \
 } \
 float PFX##_f16(uint o) { return f16_value(PFX##_u16(o)); }
 
-#if defined(SHADER_ink_gemm_q8_0) || defined(SHADER_ink_attn_b) || \
-    defined(SHADER_ink_router_topk_b) || defined(SHADER_ink_fgu_iq4nl_b) || \
-    defined(SHADER_ink_fgu_q8_0_b) || defined(SHADER_ink_down_iq4nl_b) || \
-    defined(SHADER_ink_down_q8_0_b)
+#if defined(SHADER_ink_gemm_q8_0) || defined(SHADER_ink_gemm_q8_0_t32) || \
+    defined(SHADER_ink_attn_b) || defined(SHADER_ink_router_topk_b) || \
+    defined(SHADER_ink_fgu_iq4nl_b) || defined(SHADER_ink_fgu_q8_0_b) || \
+    defined(SHADER_ink_down_iq4nl_b) || defined(SHADER_ink_down_q8_0_b)
 shared float s_red32[128];
 float sum32(float x, uint tid) {
     if (gl_SubgroupSize >= 32u) {
@@ -488,6 +488,52 @@ void main() {
 }
 #endif
 
+#ifdef SHADER_ink_gemm_q8_0_t32
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer WBuf { uint W[]; };
+layout(set = 0, binding = 1, std430) readonly buffer XBuf { vec4 x4[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer YBuf { float y[]; };
+layout(push_constant) uniform Push {
+    uint rows, cols, rowBytes, T;
+    uint xOff, pad0, pad1, pad2;
+} p;
+DEF_READERS(wgt, W)
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint r0 = gl_WorkGroupID.x * 32u;
+    uint t0 = gl_WorkGroupID.y * 32u;
+    if (r0 >= p.rows || t0 >= p.T) return;
+    uint kb = p.cols >> 5u;
+    uint lane8 = lane & 7u;
+    uint c4 = p.cols >> 2u;
+    for (uint rr = sg; rr < 32u; rr += 4u) {
+        uint row = r0 + rr;
+        if (row >= p.rows) break;
+        uint wr = row * p.rowBytes;
+        for (uint tb = 0u; tb < 32u; tb += 8u) {
+            uint xb = (p.xOff + (t0 + tb) * p.cols) >> 2u;
+            float acc[8] = float[8](0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0);
+            for (uint k = lane >> 3u; k < kb; k += 4u) {
+                uint b = wr + k * 34u;
+                float d = wgt_f16(b);
+                int pk = int(wgt_u32(b + 2u + 4u * lane8));
+                vec4 q = vec4(bitfieldExtract(pk, 0, 8), bitfieldExtract(pk, 8, 8),
+                              bitfieldExtract(pk, 16, 8), bitfieldExtract(pk, 24, 8)) * d;
+                uint off = 8u * k + lane8;
+                for (uint i = 0u; i < 8u; ++i) acc[i] += dot(q, x4[xb + i * c4 + off]);
+            }
+            for (uint i = 0u; i < 8u; ++i) {
+                float s = sum32(acc[i], tid);
+                if (lane == 0u) y[(t0 + tb + i) * p.rows + row] = s;
+            }
+        }
+    }
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // 5. Batched Causal Depthwise Convs (KV, Post-Conv Stream, MoE Reduce+Conv)
 // ---------------------------------------------------------------------------
@@ -832,8 +878,8 @@ layout(push_constant) uniform Push {
     uint pad0;
 } p;
 DEF_READERS(wgu, Wgu)
-shared uint hit_tok[64];
-shared uint hit_slot[64];
+shared uint hit_tok[128];
+shared uint hit_slot[128];
 shared uint n_hits;
 
 void main() {
@@ -841,16 +887,15 @@ void main() {
     uint T = p.meta >> 8u;
     uint e = gl_WorkGroupID.y;
     uint tid = gl_LocalInvocationID.x;
-    if (tid == 0u) {
-        uint cnt = 0u;
-        for (uint t = 0u; t < T; ++t) {
-            for (uint s = 0u; s < topK; ++s) {
-                if (top_ids[t * topK + s] == e) {
-                    hit_tok[cnt] = t; hit_slot[cnt] = s; cnt++; break;
-                }
+    if (tid == 0u) n_hits = 0u;
+    barrier();
+    for (uint t = tid; t < T; t += 128u) {
+        for (uint s = 0u; s < topK; ++s) {
+            if (top_ids[t * topK + s] == e) {
+                uint idx = atomicAdd(n_hits, 1u);
+                hit_tok[idx] = t; hit_slot[idx] = s; break;
             }
         }
-        n_hits = cnt;
     }
     barrier();
     uint nh = n_hits;
@@ -865,58 +910,54 @@ void main() {
     uint g1 = has_r1 ? (g0 + p.rowBytes) : g0;
     uint u0 = ebase + (p.expertFfn + row0) * p.rowBytes;
     uint u1 = has_r1 ? (u0 + p.rowBytes) : u0;
-    for (uint b0 = 0u; b0 < nh; b0 += 4u) {
-        uint nb = min(4u, nh - b0);
-        uint t0 = hit_tok[b0];
-        uint t1 = (nb > 1u) ? hit_tok[b0 + 1u] : t0;
-        uint t2 = (nb > 2u) ? hit_tok[b0 + 2u] : t0;
-        uint t3 = (nb > 3u) ? hit_tok[b0 + 3u] : t0;
-        float sg0[4] = float[4](0.0,0.0,0.0,0.0), sg1[4] = float[4](0.0,0.0,0.0,0.0);
-        float su0[4] = float[4](0.0,0.0,0.0,0.0), su1[4] = float[4](0.0,0.0,0.0,0.0);
+    for (uint b0 = 0u; b0 < nh; b0 += 8u) {
+        uint nb = min(8u, nh - b0);
+        uint ts[8];
+        for (uint i = 0u; i < 8u; ++i) ts[i] = (i < nb) ? hit_tok[b0 + i] : hit_tok[b0];
+        float sg0[8] = float[8](0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0);
+        float sg1[8] = float[8](0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0);
+        float su0[8] = float[8](0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0);
+        float su1[8] = float[8](0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0);
 #if defined(SHADER_ink_fgu_iq4nl_b)
         uint lane4 = lane & 3u;
         for (uint k = lane >> 2u; k < kb; k += 8u) {
             uint boff = k * 18u, xoff = 8u * k + lane4;
-            vec4 a0 = x4[t0*h4+xoff], a1 = x4[t0*h4+xoff+4u];
-            vec4 b_0 = x4[t1*h4+xoff], b_1 = x4[t1*h4+xoff+4u];
-            vec4 c0 = x4[t2*h4+xoff], c1 = x4[t2*h4+xoff+4u];
-            vec4 d0 = x4[t3*h4+xoff], d1 = x4[t3*h4+xoff+4u];
-            uint pk; float sc; vec4 q0, q1;
+            uint pk; float sc;
             sc = wgu_f16(g0+boff); pk = wgu_u32(g0+boff+2u+4u*lane4);
-            q0 = vec4(KVALUES_IQ4NL[pk&15u],KVALUES_IQ4NL[(pk>>8u)&15u],KVALUES_IQ4NL[(pk>>16u)&15u],KVALUES_IQ4NL[(pk>>24u)&15u])*sc;
-            q1 = vec4(KVALUES_IQ4NL[(pk>>4u)&15u],KVALUES_IQ4NL[(pk>>12u)&15u],KVALUES_IQ4NL[(pk>>20u)&15u],KVALUES_IQ4NL[pk>>28u])*sc;
-            sg0[0]+=dot(q0,a0)+dot(q1,a1); sg0[1]+=dot(q0,b_0)+dot(q1,b_1); sg0[2]+=dot(q0,c0)+dot(q1,c1); sg0[3]+=dot(q0,d0)+dot(q1,d1);
+            vec4 qg00 = vec4(KVALUES_IQ4NL[pk&15u],KVALUES_IQ4NL[(pk>>8u)&15u],KVALUES_IQ4NL[(pk>>16u)&15u],KVALUES_IQ4NL[(pk>>24u)&15u])*sc;
+            vec4 qg01 = vec4(KVALUES_IQ4NL[(pk>>4u)&15u],KVALUES_IQ4NL[(pk>>12u)&15u],KVALUES_IQ4NL[(pk>>20u)&15u],KVALUES_IQ4NL[pk>>28u])*sc;
             sc = wgu_f16(g1+boff); pk = wgu_u32(g1+boff+2u+4u*lane4);
-            q0 = vec4(KVALUES_IQ4NL[pk&15u],KVALUES_IQ4NL[(pk>>8u)&15u],KVALUES_IQ4NL[(pk>>16u)&15u],KVALUES_IQ4NL[(pk>>24u)&15u])*sc;
-            q1 = vec4(KVALUES_IQ4NL[(pk>>4u)&15u],KVALUES_IQ4NL[(pk>>12u)&15u],KVALUES_IQ4NL[(pk>>20u)&15u],KVALUES_IQ4NL[pk>>28u])*sc;
-            sg1[0]+=dot(q0,a0)+dot(q1,a1); sg1[1]+=dot(q0,b_0)+dot(q1,b_1); sg1[2]+=dot(q0,c0)+dot(q1,c1); sg1[3]+=dot(q0,d0)+dot(q1,d1);
+            vec4 qg10 = vec4(KVALUES_IQ4NL[pk&15u],KVALUES_IQ4NL[(pk>>8u)&15u],KVALUES_IQ4NL[(pk>>16u)&15u],KVALUES_IQ4NL[(pk>>24u)&15u])*sc;
+            vec4 qg11 = vec4(KVALUES_IQ4NL[(pk>>4u)&15u],KVALUES_IQ4NL[(pk>>12u)&15u],KVALUES_IQ4NL[(pk>>20u)&15u],KVALUES_IQ4NL[pk>>28u])*sc;
             sc = wgu_f16(u0+boff); pk = wgu_u32(u0+boff+2u+4u*lane4);
-            q0 = vec4(KVALUES_IQ4NL[pk&15u],KVALUES_IQ4NL[(pk>>8u)&15u],KVALUES_IQ4NL[(pk>>16u)&15u],KVALUES_IQ4NL[(pk>>24u)&15u])*sc;
-            q1 = vec4(KVALUES_IQ4NL[(pk>>4u)&15u],KVALUES_IQ4NL[(pk>>12u)&15u],KVALUES_IQ4NL[(pk>>20u)&15u],KVALUES_IQ4NL[pk>>28u])*sc;
-            su0[0]+=dot(q0,a0)+dot(q1,a1); su0[1]+=dot(q0,b_0)+dot(q1,b_1); su0[2]+=dot(q0,c0)+dot(q1,c1); su0[3]+=dot(q0,d0)+dot(q1,d1);
+            vec4 qu00 = vec4(KVALUES_IQ4NL[pk&15u],KVALUES_IQ4NL[(pk>>8u)&15u],KVALUES_IQ4NL[(pk>>16u)&15u],KVALUES_IQ4NL[(pk>>24u)&15u])*sc;
+            vec4 qu01 = vec4(KVALUES_IQ4NL[(pk>>4u)&15u],KVALUES_IQ4NL[(pk>>12u)&15u],KVALUES_IQ4NL[(pk>>20u)&15u],KVALUES_IQ4NL[pk>>28u])*sc;
             sc = wgu_f16(u1+boff); pk = wgu_u32(u1+boff+2u+4u*lane4);
-            q0 = vec4(KVALUES_IQ4NL[pk&15u],KVALUES_IQ4NL[(pk>>8u)&15u],KVALUES_IQ4NL[(pk>>16u)&15u],KVALUES_IQ4NL[(pk>>24u)&15u])*sc;
-            q1 = vec4(KVALUES_IQ4NL[(pk>>4u)&15u],KVALUES_IQ4NL[(pk>>12u)&15u],KVALUES_IQ4NL[(pk>>20u)&15u],KVALUES_IQ4NL[pk>>28u])*sc;
-            su1[0]+=dot(q0,a0)+dot(q1,a1); su1[1]+=dot(q0,b_0)+dot(q1,b_1); su1[2]+=dot(q0,c0)+dot(q1,c1); su1[3]+=dot(q0,d0)+dot(q1,d1);
+            vec4 qu10 = vec4(KVALUES_IQ4NL[pk&15u],KVALUES_IQ4NL[(pk>>8u)&15u],KVALUES_IQ4NL[(pk>>16u)&15u],KVALUES_IQ4NL[(pk>>24u)&15u])*sc;
+            vec4 qu11 = vec4(KVALUES_IQ4NL[(pk>>4u)&15u],KVALUES_IQ4NL[(pk>>12u)&15u],KVALUES_IQ4NL[(pk>>20u)&15u],KVALUES_IQ4NL[pk>>28u])*sc;
+            for (uint bi = 0u; bi < nb; ++bi) {
+                vec4 v0 = x4[ts[bi]*h4+xoff], v1 = x4[ts[bi]*h4+xoff+4u];
+                sg0[bi]+=dot(qg00,v0)+dot(qg01,v1); sg1[bi]+=dot(qg10,v0)+dot(qg11,v1);
+                su0[bi]+=dot(qu00,v0)+dot(qu01,v1); su1[bi]+=dot(qu10,v0)+dot(qu11,v1);
+            }
         }
 #else
         uint lane8 = lane & 7u;
         for (uint k = lane >> 3u; k < kb; k += 4u) {
             uint boff = k * 34u, xoff = 8u * k + lane8;
-            vec4 a = x4[t0*h4+xoff], bv = x4[t1*h4+xoff], cv = x4[t2*h4+xoff], dv = x4[t3*h4+xoff];
-            int pk; vec4 q;
+            int pk;
             pk = int(wgu_u32(g0+boff+2u+4u*lane8));
-            q = vec4(bitfieldExtract(pk,0,8),bitfieldExtract(pk,8,8),bitfieldExtract(pk,16,8),bitfieldExtract(pk,24,8))*wgu_f16(g0+boff);
-            sg0[0]+=dot(q,a); sg0[1]+=dot(q,bv); sg0[2]+=dot(q,cv); sg0[3]+=dot(q,dv);
+            vec4 qg0 = vec4(bitfieldExtract(pk,0,8),bitfieldExtract(pk,8,8),bitfieldExtract(pk,16,8),bitfieldExtract(pk,24,8))*wgu_f16(g0+boff);
             pk = int(wgu_u32(g1+boff+2u+4u*lane8));
-            q = vec4(bitfieldExtract(pk,0,8),bitfieldExtract(pk,8,8),bitfieldExtract(pk,16,8),bitfieldExtract(pk,24,8))*wgu_f16(g1+boff);
-            sg1[0]+=dot(q,a); sg1[1]+=dot(q,bv); sg1[2]+=dot(q,cv); sg1[3]+=dot(q,dv);
+            vec4 qg1 = vec4(bitfieldExtract(pk,0,8),bitfieldExtract(pk,8,8),bitfieldExtract(pk,16,8),bitfieldExtract(pk,24,8))*wgu_f16(g1+boff);
             pk = int(wgu_u32(u0+boff+2u+4u*lane8));
-            q = vec4(bitfieldExtract(pk,0,8),bitfieldExtract(pk,8,8),bitfieldExtract(pk,16,8),bitfieldExtract(pk,24,8))*wgu_f16(u0+boff);
-            su0[0]+=dot(q,a); su0[1]+=dot(q,bv); su0[2]+=dot(q,cv); su0[3]+=dot(q,dv);
+            vec4 qu0 = vec4(bitfieldExtract(pk,0,8),bitfieldExtract(pk,8,8),bitfieldExtract(pk,16,8),bitfieldExtract(pk,24,8))*wgu_f16(u0+boff);
             pk = int(wgu_u32(u1+boff+2u+4u*lane8));
-            q = vec4(bitfieldExtract(pk,0,8),bitfieldExtract(pk,8,8),bitfieldExtract(pk,16,8),bitfieldExtract(pk,24,8))*wgu_f16(u1+boff);
-            su1[0]+=dot(q,a); su1[1]+=dot(q,bv); su1[2]+=dot(q,cv); su1[3]+=dot(q,dv);
+            vec4 qu1 = vec4(bitfieldExtract(pk,0,8),bitfieldExtract(pk,8,8),bitfieldExtract(pk,16,8),bitfieldExtract(pk,24,8))*wgu_f16(u1+boff);
+            for (uint bi = 0u; bi < nb; ++bi) {
+                vec4 v = x4[ts[bi]*h4+xoff];
+                sg0[bi]+=dot(qg0,v); sg1[bi]+=dot(qg1,v); su0[bi]+=dot(qu0,v); su1[bi]+=dot(qu1,v);
+            }
         }
 #endif
         for (uint bi = 0u; bi < nb; ++bi) {
@@ -948,8 +989,8 @@ layout(push_constant) uniform Push {
     uint pad0;
 } p;
 DEF_READERS(wd, Wd)
-shared uint hit_ts[64];
-shared float hit_w[64];
+shared uint hit_ts[128];
+shared float hit_w[128];
 shared uint n_hits;
 
 void main() {
@@ -957,17 +998,16 @@ void main() {
     uint T = p.meta >> 8u;
     uint e = gl_WorkGroupID.y;
     uint tid = gl_LocalInvocationID.x;
-    if (tid == 0u) {
-        uint cnt = 0u;
-        for (uint t = 0u; t < T; ++t) {
-            for (uint s = 0u; s < topK; ++s) {
-                uint ts = t * topK + s;
-                if (top_ids[ts] == e) {
-                    hit_ts[cnt] = ts; hit_w[cnt] = top_weights[ts]; cnt++; break;
-                }
+    if (tid == 0u) n_hits = 0u;
+    barrier();
+    for (uint t = tid; t < T; t += 128u) {
+        for (uint s = 0u; s < topK; ++s) {
+            uint ts = t * topK + s;
+            if (top_ids[ts] == e) {
+                uint idx = atomicAdd(n_hits, 1u);
+                hit_ts[idx] = ts; hit_w[idx] = top_weights[ts]; break;
             }
         }
-        n_hits = cnt;
     }
     barrier();
     uint nh = n_hits;
@@ -979,43 +1019,41 @@ void main() {
     uint kb = p.expertFfn >> 5u, f4 = p.expertFfn >> 2u;
     uint d0 = e * p.expBytes + row0 * p.rowBytes;
     uint d1 = has_r1 ? (d0 + p.rowBytes) : d0;
-    for (uint b0 = 0u; b0 < nh; b0 += 4u) {
-        uint nb = min(4u, nh - b0);
-        uint ts0 = hit_ts[b0];
-        uint ts1 = (nb > 1u) ? hit_ts[b0 + 1u] : ts0;
-        uint ts2 = (nb > 2u) ? hit_ts[b0 + 2u] : ts0;
-        uint ts3 = (nb > 3u) ? hit_ts[b0 + 3u] : ts0;
-        float acc0[4] = float[4](0.0,0.0,0.0,0.0), acc1[4] = float[4](0.0,0.0,0.0,0.0);
+    for (uint b0 = 0u; b0 < nh; b0 += 8u) {
+        uint nb = min(8u, nh - b0);
+        uint tss[8];
+        for (uint i = 0u; i < 8u; ++i) tss[i] = (i < nb) ? hit_ts[b0 + i] : hit_ts[b0];
+        float acc0[8] = float[8](0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0);
+        float acc1[8] = float[8](0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0);
 #if defined(SHADER_ink_down_iq4nl_b)
         uint lane4 = lane & 3u;
         for (uint k = lane >> 2u; k < kb; k += 8u) {
             uint boff = k * 18u, moff = 8u * k + lane4;
-            vec4 a0 = m4[ts0*f4+moff], a1 = m4[ts0*f4+moff+4u];
-            vec4 b_0 = m4[ts1*f4+moff], b_1 = m4[ts1*f4+moff+4u];
-            vec4 c0 = m4[ts2*f4+moff], c1 = m4[ts2*f4+moff+4u];
-            vec4 e0 = m4[ts3*f4+moff], e1 = m4[ts3*f4+moff+4u];
-            uint pk; float sc; vec4 q0, q1;
+            uint pk; float sc;
             sc = wd_f16(d0+boff); pk = wd_u32(d0+boff+2u+4u*lane4);
-            q0 = vec4(KVALUES_IQ4NL[pk&15u],KVALUES_IQ4NL[(pk>>8u)&15u],KVALUES_IQ4NL[(pk>>16u)&15u],KVALUES_IQ4NL[(pk>>24u)&15u])*sc;
-            q1 = vec4(KVALUES_IQ4NL[(pk>>4u)&15u],KVALUES_IQ4NL[(pk>>12u)&15u],KVALUES_IQ4NL[(pk>>20u)&15u],KVALUES_IQ4NL[pk>>28u])*sc;
-            acc0[0]+=dot(q0,a0)+dot(q1,a1); acc0[1]+=dot(q0,b_0)+dot(q1,b_1); acc0[2]+=dot(q0,c0)+dot(q1,c1); acc0[3]+=dot(q0,e0)+dot(q1,e1);
+            vec4 q00 = vec4(KVALUES_IQ4NL[pk&15u],KVALUES_IQ4NL[(pk>>8u)&15u],KVALUES_IQ4NL[(pk>>16u)&15u],KVALUES_IQ4NL[(pk>>24u)&15u])*sc;
+            vec4 q01 = vec4(KVALUES_IQ4NL[(pk>>4u)&15u],KVALUES_IQ4NL[(pk>>12u)&15u],KVALUES_IQ4NL[(pk>>20u)&15u],KVALUES_IQ4NL[pk>>28u])*sc;
             sc = wd_f16(d1+boff); pk = wd_u32(d1+boff+2u+4u*lane4);
-            q0 = vec4(KVALUES_IQ4NL[pk&15u],KVALUES_IQ4NL[(pk>>8u)&15u],KVALUES_IQ4NL[(pk>>16u)&15u],KVALUES_IQ4NL[(pk>>24u)&15u])*sc;
-            q1 = vec4(KVALUES_IQ4NL[(pk>>4u)&15u],KVALUES_IQ4NL[(pk>>12u)&15u],KVALUES_IQ4NL[(pk>>20u)&15u],KVALUES_IQ4NL[pk>>28u])*sc;
-            acc1[0]+=dot(q0,a0)+dot(q1,a1); acc1[1]+=dot(q0,b_0)+dot(q1,b_1); acc1[2]+=dot(q0,c0)+dot(q1,c1); acc1[3]+=dot(q0,e0)+dot(q1,e1);
+            vec4 q10 = vec4(KVALUES_IQ4NL[pk&15u],KVALUES_IQ4NL[(pk>>8u)&15u],KVALUES_IQ4NL[(pk>>16u)&15u],KVALUES_IQ4NL[(pk>>24u)&15u])*sc;
+            vec4 q11 = vec4(KVALUES_IQ4NL[(pk>>4u)&15u],KVALUES_IQ4NL[(pk>>12u)&15u],KVALUES_IQ4NL[(pk>>20u)&15u],KVALUES_IQ4NL[pk>>28u])*sc;
+            for (uint bi = 0u; bi < nb; ++bi) {
+                vec4 v0 = m4[tss[bi]*f4+moff], v1 = m4[tss[bi]*f4+moff+4u];
+                acc0[bi]+=dot(q00,v0)+dot(q01,v1); acc1[bi]+=dot(q10,v0)+dot(q11,v1);
+            }
         }
 #else
         uint lane8 = lane & 7u;
         for (uint k = lane >> 3u; k < kb; k += 4u) {
             uint boff = k * 34u, moff = 8u * k + lane8;
-            vec4 a = m4[ts0*f4+moff], bv = m4[ts1*f4+moff], cv = m4[ts2*f4+moff], dv = m4[ts3*f4+moff];
-            int pk; vec4 q;
+            int pk;
             pk = int(wd_u32(d0+boff+2u+4u*lane8));
-            q = vec4(bitfieldExtract(pk,0,8),bitfieldExtract(pk,8,8),bitfieldExtract(pk,16,8),bitfieldExtract(pk,24,8))*wd_f16(d0+boff);
-            acc0[0]+=dot(q,a); acc0[1]+=dot(q,bv); acc0[2]+=dot(q,cv); acc0[3]+=dot(q,dv);
+            vec4 q0 = vec4(bitfieldExtract(pk,0,8),bitfieldExtract(pk,8,8),bitfieldExtract(pk,16,8),bitfieldExtract(pk,24,8))*wd_f16(d0+boff);
             pk = int(wd_u32(d1+boff+2u+4u*lane8));
-            q = vec4(bitfieldExtract(pk,0,8),bitfieldExtract(pk,8,8),bitfieldExtract(pk,16,8),bitfieldExtract(pk,24,8))*wd_f16(d1+boff);
-            acc1[0]+=dot(q,a); acc1[1]+=dot(q,bv); acc1[2]+=dot(q,cv); acc1[3]+=dot(q,dv);
+            vec4 q1 = vec4(bitfieldExtract(pk,0,8),bitfieldExtract(pk,8,8),bitfieldExtract(pk,16,8),bitfieldExtract(pk,24,8))*wd_f16(d1+boff);
+            for (uint bi = 0u; bi < nb; ++bi) {
+                vec4 v = m4[tss[bi]*f4+moff];
+                acc0[bi]+=dot(q0,v); acc1[bi]+=dot(q1,v);
+            }
         }
 #endif
         for (uint bi = 0u; bi < nb; ++bi) {
