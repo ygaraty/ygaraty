@@ -494,6 +494,7 @@ kernel void ink_router_topk(device const float *x [[buffer(0)]],
 
 // ---------------------------------------------------------------------------
 // 11. Inkling-2 MoE Fused Gate+Up + SiTU Activation (IQ4_NL and Q8_0)
+//     Vectorized 4-stream interleaved DRAM MLP with 32-bit coalesced loads
 // ---------------------------------------------------------------------------
 struct InkMoeParams {
     uint hidden, expertFfn, topK, rowBytes;
@@ -502,90 +503,191 @@ struct InkMoeParams {
     uint pad0;
 };
 
-static inline float eval_iq4nl_row(device const uchar *row, device const float *x, uint k_blocks32, uint lane) {
-    float acc = 0.0f;
-    uint lo_idx = (lane < 16u) ? lane : (lane - 16u);
-    bool hi_nib = (lane >= 16u);
-    for (uint k = 0u; k < k_blocks32; ++k) {
-        device const uchar *b = row + k * 18u;
-        float d = float(*reinterpret_cast<device const half *>(b));
-        uchar pk = b[2u + lo_idx];
-        uint q = hi_nib ? (pk >> 4u) : (pk & 15u);
-        acc += d * float(KVALUES_IQ4NL[q]) * x[32u * k + lane];
+static inline float iq4nl_dot4(device const uchar *b, uint lane4, float4 v0, float4 v1) {
+    float d = float(*reinterpret_cast<device const half *>(b));
+    uchar4 pk = *reinterpret_cast<device const packed_uchar4 *>(b + 2u + 4u * lane4);
+    float4 q0 = float4(KVALUES_IQ4NL[pk.x & 15u], KVALUES_IQ4NL[pk.y & 15u],
+                       KVALUES_IQ4NL[pk.z & 15u], KVALUES_IQ4NL[pk.w & 15u]);
+    float4 q1 = float4(KVALUES_IQ4NL[pk.x >> 4u], KVALUES_IQ4NL[pk.y >> 4u],
+                       KVALUES_IQ4NL[pk.z >> 4u], KVALUES_IQ4NL[pk.w >> 4u]);
+    return d * (dot(q0, v0) + dot(q1, v1));
+}
+
+static inline float q8_0_dot4(device const uchar *b, uint lane8, float4 v) {
+    float d = float(*reinterpret_cast<device const half *>(b));
+    char4 q = *reinterpret_cast<device const packed_char4 *>(b + 2u + 4u * lane8);
+    return d * dot(float4(q), v);
+}
+
+kernel void ink_fgu_iq4nl(device const uchar *Wgu [[buffer(0)]],
+                          device const float *x [[buffer(1)]],
+                          device const uint *top_ids [[buffer(2)]],
+                          device float *mid [[buffer(3)]],
+                          constant InkMoeParams &p [[buffer(4)]],
+                          uint2 tg [[threadgroup_position_in_grid]],
+                          uint simd [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    uint row0 = tg.x * 8u + simd * 2u;
+    if (row0 >= p.expertFfn) return;
+    bool has_r1 = (row0 + 1u) < p.expertFfn;
+    uint slot = tg.y;
+    uint e = top_ids[slot];
+    uint kb = p.hidden >> 5u;
+    uint lane4 = lane & 3u;
+    device const float4 *x4 = reinterpret_cast<device const float4 *>(x);
+    device const uchar *ebase = Wgu + ulong(e) * p.expBytes;
+    device const uchar *g0 = ebase + ulong(row0) * p.rowBytes;
+    device const uchar *g1 = has_r1 ? (g0 + p.rowBytes) : g0;
+    device const uchar *u0 = ebase + ulong(p.expertFfn + row0) * p.rowBytes;
+    device const uchar *u1 = has_r1 ? (u0 + p.rowBytes) : u0;
+    float sg0 = 0.0f, sg1 = 0.0f, su0 = 0.0f, su1 = 0.0f;
+    for (uint k = lane >> 2u; k < kb; k += 8u) {
+        float4 v0 = x4[8u * k + lane4];
+        float4 v1 = x4[8u * k + 4u + lane4];
+        uint boff = k * 18u;
+        sg0 += iq4nl_dot4(g0 + boff, lane4, v0, v1);
+        sg1 += iq4nl_dot4(g1 + boff, lane4, v0, v1);
+        su0 += iq4nl_dot4(u0 + boff, lane4, v0, v1);
+        su1 += iq4nl_dot4(u1 + boff, lane4, v0, v1);
     }
-    return simd_sum(acc);
-}
-
-static inline float eval_q8_0_row(device const uchar *row, device const float *x, uint k_blocks32, uint lane) {
-    float acc = 0.0f;
-    for (uint k = 0u; k < k_blocks32; ++k) {
-        device const uchar *b = row + k * 34u;
-        float d = float(*reinterpret_cast<device const half *>(b));
-        acc += d * float(reinterpret_cast<device const char *>(b + 2u)[lane]) * x[32u * k + lane];
+    sg0 = simd_sum(sg0);
+    sg1 = simd_sum(sg1);
+    su0 = simd_sum(su0);
+    su1 = simd_sum(su1);
+    if (lane == 0u) {
+        ulong mbase = ulong(slot) * p.expertFfn + row0;
+        float sig0 = 1.0f / (1.0f + exp(-sg0));
+        mid[mbase] = (p.beta * tanh(sg0 / p.beta)) * sig0 * (p.linBeta * tanh(su0 / p.linBeta));
+        if (has_r1) {
+            float sig1 = 1.0f / (1.0f + exp(-sg1));
+            mid[mbase + 1u] = (p.beta * tanh(sg1 / p.beta)) * sig1 * (p.linBeta * tanh(su1 / p.linBeta));
+        }
     }
-    return simd_sum(acc);
 }
 
-#define DEFINE_INK_FGU(SUFFIX, EVAL_ROW) \
-kernel void ink_fgu_##SUFFIX(device const uchar *Wgu [[buffer(0)]], \
-                             device const float *x [[buffer(1)]], \
-                             device const uint *top_ids [[buffer(2)]], \
-                             device float *mid [[buffer(3)]], \
-                             constant InkMoeParams &p [[buffer(4)]], \
-                             uint2 tg [[threadgroup_position_in_grid]], \
-                             uint simd [[simdgroup_index_in_threadgroup]], \
-                             uint lane [[thread_index_in_simdgroup]]) { \
-    uint row0 = tg.x * 8u + simd * 2u; \
-    if (row0 >= p.expertFfn) return; \
-    uint slot = tg.y; \
-    uint e = top_ids[slot]; \
-    uint kb = p.hidden >> 5u; \
-    device const uchar *ebase = Wgu + ulong(e) * p.expBytes; \
-    for (uint dr = 0u; dr < 2u; ++dr) { \
-        uint r = row0 + dr; \
-        if (r >= p.expertFfn) break; \
-        float g = EVAL_ROW(ebase + ulong(r) * p.rowBytes, x, kb, lane); \
-        float u = EVAL_ROW(ebase + ulong(p.expertFfn + r) * p.rowBytes, x, kb, lane); \
-        if (lane == 0u) { \
-            float sig_g = 1.0f / (1.0f + exp(-g)); \
-            float situ = (p.beta * tanh(g / p.beta)) * sig_g * (p.linBeta * tanh(u / p.linBeta)); \
-            mid[ulong(slot) * p.expertFfn + r] = situ; \
-        } \
-    } \
+kernel void ink_fgu_q8_0(device const uchar *Wgu [[buffer(0)]],
+                         device const float *x [[buffer(1)]],
+                         device const uint *top_ids [[buffer(2)]],
+                         device float *mid [[buffer(3)]],
+                         constant InkMoeParams &p [[buffer(4)]],
+                         uint2 tg [[threadgroup_position_in_grid]],
+                         uint simd [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    uint row0 = tg.x * 8u + simd * 2u;
+    if (row0 >= p.expertFfn) return;
+    bool has_r1 = (row0 + 1u) < p.expertFfn;
+    uint slot = tg.y;
+    uint e = top_ids[slot];
+    uint kb = p.hidden >> 5u;
+    uint lane8 = lane & 7u;
+    device const float4 *x4 = reinterpret_cast<device const float4 *>(x);
+    device const uchar *ebase = Wgu + ulong(e) * p.expBytes;
+    device const uchar *g0 = ebase + ulong(row0) * p.rowBytes;
+    device const uchar *g1 = has_r1 ? (g0 + p.rowBytes) : g0;
+    device const uchar *u0 = ebase + ulong(p.expertFfn + row0) * p.rowBytes;
+    device const uchar *u1 = has_r1 ? (u0 + p.rowBytes) : u0;
+    float sg0 = 0.0f, sg1 = 0.0f, su0 = 0.0f, su1 = 0.0f;
+    for (uint k = lane >> 3u; k < kb; k += 4u) {
+        float4 v = x4[8u * k + lane8];
+        uint boff = k * 34u;
+        sg0 += q8_0_dot4(g0 + boff, lane8, v);
+        sg1 += q8_0_dot4(g1 + boff, lane8, v);
+        su0 += q8_0_dot4(u0 + boff, lane8, v);
+        su1 += q8_0_dot4(u1 + boff, lane8, v);
+    }
+    sg0 = simd_sum(sg0);
+    sg1 = simd_sum(sg1);
+    su0 = simd_sum(su0);
+    su1 = simd_sum(su1);
+    if (lane == 0u) {
+        ulong mbase = ulong(slot) * p.expertFfn + row0;
+        float sig0 = 1.0f / (1.0f + exp(-sg0));
+        mid[mbase] = (p.beta * tanh(sg0 / p.beta)) * sig0 * (p.linBeta * tanh(su0 / p.linBeta));
+        if (has_r1) {
+            float sig1 = 1.0f / (1.0f + exp(-sg1));
+            mid[mbase + 1u] = (p.beta * tanh(sg1 / p.beta)) * sig1 * (p.linBeta * tanh(su1 / p.linBeta));
+        }
+    }
 }
 
-DEFINE_INK_FGU(iq4nl, eval_iq4nl_row)
-DEFINE_INK_FGU(q8_0, eval_q8_0_row)
-
-#define DEFINE_INK_DOWN(SUFFIX, EVAL_ROW) \
-kernel void ink_down_##SUFFIX(device const uchar *Wd [[buffer(0)]], \
-                              device const float *mid [[buffer(1)]], \
-                              device const uint *top_ids [[buffer(2)]], \
-                              device const float *top_weights [[buffer(3)]], \
-                              device float *out [[buffer(4)]], \
-                              constant InkMoeParams &p [[buffer(5)]], \
-                              uint tg [[threadgroup_position_in_grid]], \
-                              uint simd [[simdgroup_index_in_threadgroup]], \
-                              uint lane [[thread_index_in_simdgroup]]) { \
-    uint row0 = tg * 8u + simd * 2u; \
-    if (row0 >= p.hidden) return; \
-    uint kb = p.expertFfn >> 5u; \
-    for (uint dr = 0u; dr < 2u; ++dr) { \
-        uint r = row0 + dr; \
-        if (r >= p.hidden) break; \
-        float tot = 0.0f; \
-        for (uint slot = 0u; slot < p.topK; ++slot) { \
-            uint e = top_ids[slot]; \
-            float w = top_weights[slot]; \
-            device const uchar *drow = Wd + ulong(e) * p.expBytes + ulong(r) * p.rowBytes; \
-            tot += w * EVAL_ROW(drow, mid + ulong(slot) * p.expertFfn, kb, lane); \
-        } \
-        if (lane == 0u) out[r] = tot; \
-    } \
+kernel void ink_down_iq4nl(device const uchar *Wd [[buffer(0)]],
+                           device const float *mid [[buffer(1)]],
+                           device const uint *top_ids [[buffer(2)]],
+                           device const float *top_weights [[buffer(3)]],
+                           device float *out [[buffer(4)]],
+                           constant InkMoeParams &p [[buffer(5)]],
+                           uint tg [[threadgroup_position_in_grid]],
+                           uint simd [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    uint row0 = tg * 8u + simd * 2u;
+    if (row0 >= p.hidden) return;
+    bool has_r1 = (row0 + 1u) < p.hidden;
+    uint kb = p.expertFfn >> 5u;
+    uint lane4 = lane & 3u;
+    float tot0 = 0.0f, tot1 = 0.0f;
+    for (uint slot = 0u; slot < p.topK; ++slot) {
+        uint e = top_ids[slot];
+        float w = top_weights[slot];
+        device const float4 *m4 = reinterpret_cast<device const float4 *>(mid + ulong(slot) * p.expertFfn);
+        device const uchar *d0 = Wd + ulong(e) * p.expBytes + ulong(row0) * p.rowBytes;
+        device const uchar *d1 = has_r1 ? (d0 + p.rowBytes) : d0;
+        float acc0 = 0.0f, acc1 = 0.0f;
+        for (uint k = lane >> 2u; k < kb; k += 8u) {
+            float4 v0 = m4[8u * k + lane4];
+            float4 v1 = m4[8u * k + 4u + lane4];
+            uint boff = k * 18u;
+            acc0 += iq4nl_dot4(d0 + boff, lane4, v0, v1);
+            acc1 += iq4nl_dot4(d1 + boff, lane4, v0, v1);
+        }
+        tot0 += w * acc0;
+        tot1 += w * acc1;
+    }
+    tot0 = simd_sum(tot0);
+    tot1 = simd_sum(tot1);
+    if (lane == 0u) {
+        out[row0] = tot0;
+        if (has_r1) out[row0 + 1u] = tot1;
+    }
 }
 
-DEFINE_INK_DOWN(iq4nl, eval_iq4nl_row)
-DEFINE_INK_DOWN(q8_0, eval_q8_0_row)
+kernel void ink_down_q8_0(device const uchar *Wd [[buffer(0)]],
+                          device const float *mid [[buffer(1)]],
+                          device const uint *top_ids [[buffer(2)]],
+                          device const float *top_weights [[buffer(3)]],
+                          device float *out [[buffer(4)]],
+                          constant InkMoeParams &p [[buffer(5)]],
+                          uint tg [[threadgroup_position_in_grid]],
+                          uint simd [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    uint row0 = tg * 8u + simd * 2u;
+    if (row0 >= p.hidden) return;
+    bool has_r1 = (row0 + 1u) < p.hidden;
+    uint kb = p.expertFfn >> 5u;
+    uint lane8 = lane & 7u;
+    float tot0 = 0.0f, tot1 = 0.0f;
+    for (uint slot = 0u; slot < p.topK; ++slot) {
+        uint e = top_ids[slot];
+        float w = top_weights[slot];
+        device const float4 *m4 = reinterpret_cast<device const float4 *>(mid + ulong(slot) * p.expertFfn);
+        device const uchar *d0 = Wd + ulong(e) * p.expBytes + ulong(row0) * p.rowBytes;
+        device const uchar *d1 = has_r1 ? (d0 + p.rowBytes) : d0;
+        float acc0 = 0.0f, acc1 = 0.0f;
+        for (uint k = lane >> 3u; k < kb; k += 4u) {
+            float4 v = m4[8u * k + lane8];
+            uint boff = k * 34u;
+            acc0 += q8_0_dot4(d0 + boff, lane8, v);
+            acc1 += q8_0_dot4(d1 + boff, lane8, v);
+        }
+        tot0 += w * acc0;
+        tot1 += w * acc1;
+    }
+    tot0 = simd_sum(tot0);
+    tot1 = simd_sum(tot1);
+    if (lane == 0u) {
+        out[row0] = tot0;
+        if (has_r1) out[row0 + 1u] = tot1;
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 12. Stream Copy / Residual Add & Final Logit Softcap
@@ -641,6 +743,101 @@ kernel void ink_dense_gemv_iq4nl(device const uchar *W [[buffer(0)]],
     uint row = tg.x * 4u + simd;
     uint t = tg.y;
     if (row >= p.rows || t >= p.tokens) return;
-    float v = eval_iq4nl_row(W + ulong(row) * p.rowBytes, x + ulong(t) * p.cols, p.cols >> 5u, lane);
+    uint kb = p.cols >> 5u;
+    uint lane4 = lane & 3u;
+    device const float4 *x4 = reinterpret_cast<device const float4 *>(x + ulong(t) * p.cols);
+    device const uchar *wrow = W + ulong(row) * p.rowBytes;
+    float acc = 0.0f;
+    for (uint k = lane >> 2u; k < kb; k += 8u) {
+        float4 v0 = x4[8u * k + lane4];
+        float4 v1 = x4[8u * k + 4u + lane4];
+        acc += iq4nl_dot4(wrow + k * 18u, lane4, v0, v1);
+    }
+    float v = simd_sum(acc);
     if (lane == 0u) y[ulong(t) * p.rows + row] = v;
+}
+
+kernel void ink_dense_gemv_q8_0(device const uchar *W [[buffer(0)]],
+                                device const float *x [[buffer(1)]],
+                                device float *y [[buffer(2)]],
+                                constant InkDenseGemvParams &p [[buffer(3)]],
+                                uint2 tg [[threadgroup_position_in_grid]],
+                                uint simd [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    uint row0 = tg.x * 8u + simd * 2u;
+    uint t = tg.y;
+    if (row0 >= p.rows || t >= p.tokens) return;
+    bool has_r1 = (row0 + 1u) < p.rows;
+    uint kb = p.cols >> 5u;
+    uint lane8 = lane & 7u;
+    device const float4 *x4 = reinterpret_cast<device const float4 *>(x + ulong(t) * p.cols);
+    device const uchar *w0 = W + ulong(row0) * p.rowBytes;
+    device const uchar *w1 = has_r1 ? (w0 + p.rowBytes) : w0;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint k = lane >> 3u; k < kb; k += 4u) {
+        float4 v = x4[8u * k + lane8];
+        uint boff = k * 34u;
+        acc0 += q8_0_dot4(w0 + boff, lane8, v);
+        acc1 += q8_0_dot4(w1 + boff, lane8, v);
+    }
+    acc0 = simd_sum(acc0);
+    acc1 = simd_sum(acc1);
+    if (lane == 0u) {
+        ulong ybase = ulong(t) * p.rows + row0;
+        y[ybase] = acc0;
+        if (has_r1) y[ybase + 1u] = acc1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. Fused 3-Matrix Q8_0 Projection (e.g. Q+R+Gate or K+V+Sinks)
+// ---------------------------------------------------------------------------
+struct InkProj3Params {
+    uint cols, rowBytes, rows0, rows1;
+    uint rows2, xOff0, xOff1, xOff2;
+};
+
+kernel void ink_proj3_q8_0(device const uchar *W0 [[buffer(0)]],
+                           device const uchar *W1 [[buffer(1)]],
+                           device const uchar *W2 [[buffer(2)]],
+                           device const float *x [[buffer(3)]],
+                           device float *y0 [[buffer(4)]],
+                           device float *y1 [[buffer(5)]],
+                           device float *y2 [[buffer(6)]],
+                           constant InkProj3Params &p [[buffer(7)]],
+                           uint tg [[threadgroup_position_in_grid]],
+                           uint simd [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    uint g_row = tg * 8u + simd * 2u;
+    uint total = p.rows0 + p.rows1 + p.rows2;
+    if (g_row >= total) return;
+    device const uchar *W;
+    device float *Y;
+    uint r, m_rows, x_off;
+    if (g_row < p.rows0) {
+        W = W0; Y = y0; r = g_row; m_rows = p.rows0; x_off = p.xOff0;
+    } else if (g_row < p.rows0 + p.rows1) {
+        W = W1; Y = y1; r = g_row - p.rows0; m_rows = p.rows1; x_off = p.xOff1;
+    } else {
+        W = W2; Y = y2; r = g_row - p.rows0 - p.rows1; m_rows = p.rows2; x_off = p.xOff2;
+    }
+    bool has_r1 = (r + 1u) < m_rows;
+    uint kb = p.cols >> 5u;
+    uint lane8 = lane & 7u;
+    device const float4 *x4 = reinterpret_cast<device const float4 *>(x + x_off);
+    device const uchar *w0 = W + ulong(r) * p.rowBytes;
+    device const uchar *w1 = has_r1 ? (w0 + p.rowBytes) : w0;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint k = lane >> 3u; k < kb; k += 4u) {
+        float4 v = x4[8u * k + lane8];
+        uint boff = k * 34u;
+        acc0 += q8_0_dot4(w0 + boff, lane8, v);
+        acc1 += q8_0_dot4(w1 + boff, lane8, v);
+    }
+    acc0 = simd_sum(acc0);
+    acc1 = simd_sum(acc1);
+    if (lane == 0u) {
+        Y[r] = acc0;
+        if (has_r1) Y[r + 1u] = acc1;
+    }
 }

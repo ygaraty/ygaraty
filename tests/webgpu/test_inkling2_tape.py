@@ -154,11 +154,18 @@ class Inkling2NativeTapeTests(unittest.TestCase):
             "ink_down_q8_0",
             "ink_stream_op",
             "ink_softcap",
+            "ink_dense_gemv_q8_0",
+            "ink_proj3_q8_0",
         ):
             self.assertIn(expected, kernels)
         self.assertIn("ids", portable)
         self.assertIn("logits", portable)
         self.assertIn("token", portable)
+        self.assertIn("prefillSingle", portable)
+        self.assertLess(
+            len(portable["prefillSingle"][0]["commands"]),
+            len(portable["programs"][0][0]["commands"]),
+        )
         self.assertEqual(len(portable["recurrentStates"]), 48 * 4)
 
     def test_two_worker_split_0_18_24(self):

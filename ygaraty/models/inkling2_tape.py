@@ -16,6 +16,7 @@ Follows `inkling2_gguf.py` (DO-95) operation-by-operation:
 
 from __future__ import annotations
 
+import copy
 import struct
 from collections.abc import Mapping
 from pathlib import Path
@@ -229,12 +230,21 @@ def lower_inkling2_to_stage_ir(
     def _dense_gemv(tensor_name: str, src_buf: str, src_off_elems: int, dst_buf: str):
         meta = tensors[tensor_name]
         kind = meta["kind"]
-        if kind not in DENSE_GEMV:
-            raise ValueError(f"{tensor_name}: unsupported dense format {kind}")
         rows, cols = meta["shape"]
         row_bytes = int(meta["nbytes"]) // rows
         w = _weight(f"w_{tensor_name}", tensor_name)
         slices = {src_buf: (src_off_elems * 4, cols * 4)} if src_off_elems else None
+        if kind == "Q8_0":
+            builder.emit_dispatch(
+                "ink_dense_gemv_q8_0",
+                [w, src_buf, dst_buf],
+                (_ceildiv(rows, 8), 1, 1),
+                slices=slices,
+                push=[rows, cols, row_bytes, 1, 0, 0, 0, 0],
+            )
+            return
+        if kind not in DENSE_GEMV:
+            raise ValueError(f"{tensor_name}: unsupported dense format {kind}")
         builder.emit_dispatch(
             DENSE_GEMV[kind],
             [w, src_buf, dst_buf],
@@ -242,6 +252,36 @@ def lower_inkling2_to_stage_ir(
             slices=slices,
             push=[rows, cols, row_bytes, 1, 0, 0, 0, 0],
         )
+
+    def _proj3_or_gemv(
+        t0: str, off0: int, dst0: str,
+        t1: str, off1: int, dst1: str,
+        t2: str, off2: int, dst2: str,
+        src_buf: str,
+    ):
+        m0, m1, m2 = tensors[t0], tensors[t1], tensors[t2]
+        r0, c0 = m0["shape"]
+        r1, c1 = m1["shape"]
+        r2, c2 = m2["shape"]
+        if (
+            m0["kind"] == m1["kind"] == m2["kind"] == "Q8_0"
+            and c0 == c1 == c2
+            and (r0 & 1) == 0 and (r1 & 1) == 0
+        ):
+            row_bytes = int(m0["nbytes"]) // r0
+            w0 = _weight(f"w_{t0}", t0)
+            w1 = _weight(f"w_{t1}", t1)
+            w2 = _weight(f"w_{t2}", t2)
+            builder.emit_dispatch(
+                "ink_proj3_q8_0",
+                [w0, w1, w2, src_buf, dst0, dst1, dst2],
+                (_ceildiv(r0 + r1 + r2, 8), 1, 1),
+                push=[c0, row_bytes, r0, r1, r2, off0, off1, off2],
+            )
+            return
+        _dense_gemv(t0, src_buf, off0, dst0)
+        _dense_gemv(t1, src_buf, off1, dst1)
+        _dense_gemv(t2, src_buf, off2, dst2)
 
     def _emit_mix(slot_list: list[int], query_tensor: str, n_queries: int, dst_buf: str):
         if len(slot_list) > 8:
@@ -371,12 +411,18 @@ def lower_inkling2_to_stage_ir(
         off_v = 0 if distinct == 1 else 2 * hidden
 
         # 4. Q, K, V, R, Sinks, Gate projections (+ dynamic conv taps on full layers)
-        _dense_gemv(pref + "attn_q.weight", "xin_buf", off_q, "q_buf")
-        _dense_gemv(pref + "attn_k.weight", "xin_buf", off_k, "k_raw")
-        _dense_gemv(pref + "attn_v.weight", "xin_buf", off_v, "v_raw")
-        _dense_gemv(pref + "attn_rel.weight", "xin_buf", off_q, "r_buf")
-        _dense_gemv(pref + "attn_sink_proj.weight", "xin_buf", off_q, "sinks_buf")
-        _dense_gemv(pref + "attn_gate.weight", "xin_buf", off_q, "gate_buf")
+        _proj3_or_gemv(
+            pref + "attn_q.weight", off_q, "q_buf",
+            pref + "attn_rel.weight", off_q, "r_buf",
+            pref + "attn_gate.weight", off_q, "gate_buf",
+            "xin_buf",
+        )
+        _proj3_or_gemv(
+            pref + "attn_k.weight", off_k, "k_raw",
+            pref + "attn_v.weight", off_v, "v_raw",
+            pref + "attn_sink_proj.weight", off_q, "sinks_buf",
+            "xin_buf",
+        )
         if not is_sliding:
             _dense_gemv(pref + "attn_k_conv_proj.weight", "xin_buf", off_k, "dyn_k")
             _dense_gemv(pref + "attn_v_conv_proj.weight", "xin_buf", off_v, "dyn_v")
@@ -525,6 +571,9 @@ def lower_inkling2_to_stage_ir(
     # Post-loop layers [max(first, loop_end), last)
     for il in range(max(first, loop_end), last):
         _emit_visit(il, 0, False)
+
+    if first == 0 and last == num_layers:
+        builder.data["prefillSingle"] = copy.deepcopy(decode_program)
 
     if last == num_layers:
         _emit_mix([*blocks, cur], "output_res_query.weight", 1, "mix_buf")

@@ -19,12 +19,17 @@ uint PFX##_u16(uint o) { \
     if (s <= 16u) return (ARR[i] >> s) & 0xffffu; \
     return ((ARR[i] >> 24u) | (ARR[i + 1u] << 8u)) & 0xffffu; \
 } \
+uint PFX##_u32(uint o) { \
+    uint s = (o & 3u) * 8u; uint i = o >> 2u; \
+    return (s == 0u) ? ARR[i] : ((ARR[i] >> s) | (ARR[i + 1u] << (32u - s))); \
+} \
 float PFX##_f16(uint o) { return f16_value(PFX##_u16(o)); }
 
 #if defined(SHADER_ink_attention_tile) || defined(SHADER_ink_router_topk) || \
     defined(SHADER_ink_fgu_iq4nl) || defined(SHADER_ink_fgu_q8_0) || \
     defined(SHADER_ink_down_iq4nl) || defined(SHADER_ink_down_q8_0) || \
-    defined(SHADER_ink_dense_gemv_iq4nl)
+    defined(SHADER_ink_dense_gemv_iq4nl) || defined(SHADER_ink_dense_gemv_q8_0) || \
+    defined(SHADER_ink_proj3_q8_0)
 shared float s_red32[128];
 float sum32(float x, uint tid) {
     if (gl_SubgroupSize >= 32u) {
@@ -645,12 +650,12 @@ void main() {
 #endif
 
 // ---------------------------------------------------------------------------
-// 11. Inkling-2 MoE Fused Gate+Up + SiTU (IQ4_NL and Q8_0)
+// 11. Inkling-2 MoE Fused Gate+Up + SiTU (IQ4_NL and Q8_0, 4-stream vectorized)
 // ---------------------------------------------------------------------------
 #if defined(SHADER_ink_fgu_iq4nl) || defined(SHADER_ink_fgu_q8_0)
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) readonly buffer WguBuf { uint Wgu[]; };
-layout(set = 0, binding = 1, std430) readonly buffer XBuf { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer XBuf { vec4 x4[]; };
 layout(set = 0, binding = 2, std430) readonly buffer IdsBuf { uint top_ids[]; };
 layout(set = 0, binding = 3, std430) writeonly buffer MidBuf { float mid[]; };
 layout(push_constant) uniform Push {
@@ -665,24 +670,26 @@ layout(push_constant) uniform Push {
 } p;
 DEF_READERS(wgu, Wgu)
 
-float eval_row(uint rbase, uint kb, uint lane, uint tid) {
-    float acc = 0.0;
-    uint lo_idx = (lane < 16u) ? lane : (lane - 16u);
-    bool hi_nib = (lane >= 16u);
-    for (uint k = 0u; k < kb; ++k) {
-        float xv = x[32u * k + lane];
 #if defined(SHADER_ink_fgu_iq4nl)
-        uint b = rbase + k * 18u;
-        uint pk = wgu_u8(b + 2u + lo_idx);
-        uint q = hi_nib ? (pk >> 4u) : (pk & 15u);
-        acc += wgu_f16(b) * float(KVALUES_IQ4NL[q]) * xv;
-#else
-        uint b = rbase + k * 34u;
-        acc += wgu_f16(b) * float(wgu_s8(b + 2u + lane)) * xv;
-#endif
-    }
-    return sum32(acc, tid);
+float iq4nl_dot4(uint b, uint lane4, vec4 v0, vec4 v1) {
+    float d = wgu_f16(b);
+    uint pk = wgu_u32(b + 2u + 4u * lane4);
+    uint b0 = pk & 255u, b1 = (pk >> 8u) & 255u, b2 = (pk >> 16u) & 255u, b3 = pk >> 24u;
+    vec4 q0 = vec4(KVALUES_IQ4NL[b0 & 15u], KVALUES_IQ4NL[b1 & 15u],
+                   KVALUES_IQ4NL[b2 & 15u], KVALUES_IQ4NL[b3 & 15u]);
+    vec4 q1 = vec4(KVALUES_IQ4NL[b0 >> 4u], KVALUES_IQ4NL[b1 >> 4u],
+                   KVALUES_IQ4NL[b2 >> 4u], KVALUES_IQ4NL[b3 >> 4u]);
+    return d * (dot(q0, v0) + dot(q1, v1));
 }
+#else
+float q8_0_dot4(uint b, uint lane8, vec4 v) {
+    float d = wgu_f16(b);
+    int pk = int(wgu_u32(b + 2u + 4u * lane8));
+    vec4 q = vec4(bitfieldExtract(pk, 0, 8), bitfieldExtract(pk, 8, 8),
+                  bitfieldExtract(pk, 16, 8), bitfieldExtract(pk, 24, 8));
+    return d * dot(q, v);
+}
+#endif
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
@@ -690,31 +697,61 @@ void main() {
     uint lane = tid & 31u;
     uint row0 = gl_WorkGroupID.x * 8u + sg * 2u;
     if (row0 >= p.expertFfn) return;
+    bool has_r1 = (row0 + 1u) < p.expertFfn;
     uint slot = gl_WorkGroupID.y;
     uint e = top_ids[slot];
     uint kb = p.hidden >> 5u;
     uint ebase = e * p.expBytes;
-    for (uint dr = 0u; dr < 2u; ++dr) {
-        uint r = row0 + dr;
-        if (r >= p.expertFfn) break;
-        float g = eval_row(ebase + r * p.rowBytes, kb, lane, tid);
-        float u = eval_row(ebase + (p.expertFfn + r) * p.rowBytes, kb, lane, tid);
-        if (lane == 0u) {
-            float sig_g = 1.0 / (1.0 + exp(-g));
-            float situ = (p.beta * tanh(g / p.beta)) * sig_g * (p.linBeta * tanh(u / p.linBeta));
-            mid[slot * p.expertFfn + r] = situ;
+    uint g0 = ebase + row0 * p.rowBytes;
+    uint g1 = has_r1 ? (g0 + p.rowBytes) : g0;
+    uint u0 = ebase + (p.expertFfn + row0) * p.rowBytes;
+    uint u1 = has_r1 ? (u0 + p.rowBytes) : u0;
+    float sg0 = 0.0, sg1 = 0.0, su0 = 0.0, su1 = 0.0;
+#if defined(SHADER_ink_fgu_iq4nl)
+    uint lane4 = lane & 3u;
+    for (uint k = lane >> 2u; k < kb; k += 8u) {
+        vec4 v0 = x4[8u * k + lane4];
+        vec4 v1 = x4[8u * k + 4u + lane4];
+        uint boff = k * 18u;
+        sg0 += iq4nl_dot4(g0 + boff, lane4, v0, v1);
+        sg1 += iq4nl_dot4(g1 + boff, lane4, v0, v1);
+        su0 += iq4nl_dot4(u0 + boff, lane4, v0, v1);
+        su1 += iq4nl_dot4(u1 + boff, lane4, v0, v1);
+    }
+#else
+    uint lane8 = lane & 7u;
+    for (uint k = lane >> 3u; k < kb; k += 4u) {
+        vec4 v = x4[8u * k + lane8];
+        uint boff = k * 34u;
+        sg0 += q8_0_dot4(g0 + boff, lane8, v);
+        sg1 += q8_0_dot4(g1 + boff, lane8, v);
+        su0 += q8_0_dot4(u0 + boff, lane8, v);
+        su1 += q8_0_dot4(u1 + boff, lane8, v);
+    }
+#endif
+    sg0 = sum32(sg0, tid);
+    sg1 = sum32(sg1, tid);
+    su0 = sum32(su0, tid);
+    su1 = sum32(su1, tid);
+    if (lane == 0u) {
+        uint mbase = slot * p.expertFfn + row0;
+        float sig0 = 1.0 / (1.0 + exp(-sg0));
+        mid[mbase] = (p.beta * tanh(sg0 / p.beta)) * sig0 * (p.linBeta * tanh(su0 / p.linBeta));
+        if (has_r1) {
+            float sig1 = 1.0 / (1.0 + exp(-sg1));
+            mid[mbase + 1u] = (p.beta * tanh(sg1 / p.beta)) * sig1 * (p.linBeta * tanh(su1 / p.linBeta));
         }
     }
 }
 #endif
 
 // ---------------------------------------------------------------------------
-// 12. Inkling-2 MoE Down Projection (IQ4_NL and Q8_0)
+// 12. Inkling-2 MoE Down Projection (IQ4_NL and Q8_0, 2-stream vectorized)
 // ---------------------------------------------------------------------------
 #if defined(SHADER_ink_down_iq4nl) || defined(SHADER_ink_down_q8_0)
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) readonly buffer WdBuf { uint Wd[]; };
-layout(set = 0, binding = 1, std430) readonly buffer MidBuf { float mid[]; };
+layout(set = 0, binding = 1, std430) readonly buffer MidBuf { vec4 mid4[]; };
 layout(set = 0, binding = 2, std430) readonly buffer IdsBuf { uint top_ids[]; };
 layout(set = 0, binding = 3, std430) readonly buffer WeightsBuf { float top_weights[]; };
 layout(set = 0, binding = 4, std430) writeonly buffer OutBuf { float out_buf[]; };
@@ -730,40 +767,70 @@ layout(push_constant) uniform Push {
 } p;
 DEF_READERS(wd, Wd)
 
+#if defined(SHADER_ink_down_iq4nl)
+float iq4nl_dot4(uint b, uint lane4, vec4 v0, vec4 v1) {
+    float d = wd_f16(b);
+    uint pk = wd_u32(b + 2u + 4u * lane4);
+    uint b0 = pk & 255u, b1 = (pk >> 8u) & 255u, b2 = (pk >> 16u) & 255u, b3 = pk >> 24u;
+    vec4 q0 = vec4(KVALUES_IQ4NL[b0 & 15u], KVALUES_IQ4NL[b1 & 15u],
+                   KVALUES_IQ4NL[b2 & 15u], KVALUES_IQ4NL[b3 & 15u]);
+    vec4 q1 = vec4(KVALUES_IQ4NL[b0 >> 4u], KVALUES_IQ4NL[b1 >> 4u],
+                   KVALUES_IQ4NL[b2 >> 4u], KVALUES_IQ4NL[b3 >> 4u]);
+    return d * (dot(q0, v0) + dot(q1, v1));
+}
+#else
+float q8_0_dot4(uint b, uint lane8, vec4 v) {
+    float d = wd_f16(b);
+    int pk = int(wd_u32(b + 2u + 4u * lane8));
+    vec4 q = vec4(bitfieldExtract(pk, 0, 8), bitfieldExtract(pk, 8, 8),
+                  bitfieldExtract(pk, 16, 8), bitfieldExtract(pk, 24, 8));
+    return d * dot(q, v);
+}
+#endif
+
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint sg = tid >> 5u;
     uint lane = tid & 31u;
     uint row0 = gl_WorkGroupID.x * 8u + sg * 2u;
     if (row0 >= p.hidden) return;
+    bool has_r1 = (row0 + 1u) < p.hidden;
     uint kb = p.expertFfn >> 5u;
-    uint lo_idx = (lane < 16u) ? lane : (lane - 16u);
-    bool hi_nib = (lane >= 16u);
-    for (uint dr = 0u; dr < 2u; ++dr) {
-        uint r = row0 + dr;
-        if (r >= p.hidden) break;
-        float tot = 0.0;
-        for (uint slot = 0u; slot < p.topK; ++slot) {
-            uint e = top_ids[slot];
-            float w = top_weights[slot];
-            uint drow = e * p.expBytes + r * p.rowBytes;
-            uint xbase = slot * p.expertFfn;
-            float acc = 0.0;
-            for (uint k = 0u; k < kb; ++k) {
-                float xv = mid[xbase + 32u * k + lane];
+    uint mstride4 = p.expertFfn >> 2u;
+    float tot0 = 0.0, tot1 = 0.0;
+    for (uint slot = 0u; slot < p.topK; ++slot) {
+        uint e = top_ids[slot];
+        float w = top_weights[slot];
+        uint d0 = e * p.expBytes + row0 * p.rowBytes;
+        uint d1 = has_r1 ? (d0 + p.rowBytes) : d0;
+        uint mbase4 = slot * mstride4;
+        float acc0 = 0.0, acc1 = 0.0;
 #if defined(SHADER_ink_down_iq4nl)
-                uint b = drow + k * 18u;
-                uint pk = wd_u8(b + 2u + lo_idx);
-                uint q = hi_nib ? (pk >> 4u) : (pk & 15u);
-                acc += wd_f16(b) * float(KVALUES_IQ4NL[q]) * xv;
-#else
-                uint b = drow + k * 34u;
-                acc += wd_f16(b) * float(wd_s8(b + 2u + lane)) * xv;
-#endif
-            }
-            tot += w * sum32(acc, tid);
+        uint lane4 = lane & 3u;
+        for (uint k = lane >> 2u; k < kb; k += 8u) {
+            vec4 v0 = mid4[mbase4 + 8u * k + lane4];
+            vec4 v1 = mid4[mbase4 + 8u * k + 4u + lane4];
+            uint boff = k * 18u;
+            acc0 += iq4nl_dot4(d0 + boff, lane4, v0, v1);
+            acc1 += iq4nl_dot4(d1 + boff, lane4, v0, v1);
         }
-        if (lane == 0u) out_buf[r] = tot;
+#else
+        uint lane8 = lane & 7u;
+        for (uint k = lane >> 3u; k < kb; k += 4u) {
+            vec4 v = mid4[mbase4 + 8u * k + lane8];
+            uint boff = k * 34u;
+            acc0 += q8_0_dot4(d0 + boff, lane8, v);
+            acc1 += q8_0_dot4(d1 + boff, lane8, v);
+        }
+#endif
+        tot0 += w * acc0;
+        tot1 += w * acc1;
+    }
+    tot0 = sum32(tot0, tid);
+    tot1 = sum32(tot1, tid);
+    if (lane == 0u) {
+        out_buf[row0] = tot0;
+        if (has_r1) out_buf[row0 + 1u] = tot1;
     }
 }
 #endif
@@ -820,7 +887,7 @@ void main() {
 #ifdef SHADER_ink_dense_gemv_iq4nl
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) readonly buffer WBuf { uint W[]; };
-layout(set = 0, binding = 1, std430) readonly buffer XBuf { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer XBuf { vec4 x4[]; };
 layout(set = 0, binding = 2, std430) writeonly buffer YBuf { float y[]; };
 layout(push_constant) uniform Push {
     uint rows;
@@ -842,18 +909,152 @@ void main() {
     uint t = gl_WorkGroupID.y;
     if (row >= p.rows || t >= p.tokens) return;
     uint rbase = row * p.rowBytes;
-    uint xbase = t * p.cols;
+    uint xbase4 = (t * p.cols) >> 2u;
     uint kb = p.cols >> 5u;
-    uint lo_idx = (lane < 16u) ? lane : (lane - 16u);
-    bool hi_nib = (lane >= 16u);
+    uint lane4 = lane & 3u;
     float acc = 0.0;
-    for (uint k = 0u; k < kb; ++k) {
+    for (uint k = lane >> 2u; k < kb; k += 8u) {
+        vec4 v0 = x4[xbase4 + 8u * k + lane4];
+        vec4 v1 = x4[xbase4 + 8u * k + 4u + lane4];
         uint b = rbase + k * 18u;
-        uint pk = wi_u8(b + 2u + lo_idx);
-        uint q = hi_nib ? (pk >> 4u) : (pk & 15u);
-        acc += wi_f16(b) * float(KVALUES_IQ4NL[q]) * x[xbase + 32u * k + lane];
+        float d = wi_f16(b);
+        uint pk = wi_u32(b + 2u + 4u * lane4);
+        uint b0 = pk & 255u, b1 = (pk >> 8u) & 255u, b2 = (pk >> 16u) & 255u, b3 = pk >> 24u;
+        vec4 q0 = vec4(KVALUES_IQ4NL[b0 & 15u], KVALUES_IQ4NL[b1 & 15u],
+                       KVALUES_IQ4NL[b2 & 15u], KVALUES_IQ4NL[b3 & 15u]);
+        vec4 q1 = vec4(KVALUES_IQ4NL[b0 >> 4u], KVALUES_IQ4NL[b1 >> 4u],
+                       KVALUES_IQ4NL[b2 >> 4u], KVALUES_IQ4NL[b3 >> 4u]);
+        acc += d * (dot(q0, v0) + dot(q1, v1));
     }
     float v = sum32(acc, tid);
     if (lane == 0u) y[t * p.rows + row] = v;
+}
+#endif
+
+#ifdef SHADER_ink_dense_gemv_q8_0
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer WBuf { uint W[]; };
+layout(set = 0, binding = 1, std430) readonly buffer XBuf { vec4 x4[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer YBuf { float y[]; };
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint rowBytes;
+    uint tokens;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    uint pad3;
+} p;
+DEF_READERS(wq, W)
+
+float q8_dot4(uint b, uint lane8, vec4 v) {
+    float d = wq_f16(b);
+    int pk = int(wq_u32(b + 2u + 4u * lane8));
+    vec4 q = vec4(bitfieldExtract(pk, 0, 8), bitfieldExtract(pk, 8, 8),
+                  bitfieldExtract(pk, 16, 8), bitfieldExtract(pk, 24, 8));
+    return d * dot(q, v);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint row0 = gl_WorkGroupID.x * 8u + sg * 2u;
+    uint t = gl_WorkGroupID.y;
+    if (row0 >= p.rows || t >= p.tokens) return;
+    bool has_r1 = (row0 + 1u) < p.rows;
+    uint kb = p.cols >> 5u;
+    uint lane8 = lane & 7u;
+    uint xbase4 = (t * p.cols) >> 2u;
+    uint w0 = row0 * p.rowBytes;
+    uint w1 = has_r1 ? (w0 + p.rowBytes) : w0;
+    float acc0 = 0.0, acc1 = 0.0;
+    for (uint k = lane >> 3u; k < kb; k += 4u) {
+        vec4 v = x4[xbase4 + 8u * k + lane8];
+        uint boff = k * 34u;
+        acc0 += q8_dot4(w0 + boff, lane8, v);
+        acc1 += q8_dot4(w1 + boff, lane8, v);
+    }
+    acc0 = sum32(acc0, tid);
+    acc1 = sum32(acc1, tid);
+    if (lane == 0u) {
+        uint ybase = t * p.rows + row0;
+        y[ybase] = acc0;
+        if (has_r1) y[ybase + 1u] = acc1;
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 14. Fused 3-Matrix Q8_0 Projection (e.g. Q+R+Gate or K+V+Sinks)
+// ---------------------------------------------------------------------------
+#ifdef SHADER_ink_proj3_q8_0
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer W0Buf { uint W0[]; };
+layout(set = 0, binding = 1, std430) readonly buffer W1Buf { uint W1[]; };
+layout(set = 0, binding = 2, std430) readonly buffer W2Buf { uint W2[]; };
+layout(set = 0, binding = 3, std430) readonly buffer XBuf { vec4 x4[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer Y0Buf { float y0[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer Y1Buf { float y1[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer Y2Buf { float y2[]; };
+layout(push_constant) uniform Push {
+    uint cols;
+    uint rowBytes;
+    uint rows0;
+    uint rows1;
+    uint rows2;
+    uint xOff0;
+    uint xOff1;
+    uint xOff2;
+} p;
+DEF_READERS(p0, W0)
+DEF_READERS(p1, W1)
+DEF_READERS(p2, W2)
+
+#define RUN_PROJ3(PFX, YARR, RLOC, MROWS, XOFF) \
+    do { \
+        bool has_r1 = ((RLOC) + 1u) < (MROWS); \
+        uint w0 = (RLOC) * p.rowBytes; \
+        uint w1 = has_r1 ? (w0 + p.rowBytes) : w0; \
+        uint xb4 = (XOFF) >> 2u; \
+        float acc0 = 0.0, acc1 = 0.0; \
+        for (uint k = lane >> 3u; k < kb; k += 4u) { \
+            vec4 v = x4[xb4 + 8u * k + lane8]; \
+            uint boff = k * 34u; \
+            float d0 = PFX##_f16(w0 + boff); \
+            int pk0 = int(PFX##_u32(w0 + boff + 2u + 4u * lane8)); \
+            vec4 q0 = vec4(bitfieldExtract(pk0, 0, 8), bitfieldExtract(pk0, 8, 8), \
+                           bitfieldExtract(pk0, 16, 8), bitfieldExtract(pk0, 24, 8)); \
+            acc0 += d0 * dot(q0, v); \
+            float d1 = PFX##_f16(w1 + boff); \
+            int pk1 = int(PFX##_u32(w1 + boff + 2u + 4u * lane8)); \
+            vec4 q1 = vec4(bitfieldExtract(pk1, 0, 8), bitfieldExtract(pk1, 8, 8), \
+                           bitfieldExtract(pk1, 16, 8), bitfieldExtract(pk1, 24, 8)); \
+            acc1 += d1 * dot(q1, v); \
+        } \
+        acc0 = sum32(acc0, tid); \
+        acc1 = sum32(acc1, tid); \
+        if (lane == 0u) { \
+            YARR[RLOC] = acc0; \
+            if (has_r1) YARR[(RLOC) + 1u] = acc1; \
+        } \
+    } while (false)
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint g_row = gl_WorkGroupID.x * 8u + sg * 2u;
+    if (g_row >= p.rows0 + p.rows1 + p.rows2) return;
+    uint kb = p.cols >> 5u;
+    uint lane8 = lane & 7u;
+    if (g_row < p.rows0) {
+        RUN_PROJ3(p0, y0, g_row, p.rows0, p.xOff0);
+    } else if (g_row < p.rows0 + p.rows1) {
+        RUN_PROJ3(p1, y1, g_row - p.rows0, p.rows1, p.xOff1);
+    } else {
+        RUN_PROJ3(p2, y2, g_row - p.rows0 - p.rows1, p.rows2, p.xOff2);
+    }
 }
 #endif

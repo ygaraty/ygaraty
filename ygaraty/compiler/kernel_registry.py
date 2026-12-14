@@ -355,6 +355,8 @@ for entry, threads, bindings, push in (
     ("ink_stream_op", 128, 2, 16),
     ("ink_softcap", 128, 1, 16),
     ("ink_dense_gemv_iq4nl", 128, 3, 32),
+    ("ink_dense_gemv_q8_0", 128, 3, 32),
+    ("ink_proj3_q8_0", 128, 7, 32),
 ):
     KERNEL_REGISTRY[entry] = KernelSpec(
         entry, entry, "SHADER_" + entry, metal_threads=(threads, 1, 1),
