@@ -17,6 +17,22 @@ ygaraty status 8765
 ygaraty stop 8765
 ```
 
+`ygaraty remote list` checks up to eight profiles in parallel over SSH.
+It shows the processor and estimated available RAM and VRAM in GiB.
+Apple Silicon shares RAM with the GPU, so the VRAM column says `unified`.
+On Linux the VRAM reading is for the largest detected AMD or NVIDIA GPU.
+**GPU RECLAIM** shows the Linux kernel’s shrinkable GPU pool, when
+reported. This is separate from free VRAM. A dash means the reading is
+unavailable. Memory can change between checks.
+
+An `offline` worker was unreachable or took longer than six seconds to
+respond. For `error`, use `ygaraty remote check NAME` to diagnose SSH
+authentication, host trust or probe failures. Listing does not start a model.
+
+- `ygaraty remote list --json` includes live readings by profile name.
+- `ygaraty remote list --offline` skips SSH. Add `--json` for the original
+  saved profiles without live fields.
+
 Add `--port 2222` to **remote add** for a custom SSH port. Replacing a
 name requires `--replace`. Profiles store destinations and ports in
 `$XDG_CONFIG_HOME/ygaraty/remotes.json` (default `~/.config/ygaraty`).
@@ -24,10 +40,9 @@ SSH handles authentication. The check reports runtime, backend, memory,
 free space and cached models. A dry run shows roles without contacting SSH.
 
 Managed SSH sessions use Python and Ygaraty on each worker, even when
-inference uses a native binary. For a single Inkling-2-Mini worker,
-install Deno on that host and check that the SSH session can find it.
-Both coordinator modes use Deno for Inkling. The native split workflow
-below supports the two listed Qwen models.
+inference uses a native binary. Inkling-2-Mini uses native workers for
+both single-worker and experimental two-worker SSH runs. Update older
+installations before launching.
 
 ```sh
 ygaraty doctor --remote studio
@@ -203,7 +218,20 @@ input closes or its heartbeat expires. Cached weights remain available.
 
 ### Placement and transfers
 
-Split runs support the single-file Q4_K_M weights for `qwen3.8-27b` and
+When changing models or context sizes, allow time after `ygaraty stop`
+for both remote processes to release their allocations. If a placement
+unexpectedly fails, check `ygaraty remote list` and repeat the live preview.
+
+The experimental native Inkling-2-Mini split uses two workers and IQ4_NL
+weights. Layers 0–17 stay together on the first worker, including all
+three passes of the loop. The second runs layers 18–23 and the output head.
+Both workers need native Inkling support. Check placement before launch.
+
+```sh
+ygaraty run inkling-2-mini --remote first --remote second --generate 1024 --dry-run --live
+```
+
+Qwen split runs support the single-file Q4_K_M weights for `qwen3.8-27b` and
 `qwen3-coder-30b` with native Vulkan and Metal, one chat slot and a default
 2,048-token context. The dry run is offline. At launch, Ygaraty probes the
 workers, reads the GGUF tensor layout and chooses contiguous ranges using
@@ -211,9 +239,28 @@ the memory estimates. Small AMD GPUs can also use a fraction of shared
 memory. On AMD Vulkan devices with up to 4 GiB of VRAM and a larger
 host-visible heap, the native allocator prefers the larger heap. When
 both readings are available the planner budgets up to 60% of free shared
-GPU memory, capped at 35% of available system RAM. It counts that heap
-once. The planner also reserves scratch space and headroom. Close competing
-GPU workloads if allocation fails.
+GPU memory, capped at 35% of estimated available system RAM. On Linux,
+the planner credits half of the GPU pool it estimates is outside
+`MemAvailable`. It checks free and file-backed pages against zone reserves
+to exclude possible overlap. Missing counters or zone data give no credit.
+The planner counts the shared heap once and reserves scratch space and
+headroom. Close competing GPU workloads if allocation fails.
+
+Add `--live` to a split dry run to check the workers over SSH. At least one
+worker needs the full model in its cache. This reads the GGUF header and
+may hash cached ranges on both disks. It never downloads weights, transfers
+stages or starts a session.
+
+```sh
+ygaraty run qwen3-coder-30b --remote first --remote second --context 512 --dry-run --live
+```
+
+The preview shows layer assignments, estimated memory use, headroom after
+reserves, cache hits and remaining transfer sizes. Add `--json` for byte
+counts and layer ranges with an exclusive upper bound. If a placement fails,
+compare the required and usable memory on each worker. The planner checks
+alternative boundaries and smaller contexts before suggesting a retry.
+Available memory can change between preview and launch.
 
 For Qwen3-Coder-30B, try a short context first. The planner includes all
 resident experts even though each token uses only a subset.
@@ -246,6 +293,20 @@ file in `~/.cache/ygaraty/stages` on the receiving worker. The file’s
 logical size includes gaps. Use `ygaraty cache` on that machine to check
 allocated space. Workers verify their tensors against the bundle before
 inference. Use only trusted SSH hosts.
+
+### Recovering a split
+
+If SSH drops during a stage transfer, Ygaraty retries up to three times.
+The receiving worker keeps a sparse `.part` file. On retry or a later launch
+with the same assignment, both workers hash complete 8 MiB chunks in order.
+Transfer resumes at the first missing or mismatched chunk. Check
+`ygaraty status PORT` for the remaining MiB. The receiver verifies the entire
+stage against the source before promoting it to the cache.
+
+If a worker loses SSH during generation, the supervisor tries to rejoin
+that worker when its layer range becomes available. Check `ygaraty status PORT`
+and resend an interrupted prompt once the session is ready. The supervisor
+does not replay the prompt.
 
 ## Manual forwarding
 

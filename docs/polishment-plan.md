@@ -1,7 +1,7 @@
 # Ygaraty polish roadmap
 
 Start with the path from installation to a successful reply. Check each release
-with a cold cache, a warm cache and a disconnected worker. P0 through P8 are implemented. The checks below cover the main user workflows.
+with a cold cache, a warm cache and a disconnected worker. P0 through P10 are implemented. The checks below cover the main user workflows.
 
 ## P0 · Reliable first conversation
 
@@ -130,25 +130,49 @@ See [split inference over SSH](ssh.md#split-a-model-across-ssh-workers).
 | P2–P3 | Checked worker cache sizes, disk placement, transfers and shutdown. Live splits covered Qwen3.8-27B and Qwen3-Coder-30B. The 30B run used a 512-token context. Automatic placement reused a verified subset of the cached 17-layer Vulkan stage, first for 15 layers and then for 14 on restart. Metal ran the remaining layers. |
 | P4–P5 | Verified Qwen4 streaming after manual reconnect, a full restart and loss of the SSH tunnel. The 30B split also streamed the expected reply before and after reconnect and restart. Checked status, worker diagnostics, logs and completion tests. |
 | P6–P7 | Compared local Qwen3.5-0.8B and remote Qwen4 in Chrome. Verified both streams, performance, exports, mobile layout and continuing with B. Single-worker Qwen4 kept its weights on the worker. |
-| P8 | Verified allocation reporting on a native Metal worker. The Vulkan counter passed a compile check. A hardware run on Vulkan remains unverified. |
+| P8 | Verified allocation reporting on a native Metal worker. P10 adds a physical Vulkan check. |
 
 These checks cover the development branch. They do not establish throughput
 guarantees or support for other model layouts.
 
-## P9 · Split planning and recovery (proposed)
+## P9 · Split planning and recovery
 
-- Add an optional live preview that shows per-worker layer ranges, memory
-  headroom, cache hits and transfer sizes. Keep the default dry run offline.
-- Explain failed placements with required and available memory per worker
-  and suggest a smaller context or a feasible split when one exists.
-- Resume interrupted stage transfers from verified chunks and show the
-  remaining bytes. Test SSH loss during transfer and during generation.
+- Split runs accept `--dry-run --live` for a read-only SSH preview of layer
+  ranges, memory headroom, cache hits and remaining transfer sizes. Plain
+  `--dry-run` stays offline.
+- Failed placements report required and usable memory per worker and suggest
+  a feasible split or smaller context when the planner finds one.
+- Interrupted transfers resume from verified 8 MiB chunks. Status shows
+  remaining MiB. Tests simulate SSH loss during transfer and generation.
+  A live SSH check interrupted a 20 MiB synthetic transfer after 10 MiB.
+  It verified the first 8 MiB, sent the remaining 12 MiB and matched the
+  full SHA-256 digest.
 
-## P10 · Web chat and hardware validation (proposed)
+## P10 · Web chat and hardware validation
 
-- Show worker readiness, layer ranges and recovery progress in chat. Keep
-  interrupted prompts available for an explicit retry.
-- Verify Qwen4 allocation reporting on a physical Vulkan worker.
-- Test the 30B split at 2,048 and 8,192 tokens where memory permits.
-  Compare replies with a reference and record latency, throughput and peak
-  memory separately for cold and warm runs.
+### Web chat
+
+Chat shows split readiness, planned layer ranges through disconnects,
+late heartbeats and download progress. After a stream fails, Retry waits
+for a fresh readiness check. The browser test simulates disconnection,
+recovery and one explicit retry. The coordinator test covers unoccupied
+layer ranges. In Chrome, interrupting a native Inkling-2-Mini stream
+left the prompt intact. Both workers were ready again after 94 seconds.
+Only an explicit Retry sent the prompt again. Restarting with cached
+stages took 46.7 seconds.
+
+### Physical validation
+
+- Verified Qwen4 IQ2_S on physical AMD Radeon 680M Vulkan at revision
+  `29aa84fd`, 2,048 context tokens. After a successful completion,
+  `/v1/status` and the chat endpoint `/v1/session` both reported
+  13,453,848,416 bytes of peak allocation. The worker budget was
+  22,672,576,512 bytes. The temporary session was stopped.
+- Qwen3-Coder-30B Q4_K_M ran with 2,048 and 8,192 context tokens at
+  `d96fa2e`. Vulkan held layers 0–16 and Metal held 17–47. Both
+  launches reused cached weights. At each capacity the first request
+  and three warm requests matched the short NumPy reference response.
+  See `research/qwen3-coder-ssh-recovery.md` for the timings, memory
+  headroom, startup allocations and initial placement failure. Split
+  workers lack peak counters during generation. These checks cover
+  short prompts only.

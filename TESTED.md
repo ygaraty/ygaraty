@@ -39,7 +39,13 @@ Measured runs on the unified Native Metal & Vulkan `StageImageV2` Tape pipeline 
 The [managed SSH split check](research/qwen3-coder-ssh-recovery.md) also
 ran Qwen3-Coder-30B-A3B on two physical workers with a 512-token context.
 The same short streaming request returned the expected answer before and
-after reconnect and restart.
+after reconnect and restart. At 2,048 and 8,192 configured context
+tokens, all eight short replies matched the NumPy reference output.
+
+The same report covers native Inkling-2-Mini IQ4_NL on Metal (layers
+0–17) and Vulkan (18–23). A browser recovered from a mid-stream SSH
+disconnect and waited for an explicit retry. A cached restart reused
+both stages.
 
 ### Sparse MoE (~3B Active Parameters)
 

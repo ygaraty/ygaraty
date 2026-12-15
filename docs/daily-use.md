@@ -91,7 +91,13 @@ Public tunnels and fetching new models still require a network connection.
 Click the model name in the header to switch between connected sessions.
 Switching keeps the thread. Your next message sends its history to the
 selected model. Click the status next to **Compare** for worker connectivity,
-memory and session speed. A recommendation is a planning estimate.
+layer ranges, memory and session speed. The split header shows how many
+workers are ready. When a worker disconnects, its planned layers stay in
+the panel while it rejoins. Progress bars show reported download progress.
+A late heartbeat means the coordinator has not heard from a worker recently.
+A recommendation is a planning estimate. For native split workers,
+**allocated at load** shows how much memory the worker allocated when it
+loaded its layers. Usage can increase during generation.
 For native Qwen4, **peak GPU allocation** is the highest allocation sampled
 between tasks. Metal reports device allocations for the worker process.
 Vulkan includes host-visible stage buffers. These figures can include shared
@@ -103,7 +109,10 @@ Chat checks the connection automatically. Click **Reconnect** to check now.
 If the server stopped, restart it first. Reopen the same host and port in
 the same browser profile and choose **Resume last chat** or a saved thread
 in the sidebar. Drafts stay in the current tab. An interrupted request is
-never sent again automatically.
+never sent again automatically. Chat restores the prompt in the composer
+unless you have started a new draft. **Retry** sends the original prompt
+once the session is ready again. Sending the edited text instead starts a
+new request. Neither path adds the partial reply to the conversation.
 
 ## Compare two sessions
 
