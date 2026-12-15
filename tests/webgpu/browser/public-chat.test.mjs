@@ -234,7 +234,7 @@ test('collapsible <think> blocks render closed, streaming-open, and strip empty 
   assert.match(closed, /<details class="think-block"><summary>Thought<\/summary>/);
   assert.match(closed, /step 1<br>step 2/);
   assert.match(closed, /Final answer\./);
-  assert.match(streaming, /<details class="think-block" open><summary>Thinking…<\/summary>/);
+  assert.match(streaming, /<details class="think-block" open data-thinking><summary>Thinking…<\/summary>/);
   assert.doesNotMatch(empty, /think-block/);
   assert.match(empty, /Hello!/);
   assert.match(timed, /Thought · 1.3 s/);

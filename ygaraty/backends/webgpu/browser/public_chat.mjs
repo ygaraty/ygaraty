@@ -89,7 +89,7 @@ function renderRich(markdown, thoughtSeconds) {
   src = src.replace(/<think>([\s\S]*?)(<\/think>|$)/g, (_, body, close) => {
     const trimmed = body.trim();
     if (!trimmed && close) return '';
-    const openAttr = close ? '' : ' open';
+    const openAttr = close ? '' : ' open data-thinking';
     const label = !close ? 'Thinking…' : thoughtSeconds == null ? 'Thought' : 'Thought · ' + thoughtSeconds.toFixed(1) + ' s';
     const inner = trimmed ? escapeHtml(trimmed).replace(/\n/g, '<br>') : '…';
     return hold(

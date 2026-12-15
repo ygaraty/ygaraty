@@ -2101,9 +2101,13 @@ def session_get(h, session, path, query):
         )
     if path == "/chat":
         return respond(h, 200, CHAT_PAGE, "text/html; charset=utf-8")
-    if path == "/favicon.png":
+    if path == "/vendor/ygaraty-symbol.svg":
         return respond(
-            h, 200, (STATIC / "favicon.png").read_bytes(), "image/png"
+            h, 200, (STATIC / "vendor" / "ygaraty-symbol.svg").read_bytes(), "image/svg+xml"
+        )
+    if path in ("/favicon.png", "/vendor/favicon.png"):
+        return respond(
+            h, 200, (STATIC / "vendor" / "favicon.png").read_bytes(), "image/png"
         )
     if path in (
         "/brand.css",

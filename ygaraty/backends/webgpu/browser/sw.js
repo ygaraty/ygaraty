@@ -1,6 +1,6 @@
 // Only the public chat shell can be read offline.
 const shell = ['/chat', '/public_chat.mjs', '/session_stats_view.mjs', '/vendor/ui.css',
-  '/vendor/katex.min.css', '/vendor/katex.min.js'];
+  '/vendor/favicon.png', '/vendor/ygaraty-symbol.svg', '/vendor/katex.min.css', '/vendor/katex.min.js'];
 const cacheName = 'ygaraty-shell-v1';
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(cacheName).then(cache => cache.addAll(shell)));
