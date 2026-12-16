@@ -761,8 +761,9 @@ static void serve(void) {
             if (!inbox_pop(&r, &from_peer, 250))
                 continue;
         } else {
+            size_t row_cap = hidden_row_bytes > sizeof(uint32_t) ? hidden_row_bytes : sizeof(uint32_t);
             size_t limit = first_layer ? chunk_limit() * hidden_row_bytes
-                                       : number(image, "capacity") * sizeof(uint32_t);
+                                       : (size_t)number(image, "capacity") * row_cap;
             r = request(path, NULL, 0, limit);
             if (r.status == 204) {
                 release(&r);

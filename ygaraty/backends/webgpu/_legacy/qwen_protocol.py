@@ -1514,7 +1514,7 @@ class SessionProtocol:
                         limit,
                         conversation_id=selected,
                     )
-                    if direct
+                    if (direct and prompt_hidden is None)
                     else None
                 )
                 if invitation:

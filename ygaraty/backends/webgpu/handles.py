@@ -116,6 +116,9 @@ class WebGPUHandle:
                 self.session.executor, self._produce
             )
         except Exception:
+            import traceback
+
+            traceback.print_exc()
             terminal = dict(
                 kind=EventKind.FAILED,
                 failure=Failure(
