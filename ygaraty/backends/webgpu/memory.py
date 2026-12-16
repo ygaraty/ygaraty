@@ -1,4 +1,4 @@
-"""Qwen3.5 and Qwen3-MoE WebGPU allocation estimates from prepared stage manifests.
+"""Qwen WebGPU and native Inkling allocation estimates from prepared stages.
 
 Mirrors Stage.load in qwen35_gpu.mjs and kolibri_gpu.mjs, plus resident snapshots and
 20% + 256 MiB headroom. This is a planning estimate, not a measured peak.
@@ -31,6 +31,32 @@ def qwen_geometry(config):
     )
 
 
+def inkling_memory(stage, capacity, worker):
+    """Count compiler buffer sizes, including repeated loop KV and convolution state."""
+    from ygaraty.models.inkling2_tape import lower_inkling2_to_stage_ir
+
+    manifest = stage["manifest"]
+    first, last = stage["layers"]
+    tensors = {
+        name: dict(meta, nbytes=meta["bytes"])
+        for name, meta in manifest["tensors"].items()
+    }
+    image = lower_inkling2_to_stage_ir(
+        dict(config=manifest["config"], tensors=tensors),
+        first=first, last=last, context=capacity,
+    )
+    buffers = image["buffers"]
+    allocated = sum(buf["size"] for buf in buffers)
+    weights = sum(buf["size"] for buf in buffers if "gguf" in buf)
+    state = sum(buffers[i]["size"] for i in image["reset"])
+    return dict(
+        worker=worker, layers=stage["layers"], weights=weights, state=state,
+        scratch=allocated - weights - state, snapshots=0, allocated=allocated,
+        estimated=allocated, recommended=math.ceil(allocated * 1.2) + 256 * 1024**2,
+        context=capacity,
+    )
+
+
 def estimate_memory(data, context=None, slots=1):
     if not 1 <= slots <= 16:
         raise ValueError("Require slots 1–16")
@@ -38,18 +64,6 @@ def estimate_memory(data, context=None, slots=1):
     for stage in data["stages"]:
         m, f = stage["manifest"], stage["fixture"]
         config = m.get("config", {})
-        moe = config.get("family") == "qwen3moe"
-        types = {"full"} if moe else {"linear", "full"}
-        if (not moe and (
-            config.get("family", "qwen35") != "qwen35"
-            or config.get("layers", 32) % 4
-        )) or any(
-            layer.get("type") not in types
-            for layer in m["layers"]
-        ):
-            raise ValueError(
-                "Automatic memory estimation requires a Qwen3.5 bundle or Qwen3-MoE bundle"
-            )
         if f.get("repack") or f.get("draft"):
             raise ValueError(
                 "Automatic memory estimation does not support "
@@ -60,6 +74,23 @@ def estimate_memory(data, context=None, slots=1):
             raise ValueError(
                 "Context must fit prepared capacity and be at least "
                 "the prefill chunk size"
+            )
+        if config.get("family") == "inkling2":
+            if slots != 1:
+                raise ValueError("Native Inkling requires one chat slot")
+            reports.append(inkling_memory(stage, capacity, len(reports) + 1))
+            continue
+        moe = config.get("family") == "qwen3moe"
+        types = {"full"} if moe else {"linear", "full"}
+        if (not moe and (
+            config.get("family", "qwen35") != "qwen35"
+            or config.get("layers", 32) % 4
+        )) or any(
+            layer.get("type") not in types
+            for layer in m["layers"]
+        ):
+            raise ValueError(
+                "Automatic memory estimation requires a Qwen3.5, Qwen3-MoE or Inkling-2 bundle"
             )
         tokens = f["max_tokens"]
         hidden, intermediate = config["hidden"], config["intermediate"]

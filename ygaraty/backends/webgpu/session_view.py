@@ -78,11 +78,17 @@ def workers_view(status, now=None):
         record = holders.get(letter)
         state, percent = _state(record)
         entry = dict(stage=letter, state=state)
+        stage = stages[index] if index < len(stages) else {}
+        # The plan survives a worker disconnect and precedes its replacement.
+        layers = ((record or {}).get("assignment") or {}).get("layers") or stage.get("layers")
+        if layers is not None:
+            entry["layers"] = layers
         if percent is not None:
             entry["percent"] = percent
         if record is not None:
-            entry["layers"] = (record.get("assignment") or {}).get("layers")
             entry["backend"] = record.get("backend")
+            if "allocated_bytes" in record:
+                entry["allocated_bytes"] = record["allocated_bytes"]
             seen = record.get("last_seen")
             if isinstance(seen, (int, float)) and now is not None:
                 age = max(0.0, now - seen)
@@ -92,7 +98,6 @@ def workers_view(status, now=None):
                 )
             else:
                 entry["coordinator"] = "connected"
-            stage = stages[index] if index < len(stages) else {}
             links = _links(stage)
             if required > 1:
                 entry["links"] = links

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import unittest
 
 from ygaraty.models.inkling2_tape import compile_inkling2_direct_stage, lower_inkling2_to_stage_ir
@@ -180,6 +181,35 @@ class Inkling2NativeTapeTests(unittest.TestCase):
             len(portable["programs"][0][0]["commands"]),
         )
         self.assertEqual(len(portable["recurrentStates"]), 48 * 3)
+
+    def test_split_bundle_memory_matches_native_buffers(self):
+        from ygaraty.backends.webgpu.memory import estimate_memory
+
+        model = _synthetic_inkling2_manifest()
+        tensors = {name: dict(meta, bytes=meta["nbytes"]) for name, meta in model["tensors"].items()}
+        stages = [
+            dict(layers=bounds, fixture=dict(max_tokens=64, max_positions=2048),
+                 manifest=dict(config=model["config"], tensors=tensors))
+            for bounds in ([0, 18], [18, 24])
+        ]
+        rows = estimate_memory(dict(stages=stages))
+        for row in rows:
+            first, last = row["layers"]
+            image = lower_inkling2_to_stage_ir(model, first=first, last=last, context=2048)
+            self.assertEqual(row["estimated"], sum(b["size"] for b in image["buffers"]))
+            self.assertGreater(row["weights"], 0)
+            self.assertGreater(row["state"], 0)
+        self.assertGreater(rows[0]["state"], rows[1]["state"])
+
+    @unittest.skipUnless(shutil.which("glslc"), "requires glslc")
+    def test_vulkan_split_shaders_compile_with_top_k_macro(self):
+        manifest = _synthetic_inkling2_manifest()
+        image = compile_inkling2_direct_stage(
+            manifest, 18, 24, target="vulkan", context=2048, compile_spirv=True,
+        )
+        self.assertTrue(image["shaders"])
+        for shader in image["shaders"]:
+            self.assertTrue(shader.get("spirv"), shader["kernel"])
 
     def test_two_worker_split_0_18_24(self):
         manifest = _synthetic_inkling2_manifest(layers=24)

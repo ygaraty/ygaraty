@@ -509,7 +509,7 @@ layout(set = 0, binding = 3, std430) buffer HistBuf { float hist[]; };
 layout(set = 0, binding = 4, std430) writeonly buffer OutBuf { float out_c[]; };
 layout(push_constant) uniform Push {
     uint channels;
-    uint K;
+    uint convWidth;
     uint heads;
     uint hasDyn;
     uint pad0;
@@ -521,27 +521,27 @@ layout(push_constant) uniform Push {
 void main() {
     uint c = gl_GlobalInvocationID.x;
     if (c >= p.channels) return;
-    uint K = p.K;
+    uint convWidth = p.convWidth;
     uint C = p.channels;
     float cur = x[c];
-    float acc = cur * w[c * K + (K - 1u)];
-    for (uint k = 0u; k + 1u < K; ++k) {
-        acc += hist[k * C + c] * w[c * K + k];
+    float acc = cur * w[c * convWidth + (convWidth - 1u)];
+    for (uint k = 0u; k + 1u < convWidth; ++k) {
+        acc += hist[k * C + c] * w[c * convWidth + k];
     }
     if (p.hasDyn != 0u) {
         uint head = c / (C / p.heads);
-        acc += cur * dyn[head * K];
-        for (uint lag = 1u; lag < K; ++lag) {
-            acc += hist[(K - 1u - lag) * C + c] * dyn[head * K + lag];
+        acc += cur * dyn[head * convWidth];
+        for (uint lag = 1u; lag < convWidth; ++lag) {
+            acc += hist[(convWidth - 1u - lag) * C + c] * dyn[head * convWidth + lag];
         }
     }
-    float scale = inversesqrt(float((p.hasDyn != 0u ? 2u : 1u) * K + 1u));
+    float scale = inversesqrt(float((p.hasDyn != 0u ? 2u : 1u) * convWidth + 1u));
     out_c[c] = (cur + acc) * scale;
-    for (uint k = 0u; k + 2u < K; ++k) {
+    for (uint k = 0u; k + 2u < convWidth; ++k) {
         hist[k * C + c] = hist[(k + 1u) * C + c];
     }
-    if (K > 1u) {
-        hist[(K - 2u) * C + c] = cur;
+    if (convWidth > 1u) {
+        hist[(convWidth - 2u) * C + c] = cur;
     }
 }
 #endif
@@ -559,7 +559,7 @@ layout(set = 0, binding = 7, std430) writeonly buffer KOutBuf { float k_buf[]; }
 layout(set = 0, binding = 8, std430) writeonly buffer VOutBuf { float v_buf[]; };
 layout(push_constant) uniform Push {
     uint channels;
-    uint K;
+    uint convWidth;
     uint heads;
     uint hasDyn;
     uint pad0;
@@ -572,34 +572,34 @@ void main() {
     uint c = gl_GlobalInvocationID.x;
     uint is_v = gl_GlobalInvocationID.y;
     if (c >= p.channels || is_v >= 2u) return;
-    uint K = p.K;
+    uint convWidth = p.convWidth;
     uint C = p.channels;
-    uint hoff = is_v * max(K - 1u, 1u) * C;
+    uint hoff = is_v * max(convWidth - 1u, 1u) * C;
     float cur = (is_v == 0u) ? k_raw[c] : v_raw[c];
-    float wlast = (is_v == 0u) ? wk[c * K + (K - 1u)] : wv[c * K + (K - 1u)];
+    float wlast = (is_v == 0u) ? wk[c * convWidth + (convWidth - 1u)] : wv[c * convWidth + (convWidth - 1u)];
     float acc = cur * wlast;
-    for (uint k = 0u; k + 1u < K; ++k) {
-        float wk_v = (is_v == 0u) ? wk[c * K + k] : wv[c * K + k];
+    for (uint k = 0u; k + 1u < convWidth; ++k) {
+        float wk_v = (is_v == 0u) ? wk[c * convWidth + k] : wv[c * convWidth + k];
         acc += hist_kv[hoff + k * C + c] * wk_v;
     }
     if (p.hasDyn != 0u) {
         uint head = c / (C / p.heads);
-        float d0 = (is_v == 0u) ? dyn_k[head * K] : dyn_v[head * K];
+        float d0 = (is_v == 0u) ? dyn_k[head * convWidth] : dyn_v[head * convWidth];
         acc += cur * d0;
-        for (uint lag = 1u; lag < K; ++lag) {
-            float dl = (is_v == 0u) ? dyn_k[head * K + lag] : dyn_v[head * K + lag];
-            acc += hist_kv[hoff + (K - 1u - lag) * C + c] * dl;
+        for (uint lag = 1u; lag < convWidth; ++lag) {
+            float dl = (is_v == 0u) ? dyn_k[head * convWidth + lag] : dyn_v[head * convWidth + lag];
+            acc += hist_kv[hoff + (convWidth - 1u - lag) * C + c] * dl;
         }
     }
-    float scale = inversesqrt(float((p.hasDyn != 0u ? 2u : 1u) * K + 1u));
+    float scale = inversesqrt(float((p.hasDyn != 0u ? 2u : 1u) * convWidth + 1u));
     float val = (cur + acc) * scale;
     if (is_v == 0u) k_buf[c] = val;
     else v_buf[c] = val;
-    for (uint k = 0u; k + 2u < K; ++k) {
+    for (uint k = 0u; k + 2u < convWidth; ++k) {
         hist_kv[hoff + k * C + c] = hist_kv[hoff + (k + 1u) * C + c];
     }
-    if (K > 1u) {
-        hist_kv[hoff + (K - 2u) * C + c] = cur;
+    if (convWidth > 1u) {
+        hist_kv[hoff + (convWidth - 2u) * C + c] = cur;
     }
 }
 #endif
@@ -612,7 +612,7 @@ layout(set = 0, binding = 2, std430) buffer HistBuf { float hist[]; };
 layout(set = 0, binding = 3, std430) buffer StreamsBuf { float streams[]; };
 layout(push_constant) uniform Push {
     uint channels;
-    uint K;
+    uint convWidth;
     uint dstSlot;
     uint srcSlot;
     uint mode;
@@ -624,19 +624,19 @@ layout(push_constant) uniform Push {
 void main() {
     uint c = gl_GlobalInvocationID.x;
     if (c >= p.channels) return;
-    uint K = p.K;
+    uint convWidth = p.convWidth;
     uint C = p.channels;
     float cur = x[c];
-    float acc = cur * w[c * K + (K - 1u)];
-    for (uint k = 0u; k + 1u < K; ++k) {
-        acc += hist[k * C + c] * w[c * K + k];
+    float acc = cur * w[c * convWidth + (convWidth - 1u)];
+    for (uint k = 0u; k + 1u < convWidth; ++k) {
+        acc += hist[k * C + c] * w[c * convWidth + k];
     }
-    float val = (cur + acc) * inversesqrt(float(K + 1u));
-    for (uint k = 0u; k + 2u < K; ++k) {
+    float val = (cur + acc) * inversesqrt(float(convWidth + 1u));
+    for (uint k = 0u; k + 2u < convWidth; ++k) {
         hist[k * C + c] = hist[(k + 1u) * C + c];
     }
-    if (K > 1u) {
-        hist[(K - 2u) * C + c] = cur;
+    if (convWidth > 1u) {
+        hist[(convWidth - 2u) * C + c] = cur;
     }
     uint dst = p.dstSlot * C + c;
     if (p.mode == 0u) {

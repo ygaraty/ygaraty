@@ -549,44 +549,44 @@ layout(set = 0, binding = 6, std430) buffer HistKvBuf { float hist_kv[]; };
 layout(set = 0, binding = 7, std430) writeonly buffer KOutBuf { float k_buf[]; };
 layout(set = 0, binding = 8, std430) writeonly buffer VOutBuf { float v_buf[]; };
 layout(push_constant) uniform Push {
-    uint channels, K, heads, hasDyn;
+    uint channels, convWidth, heads, hasDyn;
     uint T, pad0, pad1, pad2;
 } p;
 
 void main() {
     uint c = gl_GlobalInvocationID.x, is_v = gl_GlobalInvocationID.y;
     if (c >= p.channels || is_v >= 2u) return;
-    uint K = p.K, C = p.channels;
-    uint hoff = is_v * max(K - 1u, 1u) * C;
-    float w0 = (is_v == 0u) ? wk[c * K + 0u] : wv[c * K + 0u];
-    float w1 = (K > 1u) ? ((is_v == 0u) ? wk[c * K + 1u] : wv[c * K + 1u]) : 0.0;
-    float w2 = (K > 2u) ? ((is_v == 0u) ? wk[c * K + 2u] : wv[c * K + 2u]) : 0.0;
-    float w3 = (K > 3u) ? ((is_v == 0u) ? wk[c * K + 3u] : wv[c * K + 3u]) : 0.0;
-    float h0 = (K > 1u) ? hist_kv[hoff + 0u * C + c] : 0.0;
-    float h1 = (K > 2u) ? hist_kv[hoff + 1u * C + c] : 0.0;
-    float h2 = (K > 3u) ? hist_kv[hoff + 2u * C + c] : 0.0;
-    float scale = inversesqrt(float((p.hasDyn != 0u ? 2u : 1u) * K + 1u));
+    uint convWidth = p.convWidth, C = p.channels;
+    uint hoff = is_v * max(convWidth - 1u, 1u) * C;
+    float w0 = (is_v == 0u) ? wk[c * convWidth + 0u] : wv[c * convWidth + 0u];
+    float w1 = (convWidth > 1u) ? ((is_v == 0u) ? wk[c * convWidth + 1u] : wv[c * convWidth + 1u]) : 0.0;
+    float w2 = (convWidth > 2u) ? ((is_v == 0u) ? wk[c * convWidth + 2u] : wv[c * convWidth + 2u]) : 0.0;
+    float w3 = (convWidth > 3u) ? ((is_v == 0u) ? wk[c * convWidth + 3u] : wv[c * convWidth + 3u]) : 0.0;
+    float h0 = (convWidth > 1u) ? hist_kv[hoff + 0u * C + c] : 0.0;
+    float h1 = (convWidth > 2u) ? hist_kv[hoff + 1u * C + c] : 0.0;
+    float h2 = (convWidth > 3u) ? hist_kv[hoff + 2u * C + c] : 0.0;
+    float scale = inversesqrt(float((p.hasDyn != 0u ? 2u : 1u) * convWidth + 1u));
     uint head = (p.hasDyn != 0u) ? (c / (C / p.heads)) : 0u;
-    uint d_stride = p.heads * K;
+    uint d_stride = p.heads * convWidth;
     for (uint t = 0u; t < p.T; ++t) {
         float cur = (is_v == 0u) ? k_raw[t * C + c] : v_raw[t * C + c];
-        float acc = (K == 4u) ? (h0 * w0 + h1 * w1 + h2 * w2 + cur * w3) : (cur * w0);
+        float acc = (convWidth == 4u) ? (h0 * w0 + h1 * w1 + h2 * w2 + cur * w3) : (cur * w0);
         if (p.hasDyn != 0u) {
-            uint db = t * d_stride + head * K;
+            uint db = t * d_stride + head * convWidth;
             float d0 = (is_v == 0u) ? dyn_k[db + 0u] : dyn_v[db + 0u];
-            float d1 = (K > 1u) ? ((is_v == 0u) ? dyn_k[db + 1u] : dyn_v[db + 1u]) : 0.0;
-            float d2 = (K > 2u) ? ((is_v == 0u) ? dyn_k[db + 2u] : dyn_v[db + 2u]) : 0.0;
-            float d3 = (K > 3u) ? ((is_v == 0u) ? dyn_k[db + 3u] : dyn_v[db + 3u]) : 0.0;
-            acc += (K == 4u) ? (cur * d0 + h2 * d1 + h1 * d2 + h0 * d3) : (cur * d0);
+            float d1 = (convWidth > 1u) ? ((is_v == 0u) ? dyn_k[db + 1u] : dyn_v[db + 1u]) : 0.0;
+            float d2 = (convWidth > 2u) ? ((is_v == 0u) ? dyn_k[db + 2u] : dyn_v[db + 2u]) : 0.0;
+            float d3 = (convWidth > 3u) ? ((is_v == 0u) ? dyn_k[db + 3u] : dyn_v[db + 3u]) : 0.0;
+            acc += (convWidth == 4u) ? (cur * d0 + h2 * d1 + h1 * d2 + h0 * d3) : (cur * d0);
         }
         float val = (cur + acc) * scale;
         if (is_v == 0u) k_buf[t * C + c] = val;
         else v_buf[t * C + c] = val;
         h0 = h1; h1 = h2; h2 = cur;
     }
-    if (K > 1u) hist_kv[hoff + 0u * C + c] = h0;
-    if (K > 2u) hist_kv[hoff + 1u * C + c] = h1;
-    if (K > 3u) hist_kv[hoff + 2u * C + c] = h2;
+    if (convWidth > 1u) hist_kv[hoff + 0u * C + c] = h0;
+    if (convWidth > 2u) hist_kv[hoff + 1u * C + c] = h1;
+    if (convWidth > 3u) hist_kv[hoff + 2u * C + c] = h2;
 }
 #endif
 
@@ -597,35 +597,35 @@ layout(set = 0, binding = 1, std430) readonly buffer WBuf { float w[]; };
 layout(set = 0, binding = 2, std430) buffer HistBuf { float hist[]; };
 layout(set = 0, binding = 3, std430) buffer StreamsBuf { float streams[]; };
 layout(push_constant) uniform Push {
-    uint channels, K, dstSlot, srcSlot;
+    uint channels, convWidth, dstSlot, srcSlot;
     uint mode, T, pad0, pad1;
 } p;
 
 void main() {
     uint c = gl_GlobalInvocationID.x;
     if (c >= p.channels) return;
-    uint K = p.K, C = p.channels;
-    float w0 = w[c * K + 0u];
-    float w1 = (K > 1u) ? w[c * K + 1u] : 0.0;
-    float w2 = (K > 2u) ? w[c * K + 2u] : 0.0;
-    float w3 = (K > 3u) ? w[c * K + 3u] : 0.0;
-    float h0 = (K > 1u) ? hist[0u * C + c] : 0.0;
-    float h1 = (K > 2u) ? hist[1u * C + c] : 0.0;
-    float h2 = (K > 3u) ? hist[2u * C + c] : 0.0;
-    float scale = inversesqrt(float(K + 1u));
+    uint convWidth = p.convWidth, C = p.channels;
+    float w0 = w[c * convWidth + 0u];
+    float w1 = (convWidth > 1u) ? w[c * convWidth + 1u] : 0.0;
+    float w2 = (convWidth > 2u) ? w[c * convWidth + 2u] : 0.0;
+    float w3 = (convWidth > 3u) ? w[c * convWidth + 3u] : 0.0;
+    float h0 = (convWidth > 1u) ? hist[0u * C + c] : 0.0;
+    float h1 = (convWidth > 2u) ? hist[1u * C + c] : 0.0;
+    float h2 = (convWidth > 3u) ? hist[2u * C + c] : 0.0;
+    float scale = inversesqrt(float(convWidth + 1u));
     uint dst_base = p.dstSlot * p.T * C + c;
     uint src_base = p.srcSlot * p.T * C + c;
     for (uint t = 0u; t < p.T; ++t) {
         float cur = x[t * C + c];
-        float acc = (K == 4u) ? (h0 * w0 + h1 * w1 + h2 * w2 + cur * w3) : (cur * w0);
+        float acc = (convWidth == 4u) ? (h0 * w0 + h1 * w1 + h2 * w2 + cur * w3) : (cur * w0);
         float val = (cur + acc) * scale;
         if (p.mode == 0u) streams[dst_base + t * C] = val;
         else streams[dst_base + t * C] = streams[src_base + t * C] + val;
         h0 = h1; h1 = h2; h2 = cur;
     }
-    if (K > 1u) hist[0u * C + c] = h0;
-    if (K > 2u) hist[1u * C + c] = h1;
-    if (K > 3u) hist[2u * C + c] = h2;
+    if (convWidth > 1u) hist[0u * C + c] = h0;
+    if (convWidth > 2u) hist[1u * C + c] = h1;
+    if (convWidth > 3u) hist[2u * C + c] = h2;
 }
 #endif
 
@@ -636,36 +636,36 @@ layout(set = 0, binding = 1, std430) readonly buffer WBuf { float w[]; };
 layout(set = 0, binding = 2, std430) buffer HistBuf { float hist[]; };
 layout(set = 0, binding = 3, std430) buffer StreamsBuf { float streams[]; };
 layout(push_constant) uniform Push {
-    uint channels, K, dstSlot, srcSlot;
+    uint channels, convWidth, dstSlot, srcSlot;
     uint topK, T, pad0, pad1;
 } p;
 
 void main() {
     uint c = gl_GlobalInvocationID.x;
     if (c >= p.channels) return;
-    uint K = p.K, C = p.channels;
-    float w0 = w[c * K + 0u];
-    float w1 = (K > 1u) ? w[c * K + 1u] : 0.0;
-    float w2 = (K > 2u) ? w[c * K + 2u] : 0.0;
-    float w3 = (K > 3u) ? w[c * K + 3u] : 0.0;
-    float h0 = (K > 1u) ? hist[0u * C + c] : 0.0;
-    float h1 = (K > 2u) ? hist[1u * C + c] : 0.0;
-    float h2 = (K > 3u) ? hist[2u * C + c] : 0.0;
-    float scale = inversesqrt(float(K + 1u));
+    uint convWidth = p.convWidth, C = p.channels;
+    float w0 = w[c * convWidth + 0u];
+    float w1 = (convWidth > 1u) ? w[c * convWidth + 1u] : 0.0;
+    float w2 = (convWidth > 2u) ? w[c * convWidth + 2u] : 0.0;
+    float w3 = (convWidth > 3u) ? w[c * convWidth + 3u] : 0.0;
+    float h0 = (convWidth > 1u) ? hist[0u * C + c] : 0.0;
+    float h1 = (convWidth > 2u) ? hist[1u * C + c] : 0.0;
+    float h2 = (convWidth > 3u) ? hist[2u * C + c] : 0.0;
+    float scale = inversesqrt(float(convWidth + 1u));
     uint dst_base = p.dstSlot * p.T * C + c;
     uint src_base = p.srcSlot * p.T * C + c;
     for (uint t = 0u; t < p.T; ++t) {
         float cur = 0.0;
         uint base_s = t * p.topK;
         for (uint s = 0u; s < p.topK; ++s) cur += moe_down[(base_s + s) * C + c];
-        float acc = (K == 4u) ? (h0 * w0 + h1 * w1 + h2 * w2 + cur * w3) : (cur * w0);
+        float acc = (convWidth == 4u) ? (h0 * w0 + h1 * w1 + h2 * w2 + cur * w3) : (cur * w0);
         float val = (cur + acc) * scale;
         streams[dst_base + t * C] = streams[src_base + t * C] + val;
         h0 = h1; h1 = h2; h2 = cur;
     }
-    if (K > 1u) hist[0u * C + c] = h0;
-    if (K > 2u) hist[1u * C + c] = h1;
-    if (K > 3u) hist[2u * C + c] = h2;
+    if (convWidth > 1u) hist[0u * C + c] = h0;
+    if (convWidth > 2u) hist[1u * C + c] = h1;
+    if (convWidth > 3u) hist[2u * C + c] = h2;
 }
 #endif
 

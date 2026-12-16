@@ -588,6 +588,10 @@ def main(argv=None):
         if args.command in {"contribute", "join"}:
             return contributors.run(args)
         if args.command in {"launch", "run"}:
+            if getattr(args, "live", False) and (
+                not args.dry_run or len(args.remote or []) < 2
+            ):
+                raise ValueError("--live requires --dry-run and at least two --remote workers")
             if args.model_pos and not any(
                 a.split("=")[0] in {"--model", "--model-id"} for a in argv
             ):

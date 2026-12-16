@@ -387,7 +387,7 @@ def clean_route(route, stages):
     return out
 
 
-REPORTED_BACKENDS = {"direct Metal", "wgpu-native", "Browser WebGPU", "Deno WebGPU", "Node WebGPU",
+REPORTED_BACKENDS = {"direct Metal", "Vulkan", "wgpu-native", "Browser WebGPU", "Deno WebGPU", "Node WebGPU",
                      "Kyse Metal", "Metal", "OpenCL", "NumPy CPU", "CuPy CUDA"}
 
 
@@ -1847,6 +1847,9 @@ class SessionProtocol:
             backend = (contributor.get("ready") or {}).get("backend") or contributor.get("backend")
             if isinstance(backend, str) and backend in REPORTED_BACKENDS:
                 record["backend"] = backend
+            allocated = (contributor.get("ready") or {}).get("allocated")
+            if type(allocated) is int and 0 < allocated < 2**53:
+                record["allocated_bytes"] = allocated
             progress = contributor.get("progress")
             if progress:
                 record["progress"] = dict(
@@ -1912,6 +1915,7 @@ class SessionProtocol:
                 stages=[
                     dict(
                         stage=STAGE_NAMES[k],
+                        layers=self.stages[k].get("layers"),
                         contributor=o,
                         ready=o in active_ids
                         and "ready" in self.contributors[o]
@@ -2097,9 +2101,13 @@ def session_get(h, session, path, query):
         )
     if path == "/chat":
         return respond(h, 200, CHAT_PAGE, "text/html; charset=utf-8")
-    if path == "/favicon.png":
+    if path == "/vendor/ygaraty-symbol.svg":
         return respond(
-            h, 200, (STATIC / "favicon.png").read_bytes(), "image/png"
+            h, 200, (STATIC / "vendor" / "ygaraty-symbol.svg").read_bytes(), "image/svg+xml"
+        )
+    if path in ("/favicon.png", "/vendor/favicon.png"):
+        return respond(
+            h, 200, (STATIC / "vendor" / "favicon.png").read_bytes(), "image/png"
         )
     if path in (
         "/brand.css",

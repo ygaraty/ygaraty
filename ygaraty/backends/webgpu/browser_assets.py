@@ -38,6 +38,8 @@ BROWSER_ROOT = files("ygaraty.backends.webgpu").joinpath("browser")
 
 # Only packaged chat assets are public. Never resolve a request path on disk.
 CHAT_VENDOR = {
+    "/vendor/ygaraty-symbol.svg": ("vendor/ygaraty-symbol.svg", "image/svg+xml"),
+    "/vendor/favicon.png": ("vendor/favicon.png", "image/png"),
     "/vendor/chat.webmanifest": ("vendor/chat.webmanifest", "application/manifest+json"),
     "/vendor/chat192.png": ("vendor/chat192.png", "image/png"),
     "/vendor/chat512.png": ("vendor/chat512.png", "image/png"),

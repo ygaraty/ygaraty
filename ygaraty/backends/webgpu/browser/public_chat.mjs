@@ -89,7 +89,7 @@ function renderRich(markdown, thoughtSeconds) {
   src = src.replace(/<think>([\s\S]*?)(<\/think>|$)/g, (_, body, close) => {
     const trimmed = body.trim();
     if (!trimmed && close) return '';
-    const openAttr = close ? '' : ' open';
+    const openAttr = close ? '' : ' open data-thinking';
     const label = !close ? 'Thinking…' : thoughtSeconds == null ? 'Thought' : 'Thought · ' + thoughtSeconds.toFixed(1) + ' s';
     const inner = trimmed ? escapeHtml(trimmed).replace(/\n/g, '<br>') : '…';
     return hold(
@@ -256,7 +256,45 @@ function updateContextMeter(usedTokens = null) {
   $('ctx-fill').style.background = pct > 85 ? 'var(--error)' : pct > 65 ? 'var(--warn)' : 'var(--accent)';
 }
 
-let statusTimer, wasReady = false, statusVersion = 0;
+let statusTimer, wasReady = false, statusVersion = 0, retryButton = null;
+
+function clearRetry() {
+  retryButton?.remove();
+  retryButton = null;
+}
+
+function updateRetry() {
+  if (!retryButton) return;
+  retryButton.disabled = !ready || !!controller;
+  retryButton.textContent = ready ? 'Retry' : 'Retry when ready';
+}
+
+function workerSummary(workers) {
+  const count = workers.filter(w => w.state === 'ready').length;
+  return count + '/' + workers.length + (workers.length === 1 ? ' worker ready' : ' workers ready');
+}
+
+function workerPhase(worker) {
+  if (worker.state === 'waiting' && wasReady) return 'Waiting to rejoin';
+  if (worker.state === 'downloading' && worker.percent != null)
+    return 'Downloading ' + Math.round(worker.percent) + '%';
+  return ({ready: 'Ready', waiting: 'Waiting', joining: 'Joining', checking: 'Checking GPU',
+    failed: 'Failed'})[worker.state] || worker.state || 'Unknown';
+}
+
+function sessionLabel(session) {
+  const workers = session.details?.workers || [];
+  const label = ready ? 'Ready' : waitingStatus(session);
+  if (!workers.length) return label;
+  const late = workers.filter(w => w.coordinator === 'late').map(w => w.stage);
+  if (late.length) return 'Late heartbeat · ' + late.join(', ');
+  if (ready) return workers.length > 1 ? workerSummary(workers) : label;
+  if (session.details.warmed === false && workers.every(w => w.state === 'ready')) return label;
+  const progress = workers.find(w => w.state === 'downloading');
+  const phase = progress ? workerPhase(progress) : wasReady ? 'Reconnecting' : 'Connecting';
+  return phase + ' · ' + workerSummary(workers);
+}
+
 function waitingStatus(session) {
   const workers = session.details?.workers || [];
   if (session.details?.warmed === false && workers.length &&
@@ -292,7 +330,10 @@ async function refreshStatus() {
       }
       if (barText && session.details) $('session-bar').textContent = barText(session.details);
       wasReady ||= ready;
-      if (!controller) setStatus(ready ? 'Ready' : waitingStatus(session), ready ? 'ready' : '');
+      if (!controller || !ready) {
+        const late = session.details?.workers?.some(w => w.coordinator === 'late');
+        setStatus(sessionLabel(session), ready && !late ? 'ready' : '');
+      }
       const models = await fetch(origin + '/v1/models', {headers, redirect: 'error', signal: AbortSignal.timeout(5000)});
       if (models.ok) {
         const info = await models.json();
@@ -305,7 +346,7 @@ async function refreshStatus() {
       if (version !== statusVersion || origin !== apiOrigin || credential !== $('key').value) return;
       ready = false;
       if (enhanced) workerPanel(null);
-      if (!controller) setStatus(['TimeoutError', 'TypeError'].includes(error.name) ? 'Disconnected. Reconnecting…' : error.message, 'error');
+      setStatus(['TimeoutError', 'TypeError'].includes(error.name) ? 'Disconnected. Reconnecting…' : error.message, 'error');
     }
   }
   $('send').disabled = !ready || !!controller;
@@ -313,9 +354,10 @@ async function refreshStatus() {
     $('reconnect').hidden = ready || !!controller;
     $('reconnect').disabled = false;
   }
+  updateRetry();
   statusTimer = setTimeout(refreshStatus, 2000);
 }
-$('key').oninput = () => { ready = false; $('send').disabled = true; };
+$('key').oninput = () => { ready = false; clearRetry(); $('send').disabled = true; };
 $('key').onchange = refreshStatus;
 refreshStatus();
 
@@ -506,8 +548,13 @@ function sidebar(open) {
   else $('toggle-sidebar').focus();
 }
 function settings(open) {
-  if (open) togglePanel();
-  $('settings-drawer').hidden = !open;
+  const drawer = $('settings-drawer');
+  if (open) {
+    togglePanel();
+    for (const section of drawer.querySelectorAll('details')) section.open = false;
+    drawer.scrollTop = 0;
+  }
+  drawer.hidden = !open;
   $('toggle-settings').setAttribute('aria-expanded', String(open));
   if (!open) $('toggle-settings').focus();
 }
@@ -687,6 +734,7 @@ function addMessageActions(row, {role, text, index, truncated = false}) {
 }
 
 function renderWholeThread() {
+  clearRetry();
   $('answer').replaceChildren();
   messages.forEach((m, idx) => {
     if (enhanced && m.comparison) {
@@ -702,6 +750,7 @@ function renderWholeThread() {
 
 function startNewConversation() {
   if (controller) return;
+  clearRetry();
   if (IS_BROWSER && document.addEventListener) {
     $('history-search').value = '';
     if (archived) $('archive-view').click();
@@ -808,6 +857,7 @@ async function streamReply(reply, payload, origin, key, signal, primary) {
 
 async function sendMessage(text) {
   if (controller || !ready || !text) return;
+  clearRetry();
   controller = new AbortController();
   pendingDraft = text;
   saveDraft();
@@ -893,10 +943,11 @@ async function sendMessage(text) {
       const retry = document.createElement('button');
       retry.type = 'button';
       retry.className = 'msg-btn';
-      retry.textContent = 'Retry';
+      ready = false;
+      retryButton = retry;
       const original = messages;
       retry.onclick = () => {
-        if (controller || !ready || messages !== original) return;
+        if (retryButton !== retry || controller || !ready || messages !== original) return;
         if (box.value === text) { box.value = ''; box.oninput(); }
         if (enhanced) renderWholeThread();
         else { userRow.row.remove(); reply.row.remove(); }
@@ -920,6 +971,11 @@ async function sendMessage(text) {
     }
     $('send').disabled = !ready;
     $('stop').disabled = true;
+    updateRetry();
+    if (retryButton) {
+      // A broken stream can precede the next worker poll. Check before enabling Retry.
+      await refreshStatus();
+    }
     $('message').focus?.();
   }
 }
@@ -994,16 +1050,27 @@ function workerPanel(details) {
     ? rate.toFixed(1) + ' tok/s · ' + (speed.last == null ? 'average' : 'last reply') : 'No speed sample yet';
   const list = $('worker-list');
   list.replaceChildren();
-  for (const worker of details?.workers || []) {
-    const parts = [worker.backend, worker.coordinator, worker.route || details.network];
+  const workers = details?.workers || [];
+  $('worker-summary').textContent = workers.length > 1 ? workerSummary(workers) : 'Workers';
+  for (const worker of workers) {
+    const parts = [worker.backend, worker.coordinator, worker.route];
     if (worker.layers?.length === 2) parts.push('layers ' + worker.layers[0] + '–' + (worker.layers[1] - 1));
     if (worker.heartbeat_age_s != null) parts.push('heartbeat ' + Math.round(worker.heartbeat_age_s) + 's ago');
-    const row = panelRow('Worker ' + worker.stage + ' · ' + worker.state, parts.filter(Boolean).join(' · '));
-    const memory = worker.gpu_peak_bytes || worker.memory_budget_bytes || worker.recommended_bytes;
+    const row = panelRow('Worker ' + worker.stage + ' · ' + workerPhase(worker), parts.filter(Boolean).join(' · '));
+    row.className += ' worker-row ' + (worker.coordinator === 'late' ? 'late' :
+      worker.state === 'ready' ? 'ready' : worker.state === 'failed' ? 'failed' : 'pending');
+    if (worker.state === 'downloading' && worker.percent != null) {
+      const meter = document.createElement('progress');
+      meter.max = 100;
+      meter.value = worker.percent;
+      meter.setAttribute('aria-label', 'Worker ' + worker.stage + ' download');
+      row.children[0].append(meter);
+    }
+    const memory = worker.gpu_peak_bytes || worker.allocated_bytes || worker.memory_budget_bytes || worker.recommended_bytes;
     const value = document.createElement('span');
     value.textContent = memory ? (memory / 2**30).toFixed(2) + ' GiB ' +
-      (worker.gpu_peak_bytes ? 'peak GPU allocation' : worker.memory_budget_bytes ? 'worker budget' : 'recommended') : 'Memory unavailable';
-    row.append(value);
+      (worker.gpu_peak_bytes ? 'peak GPU allocation' : worker.allocated_bytes ? 'allocated at load' : worker.memory_budget_bytes ? 'worker budget' : 'recommended') : '';
+    if (memory) row.append(value);
     list.append(row);
   }
   if (!list.children.length) list.textContent = 'Worker data unavailable.';
@@ -1475,6 +1542,7 @@ if (enhanced) {
   };
   $('active-model').onchange = event => {
     if (controller) { event.target.value = apiOrigin; return; }
+    clearRetry();
     apiOrigin = event.target.value;
     wasReady = false;
     network = null;

@@ -344,6 +344,8 @@ def worker_line(worker):
     budget = worker.get("memory_budget_bytes")
     if peak:
         text += f" · {peak / 2**30:.2f} GiB peak GPU allocation"
+    elif worker.get("allocated_bytes"):
+        text += f" · {worker['allocated_bytes'] / 2**30:.2f} GiB allocated at load"
     elif budget:
         text += f" · {budget / 2**30:.2f} GiB worker budget"
     if worker.get("coordinator") == "late":

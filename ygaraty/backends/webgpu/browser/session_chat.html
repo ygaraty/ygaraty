@@ -2,6 +2,7 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/png" href="/vendor/favicon.png">
 <link rel="manifest" href="/vendor/chat.webmanifest">
 <meta name="theme-color" content="#211e1a">
 <title>Ygaraty · Chat</title>
@@ -298,7 +299,23 @@ main#answer{
   width:100%;padding:.1rem 0;color:var(--text);line-height:1.72;word-break:break-word;
 }
 .message.error .bubble{color:var(--error)}
-.message.streaming .bubble::after{
+/* Token updates replace the summary. Keep the rotation on its stable parent. */
+@property --think-angle{syntax:"<angle>";inherits:true;initial-value:0deg}
+@keyframes think-spin{to{--think-angle:360deg}}
+.message.streaming .bubble:is(:empty,:has([data-thinking])){
+  animation:think-spin 2.4s linear infinite;
+}
+.message.streaming .bubble:empty::before,
+.message.streaming [data-thinking] summary::after{
+  content:"";display:inline-block;width:1.15rem;height:1.15rem;
+  vertical-align:middle;background:var(--accent);transform:rotate(var(--think-angle));
+  mask:url("/vendor/ygaraty-symbol.svg") center/contain no-repeat;
+}
+.message.streaming [data-thinking] summary::after{margin-left:.5rem}
+.message.streaming .bubble:empty::after{
+  content:"Thinking…";margin-left:.5rem;color:var(--muted);font:.8rem var(--font-mono);
+}
+.message.streaming .bubble:not(:empty):not(:has([data-thinking]))::after{
   content:"";display:inline-block;width:.45em;height:1em;margin-left:.2rem;
   background:var(--accent);vertical-align:text-bottom;animation:pulse .9s infinite;
 }
@@ -459,8 +476,11 @@ body:not(.metrics) #answer > .message:not(.error) .stats, body:not(.metrics) #li
 #model-name,#status{border:0;background:none;text-transform:none;letter-spacing:0;font-size:.8rem}
 #model-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:34vw}
 .icon-btn,#new-chat-side,#send,#stop,.code-copy,.msg-btn{font:500 .84rem var(--font-sans);text-transform:none;letter-spacing:0;border-radius:9px}
-#toggle-sidebar,#toggle-settings{border-color:transparent;background:none}
-#toggle-sidebar{font-size:1.1rem}
+#toggle-sidebar{border-color:transparent;background:none;font-size:1.1rem}
+#toggle-settings[aria-expanded="true"]{
+  border-color:var(--accent);background:var(--surface);
+}
+#toggle-settings[aria-expanded="true"] svg{color:var(--accent)}
 #clear,#new-chat-side{background:var(--user);color:var(--user-text)}
 #empty{width:100%;max-width:44rem}
 #empty h2{font-size:clamp(2rem,4vw,2.7rem);line-height:1.2}
@@ -574,6 +594,11 @@ textarea#message{font-size:16px;min-width:0;padding:.4rem;max-height:min(28dvh,1
 .quick-row>span:first-child{flex:1;min-width:8rem}
 .quick-row small,.quick-panel code,#worker-speed{color:var(--muted);font: .78rem var(--font-mono);overflow-wrap:anywhere}
 .quick-row small{display:block;margin-top:.18rem}
+.worker-row::before{content:"";width:.5rem;height:.5rem;border-radius:50%;background:var(--warn)}
+.worker-row.ready::before{background:var(--forest)}
+.worker-row.failed::before,.worker-row.late::before{background:var(--error)}
+.worker-row progress{display:block;width:min(16rem,100%);height:.45rem;margin-top:.4rem;accent-color:var(--forest)}
+.worker-row>span+span{color:var(--muted);font-size:.82rem}
 .quick-row .current{color:var(--forest);font-weight:600}
 #discovery{margin-top:.65rem}
 #local-models{color:var(--muted)}
@@ -630,7 +655,13 @@ textarea#message{font-size:16px;min-width:0;padding:.4rem;max-height:min(28dvh,1
         </button>
         <button type="button" id="reconnect" class="icon-btn" hidden>Reconnect</button>
         <button type="button" id="compare-toggle" aria-pressed="false" aria-controls="models-panel" class="icon-btn">Compare</button>
-        <button type="button" id="toggle-settings" aria-controls="settings-drawer" aria-expanded="false" class="icon-btn">Settings</button>
+        <button type="button" id="toggle-settings" aria-controls="settings-drawer" aria-expanded="false" class="icon-btn">
+          <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+            <path d="M2 5.5h3m5 0h8M2 14.5h8m5 0h3"/>
+            <circle cx="7.5" cy="5.5" r="2.5"/><circle cx="12.5" cy="14.5" r="2.5"/>
+          </svg>
+          Settings
+        </button>
         <button type="button" id="clear" aria-label="New chat" title="New chat" class="icon-btn">New chat</button>
       </div>
     </div>
@@ -643,7 +674,7 @@ textarea#message{font-size:16px;min-width:0;padding:.4rem;max-height:min(28dvh,1
       </div>
     </section>
     <section id="worker-panel" class="quick-panel" aria-label="Worker performance" hidden>
-      <div class="quick-heading"><strong>Workers</strong><span id="worker-speed"></span></div>
+      <div class="quick-heading"><strong id="worker-summary">Workers</strong><span id="worker-speed"></span></div>
       <div id="worker-list">Waiting for session details…</div>
     </section>
     <div class="meta-row" hidden id="telemetry">
@@ -693,7 +724,7 @@ textarea#message{font-size:16px;min-width:0;padding:.4rem;max-height:min(28dvh,1
       </div>
       <p class="settings-note">Keep your API key and private chat link confidential.</p>
       </details>
-      <details open><summary>Generation</summary>
+      <details><summary>Generation</summary>
       <div class="settings-grid">
         <div class="field">
           <label for="max-tokens">Max output tokens</label>

@@ -614,6 +614,8 @@ def add_run_parser(commands):
         help="Run a model locally in one command (HF repo, local folder, or alias)",
     )
     _add_launch_arguments(sub)
+    sub.add_argument("--live", action="store_true",
+                     help="With --dry-run and multiple --remote workers, inspect cached weights and plan the split over SSH")
     sub.add_argument("--remote", metavar="NAME", action="append",
                      help="SSH worker profile. Repeat in layer order for a split run with a local coordinator.")
     sub.add_argument("--coordinator", choices=("local", "remote"),

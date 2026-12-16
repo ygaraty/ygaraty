@@ -47,6 +47,20 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             json={"messages": [{"role": "user", "content": "Hi"}], **data},
         )
 
+    async def test_chat_favicon(self):
+        chat = await self.client.get("/chat")
+        self.assertIn('rel="icon" type="image/png" href="/vendor/favicon.png"', chat.text)
+        icon = await self.client.get("/vendor/favicon.png")
+        self.assertEqual(icon.status_code, 200)
+        self.assertEqual(icon.headers["content-type"], "image/png")
+        self.assertTrue(icon.content.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    async def test_chat_thinking_symbol(self):
+        icon = await self.client.get("/vendor/ygaraty-symbol.svg")
+        self.assertEqual(icon.status_code, 200)
+        self.assertEqual(icon.headers["content-type"], "image/svg+xml")
+        self.assertIn("<svg", icon.text)
+
     async def test_chat_assets_and_cors(self):
         for path in ("/sw.js", "/vendor/chat.webmanifest", "/vendor/chat192.png", "/vendor/chat512.png"):
             self.assertEqual((await self.client.get(path)).status_code, 200)

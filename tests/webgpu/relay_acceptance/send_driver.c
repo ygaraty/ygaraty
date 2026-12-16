@@ -5,6 +5,13 @@
 
 int main(int argc, char **argv) {
     check(argc == 2, "expected test link");
+    J *config = json_tokener_parse("{\"hidden\":2304}");
+    J *split = json_tokener_parse("{\"range\":[0,18],\"hidden\":9216}");
+    check(activation_width(split, config) == 4 * 2304, "truncated Inkling streams");
+    json_object_object_del(split, "hidden");
+    check(activation_width(split, config) == 2304, "legacy stage width");
+    json_object_put(split);
+    json_object_put(config);
     connect_to(argv[1]);
     strcpy(worker, "a");
     J *meta = json_tokener_parse("{\"epoch\":0,\"conv\":0,\"generation\":1}");

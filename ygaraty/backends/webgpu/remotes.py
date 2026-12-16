@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import time
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -28,7 +30,12 @@ def add_parser(commands):
     actions = remote.add_subparsers(dest="action", required=True)
     for action in ("add", "list", "check", "update", "remove"):
         parser = actions.add_parser(action)
-        if action != "list":
+        if action == "list":
+            parser.add_argument(
+                "--offline", action="store_true",
+                help="List saved profiles without contacting workers",
+            )
+        else:
             parser.add_argument("name")
         if action == "add":
             parser.add_argument(
@@ -252,21 +259,116 @@ def update_remote(args):
     return 0
 
 
+def worker_inventory(profile):
+    try:
+        result = subprocess.run(
+            ssh(profile),
+            input='{"inventory":true}\n',
+            capture_output=True,
+            text=True,
+            timeout=6,
+        )
+        if result.returncode:
+            reason = result.stderr.lower()
+            unreachable = any(
+                message in reason
+                for message in (
+                    "timed out",
+                    "host is down",
+                    "no route to host",
+                    "connection refused",
+                    "unreachable",
+                    "could not resolve",
+                )
+            )
+            return dict(status="offline" if unreachable else "error")
+        info = json.loads(result.stdout)
+        processor = " ".join(info["processor"].split())
+        if (
+            not processor.isprintable()
+            or type(info["unified_memory"]) is not bool
+        ):
+            return dict(status="error")
+        info.setdefault("gpu_reclaim_gib", None)
+        for key in ("available_ram_gib", "available_vram_gib", "gpu_reclaim_gib"):
+            value = info[key]
+            if value is not None and (
+                type(value) not in (int, float) or not 0 <= value < math.inf
+            ):
+                return dict(status="error")
+        return dict(
+            status="online",
+            processor=processor,
+            available_ram_gib=info["available_ram_gib"],
+            available_vram_gib=info["available_vram_gib"],
+            gpu_reclaim_gib=info["gpu_reclaim_gib"],
+            unified_memory=info["unified_memory"],
+        )
+    except subprocess.TimeoutExpired:
+        return dict(status="offline")
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return dict(status="error")
+
+
+def list_workers(rows, args):
+    if rows and not args.offline:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            reports = pool.map(worker_inventory, rows.values())
+            rows = {
+                name: rows[name] | info for name, info in zip(rows, reports)
+            }
+    if args.json:
+        print(json.dumps(rows, indent=2))
+    elif not rows:
+        print("No remotes. Try ygaraty remote add NAME USER@HOST")
+    elif args.offline:
+        for name, row in sorted(rows.items()):
+            print(
+                f"{name:<16} {row['destination']}  {row.get('port') or 'SSH config'}"
+            )
+    else:
+
+        def memory(value):
+            return "—" if value is None else f"{value:.1f} GiB"
+
+        table = [
+            ("NAME", "STATUS", "AVAIL RAM", "AVAIL VRAM", "GPU RECLAIM", "PROCESSOR", "SSH")
+        ]
+        for name, row in sorted(rows.items()):
+            host = row["destination"]
+            if row.get("port"):
+                host += f":{row['port']}"
+            table.append(
+                (
+                    name,
+                    row["status"],
+                    memory(row.get("available_ram_gib")),
+                    "unified"
+                    if row.get("unified_memory")
+                    else memory(row.get("available_vram_gib")),
+                    memory(row.get("gpu_reclaim_gib")),
+                    row.get("processor") or "—",
+                    host,
+                )
+            )
+        widths = [max(map(len, column)) for column in zip(*table)]
+        for line in table:
+            print(
+                "  ".join(
+                    cell.ljust(n) for cell, n in zip(line, widths)
+                ).rstrip()
+            )
+        if any(row["status"] == "error" for row in rows.values()):
+            print("Run ygaraty remote check NAME for SSH or probe errors.")
+    return 0
+
+
 def run(args):
     if args.action == "update":
         return update_remote(args)
     rows = profiles()
     if args.action == "list":
-        if args.json:
-            print(json.dumps(rows, indent=2))
-        elif not rows:
-            print("No remotes. Try ygaraty remote add NAME USER@HOST")
-        else:
-            for name, row in sorted(rows.items()):
-                print(
-                    f"{name:<16} {row['destination']}  {row.get('port') or 'SSH config'}"
-                )
-        return 0
+        return list_workers(rows, args)
     if args.action == "check":
         report = probe(lookup(args.name))
         check_runtime(report, "run")
