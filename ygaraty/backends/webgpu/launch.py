@@ -437,6 +437,18 @@ def _add_launch_arguments(parser):
         default="auto",
         help="Compute backend for local/native workers (default: auto)",
     )
+    workers.add_argument(
+        "--mode",
+        choices=("auto", "text", "vision"),
+        default="auto",
+        help="Input modality mode: auto (enable vision if supported), text (skip mmproj), or vision (require mmproj)",
+    )
+    workers.add_argument(
+        "--vision-placement",
+        choices=("auto", "coordinator", "stage0", "worker"),
+        default="auto",
+        help="Where to run multimodal mmproj vision encoding (default: auto)",
+    )
     model.add_argument(
         "--gguf",
         default="model.gguf",
@@ -707,14 +719,33 @@ def _run(args, quiet_json=False):
         from ..native.qwen4_launch import run
         return run(args)
 
+    mode = getattr(args, "mode", "auto")
+    if mode == "text":
+        os.environ["YGARATY_MODE"] = "text"
+    elif mode == "vision":
+        os.environ["YGARATY_MODE"] = "vision"
+    else:
+        os.environ.pop("YGARATY_MODE", None)
+
     metadata_repo = None
     if not (args.bundle or args.bundle_url) and args.checkpoint is None:
-        from .checkpoints.source import parse_model_ref, resolve_model_source
+        from .checkpoints.source import find_mmproj_gguf, parse_model_ref, resolve_model_source
         ref = parse_model_ref(args.model, quant=getattr(args, "quant", None))
         layout = resolve_model_source(
             args.model, quant=getattr(args, "quant", None), quiet=quiet_json,
             workspace=args.workspace or default_workspace(args.model, args.contributors, prepare=True),
+            include_mmproj=(mode != "text"),
         )
+        if mode == "vision" and layout is not None:
+            env_mmproj = os.environ.get("YGARATY_MMPROJ")
+            has_mmproj = bool(env_mmproj and Path(env_mmproj).expanduser().is_file()) or (
+                find_mmproj_gguf(layout.root) is not None
+            )
+            if not has_mmproj:
+                raise SystemExit(
+                    f"ygaraty run: error: --mode vision requires an mmproj-*.gguf sidecar for {args.model!r} "
+                    f"(none found in {layout.root}; pass YGARATY_MMPROJ or choose a vision model like qwen3.5-0.8b)"
+                )
         if layout is None:
             from .catalog import unknown_model
 

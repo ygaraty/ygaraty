@@ -147,8 +147,10 @@ kernel void q35_qk(device float *packed [[buffer(0)]], device const float *qw [[
     if (j < p.rotary) {
         uint half_dim = p.rotary/2, i = j % half_dim;
         float angle = float(pos)*pow(p.base,-float(2*i)/float(p.rotary));
-        v = j < half_dim ? v*cos(angle)-tmp[i+half_dim]*sin(angle)
-                         : v*cos(angle)+tmp[i]*sin(angle);
+        float cs;
+        float sn = sincos(angle, cs);
+        v = j < half_dim ? v*cs-tmp[i+half_dim]*sn
+                         : v*cs+tmp[i]*sn;
     }
     if (key) {
         ulong idx = (ulong(pos)*p.kvHeads+head)*d+j;
@@ -184,11 +186,66 @@ kernel void q35_qk_batch(device float *packed [[buffer(0)]], device const float 
     if (j < p.rotary) {
         uint half_dim = p.rotary / 2u, i = j % half_dim;
         float angle = float(pos) * pow(p.base, -float(2u * i) / float(p.rotary));
-        v = j < half_dim ? v * cos(angle) - tmp[i + half_dim] * sin(angle)
-                         : v * cos(angle) + tmp[i] * sin(angle);
+        float cs;
+        float sn = sincos(angle, cs);
+        v = j < half_dim ? v * cs - tmp[i + half_dim] * sn
+                         : v * cs + tmp[i] * sn;
     }
     if (key) {
         ulong idx = (ulong(pos) * p.kvHeads + head) * d + j;
+        kv[idx] = half(v);
+        kv[idx + ulong(p.capacity) * p.kvHeads * d] = half(row_packed[vi + j]);
+    } else {
+        x[j] = v;
+    }
+}
+
+struct QkMRoPEBatchParams {
+    uint heads, kvHeads, dim, pos, rotary, capacity;
+    float base;
+    uint inStride, rows, secT, secH, secW;
+};
+
+// 3D MRoPE (t, h, w) batch Q/K RMSNorm + RoPE + FP16 KV write for multimodal Qwen3.5 / Qwen4.
+// mrope_pos layout: [3 * rows] as (pos_t[0..rows), pos_h[0..rows), pos_w[0..rows)).
+kernel void q35_qk_mrope_batch(device float *packed [[buffer(0)]], device const float *qw [[buffer(1)]],
+                               device const float *kw [[buffer(2)]], device half *kv [[buffer(3)]],
+                               device const uint *mrope_pos [[buffer(4)]],
+                               constant QkMRoPEBatchParams &p [[buffer(5)]],
+                               uint2 tg [[threadgroup_position_in_grid]],
+                               uint j [[thread_index_in_threadgroup]]) {
+    uint h = tg.x, r = tg.y;
+    if (r >= p.rows) return;
+    uint kv_pos = p.pos + r;
+    bool key = h >= p.heads;
+    uint head = key ? h - p.heads : h, d = p.dim;
+    uint ki = 2u * p.heads * d + head * d, vi = ki + p.kvHeads * d;
+    device float *row_packed = packed + ulong(r) * p.inStride;
+    device float *x = row_packed + (key ? ki : head * 2u * d);
+    threadgroup float sums[8], tmp[256];
+    float v = x[j];
+    float inv = rsqrt(group_sum(v * v, j, d, sums) / float(d) + 1e-6f);
+    tmp[j] = v * inv * (key ? kw[j] : qw[j]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    v = tmp[j];
+    if (j < p.rotary) {
+        uint half_dim = p.rotary / 2u, i = j % half_dim;
+        uint axis_pos;
+        if (i < p.secT) {
+            axis_pos = mrope_pos[r];
+        } else if (i < p.secT + p.secH) {
+            axis_pos = mrope_pos[p.rows + r];
+        } else {
+            axis_pos = mrope_pos[2u * p.rows + r];
+        }
+        float angle = float(axis_pos) * pow(p.base, -float(2u * i) / float(p.rotary));
+        float cs;
+        float sn = sincos(angle, cs);
+        v = j < half_dim ? v * cs - tmp[i + half_dim] * sn
+                         : v * cs + tmp[i] * sn;
+    }
+    if (key) {
+        ulong idx = (ulong(kv_pos) * p.kvHeads + head) * d + j;
         kv[idx] = half(v);
         kv[idx + ulong(p.capacity) * p.kvHeads * d] = half(row_packed[vi + j]);
     } else {
@@ -257,16 +314,23 @@ kernel void q35_attention_merge(device const float *packed [[buffer(0)]], device
                                 uint head [[threadgroup_position_in_grid]], uint j [[thread_index_in_threadgroup]]) {
     uint slots = (p.capacity + p.pad - 1) / p.pad;
     device const float *row = partial + head * slots * (p.dim + 4);
-    float high = -INFINITY, den = 0, acc = 0;
-    for (uint tile = 0; tile <= p.pos / p.pad; ++tile, row += p.dim + 4) {
-        float score = row[p.dim], next = max(high, score);
-        float prev = exp(high - next), w = exp(score - next);
-        acc = acc * prev + w * row[j];
-        den = den * prev + w;
-        high = next;
+    uint n_tiles = p.pos / p.pad;
+    float val;
+    if (n_tiles == 0u) {
+        val = row[j];
+    } else {
+        float high = -INFINITY, den = 0, acc = 0;
+        for (uint tile = 0; tile <= n_tiles; ++tile, row += p.dim + 4) {
+            float score = row[p.dim], next = max(high, score);
+            float prev = exp(high - next), w = exp(score - next);
+            acc = acc * prev + w * row[j];
+            den = den * prev + w;
+            high = next;
+        }
+        val = acc / den;
     }
     float gate = packed[(2 * head + 1) * p.dim + j];
-    out[head * p.dim + j] = (acc / den) / (1.f + exp(-gate));
+    out[head * p.dim + j] = val / (1.f + exp(-gate));
 }
 
 struct AttentionBatch {

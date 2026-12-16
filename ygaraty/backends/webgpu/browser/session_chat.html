@@ -582,6 +582,13 @@ textarea#message{font-size:16px;min-width:0;padding:.4rem;max-height:min(28dvh,1
 .pair-actions .use-answer{margin-left:auto;background:var(--user);color:var(--user-text)}
 .comparison:not(:last-child) .use-answer{display:none}
 #attach{align-self:center}
+.attachments{display:flex;flex-wrap:wrap;gap:.5rem;padding:.25rem 0}
+.attachments[hidden]{display:none}
+.attach-chip{position:relative;display:inline-flex;align-items:center;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--surface)}
+.attach-chip img{width:56px;height:56px;object-fit:cover;display:block}
+.attach-chip button{position:absolute;top:2px;right:2px;width:20px;height:20px;border-radius:50%;border:none;background:rgba(0,0,0,.65);color:#fff;font-size:12px;line-height:1;cursor:pointer;padding:0;display:grid;place-items:center}
+.msg-images{display:flex;flex-wrap:wrap;gap:.45rem;margin-bottom:.45rem}
+.msg-images img{max-width:220px;max-height:180px;border-radius:10px;object-fit:cover;border:1px solid var(--line)}
 @container (max-width:44rem){.comparison .message{grid-column:1/-1;padding:.9rem}.pair-title{font-size:1.35rem}.pair-title label{font-size:.78rem}}
 @media(max-width:540px){.top-right #status{max-width:100%}.top-right{justify-content:flex-end}.shared-prompt{padding:.8rem}.comparison{gap:.7rem}}
 #switch-model,#worker-toggle{border:1px solid transparent;background:transparent;min-width:0;color:var(--muted);gap:.32rem}
@@ -820,10 +827,11 @@ textarea#message{font-size:16px;min-width:0;padding:.4rem;max-height:min(28dvh,1
   <button type="button" id="jump-bottom" hidden>↓ Jump to latest</button>
 
     <div class="composer-wrap">
+      <div id="attachments" class="attachments" hidden></div>
       <form id="chat">
-        <button type="button" class="icon-btn" id="attach" title="Insert a text file (32 KiB max)" aria-label="Attach text file">+</button>
+        <button type="button" class="icon-btn" id="attach" title="Insert a text file (32 KiB max)" aria-label="Attach file">+</button>
         <input hidden type="file" id="file" accept=".txt,.md,.csv,.json,.py,.js">
-        <textarea id="message" rows="1" aria-label="Message" placeholder="Ask anything…" required></textarea>
+        <textarea id="message" rows="1" aria-label="Message" placeholder="Ask anything…"></textarea>
         <button type="button" id="stop" disabled>Stop</button>
         <button id="send" disabled>Send →</button>
       </form>

@@ -1,4 +1,4 @@
-"""Bounded text-only OpenAI-compatible request and event translation."""
+"""Bounded OpenAI-compatible request (text + multimodal) and event translation."""
 
 import asyncio
 import json
@@ -7,24 +7,65 @@ import uuid
 from fastapi import HTTPException
 from ygaraty.backend_contracts.chat import (
     MAX_CHAT_BODY_BYTES,
+    MAX_MULTIMODAL_BODY_BYTES,
+    AudioPart,
     ChatRequest,
     EventKind,
+    ImagePart,
     Message,
     Role,
+    TextPart,
 )
 from ygaraty.backend_contracts.models import HistoryMode
 
 from .configuration import json_object
 
 
-async def read_chat(request, model_id):
+def parse_message_content(raw_content):
+    """Parse OpenAI message content: either plain str or multipart list."""
+    if isinstance(raw_content, str):
+        return raw_content
+    if not isinstance(raw_content, list) or not raw_content:
+        raise ValueError("Expected string or non-empty content parts list")
+    parts = []
+    for item in raw_content:
+        if not isinstance(item, dict) or "type" not in item:
+            raise ValueError("Invalid content part")
+        ptype = item["type"]
+        if ptype == "text":
+            if not isinstance(item.get("text"), str):
+                raise ValueError("Text part requires string text")
+            parts.append(TextPart(item["text"]))
+        elif ptype == "image_url":
+            img = item.get("image_url")
+            if isinstance(img, str):
+                parts.append(ImagePart(img))
+            elif isinstance(img, dict) and isinstance(img.get("url"), str):
+                detail = img.get("detail", "auto")
+                parts.append(ImagePart(img["url"], detail=detail))
+            else:
+                raise ValueError("image_url part requires url")
+        elif ptype == "input_audio":
+            aud = item.get("input_audio")
+            if not isinstance(aud, dict) or not isinstance(aud.get("data"), str):
+                raise ValueError("input_audio part requires data")
+            fmt = aud.get("format", "wav")
+            parts.append(AudioPart(aud["data"], format=fmt))
+        else:
+            raise ValueError(f"Unsupported content part type: {ptype!r}")
+    return tuple(parts)
+
+
+async def read_chat(request, model_id, *, allow_multimodal=False):
+    max_bytes = MAX_MULTIMODAL_BODY_BYTES if allow_multimodal else MAX_CHAT_BODY_BYTES
     body = bytearray()
     try:
         async with asyncio.timeout(30):
             async for part in request.stream():
                 body.extend(part)
-                if len(body) > MAX_CHAT_BODY_BYTES:
-                    raise HTTPException(413, "Request exceeds 4 MiB")
+                if len(body) > max_bytes:
+                    limit_mib = max_bytes >> 20
+                    raise HTTPException(413, f"Request exceeds {limit_mib} MiB")
     except TimeoutError:
         raise HTTPException(408, "Body deadline exceeded") from None
     try:
@@ -51,8 +92,13 @@ async def read_chat(request, model_id):
             not isinstance(m, dict) or set(m) != {"role", "content"}
             for m in raw
         ):
-            raise ValueError("Expected text messages")
-        messages = tuple(Message(Role(m["role"]), m["content"]) for m in raw)
+            raise ValueError("Expected messages with role and content")
+        messages = tuple(
+            Message(Role(m["role"]), parse_message_content(m["content"]))
+            for m in raw
+        )
+        if not allow_multimodal and any(m.has_media() for m in messages):
+            raise ValueError("Multimodal inputs are not enabled on this endpoint")
         value = ChatRequest(
             uuid.uuid4().hex,
             data.get("conversation_id", uuid.uuid4().hex),

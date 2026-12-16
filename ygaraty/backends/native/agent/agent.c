@@ -125,7 +125,7 @@ static size_t header(char *ptr, size_t size, size_t n, void *arg) {
         while (start < len && ptr[start] == ' ')
             start++;
         size_t end = start;
-        while (end < len && isalpha((unsigned char)ptr[end]))
+        while (end < len && (isalpha((unsigned char)ptr[end]) || ptr[end] == '_'))
             end++;
         if (end - start >= sizeof(r->kind))
             return 0;
@@ -761,8 +761,9 @@ static void serve(void) {
             if (!inbox_pop(&r, &from_peer, 250))
                 continue;
         } else {
+            size_t row_cap = (hidden_row_bytes > sizeof(uint32_t) ? hidden_row_bytes : sizeof(uint32_t)) + 3 * sizeof(uint32_t);
             size_t limit = first_layer ? chunk_limit() * hidden_row_bytes
-                                       : number(image, "capacity") * sizeof(uint32_t);
+                                       : (size_t)number(image, "capacity") * row_cap;
             r = request(path, NULL, 0, limit);
             if (r.status == 204) {
                 release(&r);
@@ -863,6 +864,66 @@ static void serve(void) {
                 local_turn(token, turn);
             else
                 report_token(token, turn, 0);
+        } else if (!strcmp(r.kind, "prompt_hidden")) {
+#if defined(YGARATY_PACKED_METAL) || defined(YGARATY_VULKAN)
+            check(!first_layer && r.n > 0 && hidden_row_bytes > 0, "invalid prompt_hidden bytes");
+            int has_mrope = field(r.meta, "mrope") && json_object_get_boolean(field(r.meta, "mrope"));
+            size_t n = 0;
+            const uint32_t *mrope_all = NULL;
+            const unsigned char *hdata = (const unsigned char *)r.data;
+            if (has_mrope) {
+                n = number(r.meta, "tokens");
+                check(n > 0 && r.n == n * hidden_row_bytes + 3 * n * sizeof(uint32_t),
+                      "invalid prompt_hidden+mrope bytes");
+                mrope_all = (const uint32_t *)(hdata + n * hidden_row_bytes);
+            } else {
+                check(r.n % hidden_row_bytes == 0, "invalid prompt_hidden bytes");
+                n = r.n / hidden_row_bytes;
+            }
+            if (pending_m > 0) {
+                commit_verify_state(pending_got, pending_m);
+                draft_commit_state(pending_got);
+                hist_append(pending_batch, 1 + pending_got);
+                pending_m = pending_got = 0;
+            }
+            json_object_put(turn);
+            turn = json_object_get(r.meta);
+            turn_emitted = 0;
+            turn_ended = 0;
+            turn_limit = field(r.meta, "limit") ? number(r.meta, "limit") : default_generate_limit;
+            {
+                J *sp = field(r.meta, "sampling");
+                float temp = (sp && field(sp, "temperature")) ? (float)json_object_get_double(field(sp, "temperature")) : 0.0f;
+                float top_p = (sp && field(sp, "top_p")) ? (float)json_object_get_double(field(sp, "top_p")) : 1.0f;
+                uint32_t top_k = (sp && field(sp, "top_k")) ? number(sp, "top_k") : 0;
+                uint64_t seed = (sp && field(sp, "seed")) ? number64(sp, "seed") : 0;
+                qwen4_sampler_configure(&sampler_cfg, temp, top_p, top_k, seed);
+            }
+            uint32_t token = 0, max = (uint32_t)chunk_limit();
+            if (last_layer == model_layers && field(image, "prefillHiddenSingle") && max < prefill_max_tile())
+                max = prefill_max_tile();
+            for (size_t i = 0; i < n; i += max) {
+                uint32_t k = n - i < max ? (uint32_t)(n - i) : max;
+                if (stopping) break;
+                submit_hidden_step(hdata + i * hidden_row_bytes, k, i + k == n, mrope_all, n, i);
+                prefill_heartbeat(turn, i + k);
+                if (last_layer < model_layers)
+                    forward_hidden_ex(k, i + k == n, turn, i + k < n);
+                else if (i + k == n)
+                    token = read_token();
+            }
+            flush_forward_hidden();
+            if (stopping || last_layer < model_layers) {
+                release(&r);
+                continue;
+            }
+            if (local_feedback && field(turn, "generation") && field(turn, "limit"))
+                local_turn(token, turn);
+            else
+                report_token(token, turn, 0);
+#else
+            die("prompt_hidden requires native Metal or Vulkan Tape stage");
+#endif
         } else if (!strcmp(r.kind, "token")) {
             check(!first_layer, "unexpected token input");
             uint32_t id = number(r.meta, "token");

@@ -813,9 +813,13 @@ class SessionProtocol:
                     if self.epoch:
                         # A new owner starts at go. The old owner's outstanding
                         # poll, pending reset, and replay batch belong together.
-                        self.inbox[k] = BoundedMailbox(
-                            max_bytes=mailbox_bytes(self.stages[k])
-                        )
+                        box_bytes = mailbox_bytes(self.stages[k])
+                        if k == 0 and getattr(self, "mmproj_path", None) is not None:
+                            st0 = self.stages[0]
+                            h0 = int(((st0.get("manifest") or {}).get("config") or {}).get("hidden", 0))
+                            c0 = int((st0.get("fixture") or {}).get("max_positions", 4096))
+                            box_bytes = max(box_bytes, c0 * (h0 * 4 + 12))
+                        self.inbox[k] = BoundedMailbox(max_bytes=box_bytes)
                         self.handed[k] = None
                     self.owner[k] = cid
                     c["stage"] = k
@@ -1376,9 +1380,12 @@ class SessionProtocol:
         cancel_event=None,
         *,
         prompt_tokens=None,
+        prompt_hidden=None,
+        mrope_positions=None,
         max_tokens=None,
         direct_lease=None,
         conversation_id=None,
+        **_extra,
     ):
         """One turn: yields events (dicts) as the answer's tokens arrive."""
         with self.chat_lock:
@@ -1489,11 +1496,22 @@ class SessionProtocol:
                     self.turn_id += 1
                     self.fed = {}
                 # `limit` and `turn`: in a direct session the first stage stops the turn itself, by this rule
-                prompt_packet = (
-                    "prompt",
-                    dict(limit=limit, turn=self.turn_id),
-                    np.asarray(tokens, dtype=np.uint32).tobytes(),
-                )
+                if prompt_hidden is not None:
+                    hidden_arr = np.ascontiguousarray(prompt_hidden, dtype=np.float32)
+                    payload_bytes = hidden_arr.tobytes()
+                    meta_h = dict(limit=limit, turn=self.turn_id, tokens=int(hidden_arr.shape[0]))
+                    if mrope_positions is not None:
+                        mrope_arr = np.ascontiguousarray(mrope_positions, dtype=np.uint32)
+                        if mrope_arr.shape == (3, int(hidden_arr.shape[0])):
+                            payload_bytes += mrope_arr.tobytes()
+                            meta_h["mrope"] = True
+                    prompt_packet = ("prompt_hidden", meta_h, payload_bytes)
+                else:
+                    prompt_packet = (
+                        "prompt",
+                        dict(limit=limit, turn=self.turn_id),
+                        np.asarray(tokens, dtype=np.uint32).tobytes(),
+                    )
                 direct = getattr(self, "chat_direct", None)
                 invitation = (
                     direct.prepare(
@@ -1504,7 +1522,7 @@ class SessionProtocol:
                         limit,
                         conversation_id=selected,
                     )
-                    if direct
+                    if (direct and prompt_hidden is None)
                     else None
                 )
                 if invitation:

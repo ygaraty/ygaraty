@@ -35,6 +35,7 @@ CHAT_ASSETS = {
 DEFAULT_REPLY_TOKENS = 2048
 MAX_REPLY_TOKENS = 8192
 MAX_BODY = 2 << 20
+MAX_MULTIMODAL_BODY = 32 << 20
 
 
 def model_identity(manifest):
@@ -221,6 +222,15 @@ class Session:
                 raise ValueError("Invalid layer placement")
         self.manifest = manifest
         self.distributed_plan = None
+        self.mmproj_path = None
+        self.vision_encoder = None
+        if manifest.get("paths"):
+            try:
+                from ygaraty.backends.webgpu.checkpoints.source import find_mmproj_gguf
+
+                self.mmproj_path = find_mmproj_gguf(manifest["paths"][0])
+            except Exception:
+                self.mmproj_path = None
         try:
             from ygaraty.compiler.gguf_planner import extract_gguf_profile
 
@@ -413,9 +423,14 @@ class Session:
             raise ValueError(f"Unsupported stage-image target: {target!r}")
         return img
 
+    @property
+    def modalities(self):
+        return ["text", "image"] if self.mmproj_path is not None else ["text"]
+
     def status(self):
         out = dict(
             model="qwen4",
+            modalities=self.modalities,
             workers=[
                 dict(
                     slot=i,
@@ -460,6 +475,7 @@ class Session:
             "retain_length_limited_answers": True,
             "details": {
                 "network": "relay",
+                "modalities": self.modalities,
                 "context_tokens": self.config["context"],
                 "slots": self.max_chats,
                 "warmed": self.warmed,
@@ -612,9 +628,22 @@ class Session:
             raise ValueError(f"max_tokens must be 1–{max_allowed}")
         from .qwen4_tools import parse_tool_calls, prepare_messages_with_tools
 
-        norm_messages = prepare_messages_with_tools(
-            data.get("messages", []), tools=tools, tool_choice=tool_choice
+        norm_messages, media_parts = prepare_messages_with_tools(
+            data.get("messages", []),
+            tools=tools,
+            tool_choice=tool_choice,
+            return_media=True,
         )
+        if any(m["type"] == "audio" for m in media_parts):
+            raise ValueError("Audio inputs are not supported by Qwen4-35B-A3B")
+        if any(m["type"] == "image" for m in media_parts):
+            if self.mmproj_path is None:
+                raise ValueError(
+                    "Image inputs require an mmproj-*.gguf sidecar beside the Qwen4 shards"
+                )
+            raise ValueError(
+                "Qwen4 mmproj discovered; Stage-0 native vision hidden injection is not yet wired into qwen4_worker.c"
+            )
         ids = self.tokenizer.chat(norm_messages)
         maximum = min(maximum, self.config["context"] - len(ids))
         if not ids or maximum < 1:
@@ -1189,7 +1218,12 @@ def handler(session):
                 if self.headers.get("Transfer-Encoding"):
                     raise ValueError("Chunked requests are unsupported")
                 size = int(self.headers.get("Content-Length", "0"))
-                if not 0 <= size <= MAX_BODY:
+                max_body = (
+                    MAX_MULTIMODAL_BODY
+                    if post and path == "/v1/chat/completions" and session.mmproj_path is not None
+                    else MAX_BODY
+                )
+                if not 0 <= size <= max_body:
                     raise ValueError("Request too large")
                 body = self.rfile.read(size)
                 if len(body) != size:
@@ -1210,7 +1244,12 @@ def handler(session):
                     result = dict(
                         object="list",
                         data=[
-                            dict(id="qwen4", object="model", owned_by="local")
+                            dict(
+                                id="qwen4",
+                                object="model",
+                                owned_by="local",
+                                modalities=session.modalities,
+                            )
                         ],
                     )
                 elif path == "/v1/chat/completions" and post:

@@ -468,9 +468,11 @@ class StageReference:
         self.cache = kv_cache(config, kv)
         self.position = 0
 
-    def __call__(self, hidden):
+    def __call__(self, hidden, *, position_ids_3d=None, advance_position=None):
         """Accept (tokens, hidden_size) float32 entering layer `first`.
 
+        Optionally accepts `position_ids_3d` of shape `(3, tokens)` for Qwen3.5 3D MRoPE
+        `(t, h, w)` vision+text prefill, and `advance_position` for the post-MRoPE offset.
         Return hidden states leaving layer `last-1`.
         """
         torch = self.torch
@@ -480,7 +482,13 @@ class StageReference:
             )[None]
             n = x.shape[1]
             positions = torch.arange(self.position, self.position + n)
-            ids = positions.view(1, 1, -1).expand(3, 1, -1)
+            if position_ids_3d is not None:
+                pos3 = np.ascontiguousarray(position_ids_3d, dtype=np.int64)
+                if pos3.shape != (3, n):
+                    raise ValueError(f"Expected position_ids_3d shape (3, {n}), got {pos3.shape}")
+                ids = torch.from_numpy(pos3)[:, None, :]
+            else:
+                ids = positions.view(1, 1, -1).expand(3, 1, -1)
             embeddings = self.rotary(x, ids)
             mask = None
             if n > 1:
@@ -498,7 +506,7 @@ class StageReference:
                     past_key_values=self.cache,
                     use_cache=True,
                 )
-            self.position += n
+            self.position = int(advance_position) if advance_position is not None else (self.position + n)
             return x[0].numpy()
 
     def recurrent_states(self):
