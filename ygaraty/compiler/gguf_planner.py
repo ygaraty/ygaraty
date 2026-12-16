@@ -573,3 +573,121 @@ def plan_distributed_stages(
             "total_step_ms": round(total_step_ms, 3),
         },
     )
+
+
+VISION_PLACEMENTS = ("auto", "coordinator", "stage0", "worker")
+
+
+@dataclass(frozen=True)
+class VisionPlacementPlan:
+    """Placement decision for a multimodal vision encoder (`mmproj-*.gguf`)."""
+
+    placement: str  # "none" | "coordinator" | "stage0" | "worker"
+    mmproj_bytes: int
+    worker_index: int | None
+    backend: str
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "placement": self.placement,
+            "mmproj_bytes": self.mmproj_bytes,
+            "worker_index": self.worker_index,
+            "backend": self.backend,
+            "reason": self.reason,
+        }
+
+
+def plan_vision_placement(
+    mmproj_bytes: int,
+    workers: Sequence[WorkerProfile],
+    *,
+    preference: str = "auto",
+    stage0_used_bytes: int = 0,
+    spare_workers: Sequence[WorkerProfile] = (),
+    headroom_bytes: int = 512 * MIB,
+) -> VisionPlacementPlan:
+    """Choose where to run the vision encoder: co-located on Stage 0, on a dedicated
+    vision contributor, or locally on the coordinator.
+
+    Rules for ``preference="auto"``:
+      1. If Stage 0 is a native Metal/Vulkan worker with ``mmproj_bytes + headroom_bytes``
+         of free memory, co-locate on ``stage0`` (fastest, zero extra hop).
+      2. Else if a dedicated spare worker fits ``mmproj_bytes + headroom_bytes``, assign
+         ``worker`` (keeps Stage 0 VRAM free for tight 27B/35B splits).
+      3. Else run on ``coordinator`` (universal CPU/NumPy fallback).
+    """
+    if preference not in VISION_PLACEMENTS:
+        raise ValueError(
+            f"Unsupported vision placement {preference!r}; expected one of {VISION_PLACEMENTS}"
+        )
+    if mmproj_bytes <= 0:
+        return VisionPlacementPlan("none", 0, None, "none", "no mmproj vision weights")
+
+    need = int(mmproj_bytes) + int(headroom_bytes)
+    stage0 = workers[0] if workers else None
+    stage0_free = (
+        max(0, stage0.memory_budget_bytes - int(stage0_used_bytes))
+        if stage0 is not None
+        else 0
+    )
+    stage0_native = stage0 is not None and stage0.backend in ("metal", "vulkan")
+
+    if preference == "coordinator":
+        return VisionPlacementPlan(
+            "coordinator", int(mmproj_bytes), None, "cpu", "explicit --vision-placement coordinator"
+        )
+
+    if preference == "stage0":
+        if not stage0_native:
+            raise ValueError("vision placement 'stage0' requires a native Metal or Vulkan Stage 0 worker")
+        if stage0_free < int(mmproj_bytes):
+            raise ValueError(
+                f"Stage 0 has {stage0_free // MIB} MiB free, need {mmproj_bytes // MIB} MiB for mmproj"
+            )
+        return VisionPlacementPlan(
+            "stage0",
+            int(mmproj_bytes),
+            0,
+            stage0.backend,
+            f"explicit co-location on Stage 0 ({stage0.name or stage0.backend})",
+        )
+
+    if preference == "worker":
+        candidates = list(spare_workers) if spare_workers else list(workers)
+        for idx, w in enumerate(candidates):
+            if w.backend in ("metal", "vulkan", "webgpu") and w.memory_budget_bytes >= need:
+                return VisionPlacementPlan(
+                    "worker",
+                    int(mmproj_bytes),
+                    idx,
+                    w.backend,
+                    f"explicit dedicated vision worker {idx} ({w.name or w.backend})",
+                )
+        raise ValueError("No eligible worker with enough memory for dedicated vision stage")
+
+    # preference == "auto"
+    if stage0_native and stage0_free >= need:
+        return VisionPlacementPlan(
+            "stage0",
+            int(mmproj_bytes),
+            0,
+            stage0.backend,
+            f"co-located on native Stage 0 ({stage0_free // MIB} MiB free >= {need // MIB} MiB)",
+        )
+    for idx, w in enumerate(spare_workers):
+        if w.backend in ("metal", "vulkan", "webgpu") and w.memory_budget_bytes >= need:
+            return VisionPlacementPlan(
+                "worker",
+                int(mmproj_bytes),
+                idx,
+                w.backend,
+                f"offloaded to dedicated vision worker {idx} ({w.name or w.backend})",
+            )
+    return VisionPlacementPlan(
+        "coordinator",
+        int(mmproj_bytes),
+        None,
+        "cpu",
+        "fallback to coordinator CPU vision encoder (Stage 0 tight or non-native)",
+    )

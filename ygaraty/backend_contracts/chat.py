@@ -10,6 +10,9 @@ from .models import HistoryMode
 
 
 MAX_CHAT_BODY_BYTES = 4 << 20
+MAX_MULTIMODAL_BODY_BYTES = 32 << 20
+SUPPORTED_IMAGE_DETAILS = frozenset({"auto", "low", "high"})
+SUPPORTED_AUDIO_FORMATS = frozenset({"wav", "mp3", "flac", "ogg", "m4a", "pcm16"})
 
 
 class Role(StrEnum):
@@ -19,13 +22,75 @@ class Role(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class TextPart:
+    text: str
+
+    def __post_init__(self) -> None:
+        text(self.text, "text", MAX_CHAT_BODY_BYTES)
+
+
+@dataclass(frozen=True, slots=True)
+class ImagePart:
+    url: str
+    detail: str = "auto"
+
+    def __post_init__(self) -> None:
+        text(self.url, "url", MAX_MULTIMODAL_BODY_BYTES)
+        if self.detail not in SUPPORTED_IMAGE_DETAILS:
+            raise ValueError(f"Unsupported image detail: {self.detail!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class AudioPart:
+    data: str
+    format: str = "wav"
+
+    def __post_init__(self) -> None:
+        text(self.data, "data", MAX_MULTIMODAL_BODY_BYTES)
+        if self.format.lower() not in SUPPORTED_AUDIO_FORMATS:
+            raise ValueError(f"Unsupported audio format: {self.format!r}")
+
+
+ContentPart = TextPart | ImagePart | AudioPart
+
+
+@dataclass(frozen=True, slots=True)
 class Message:
     role: Role
-    content: str
+    content: str | tuple[ContentPart, ...]
 
     def __post_init__(self) -> None:
         member(self.role, Role)
-        text(self.content, "content", MAX_CHAT_BODY_BYTES)
+        if isinstance(self.content, str):
+            text(self.content, "content", MAX_CHAT_BODY_BYTES)
+        elif isinstance(self.content, tuple):
+            if not self.content or len(self.content) > 64:
+                raise ValueError("Multipart content must have 1..64 parts")
+            for part in self.content:
+                if not isinstance(part, (TextPart, ImagePart, AudioPart)):
+                    raise ValueError("Expected TextPart, ImagePart, or AudioPart")
+        else:
+            raise ValueError("content must be str or tuple of ContentPart")
+
+    def has_media(self) -> bool:
+        if isinstance(self.content, str):
+            return False
+        return any(isinstance(p, (ImagePart, AudioPart)) for p in self.content)
+
+    def image_parts(self) -> tuple[ImagePart, ...]:
+        if isinstance(self.content, str):
+            return ()
+        return tuple(p for p in self.content if isinstance(p, ImagePart))
+
+    def audio_parts(self) -> tuple[AudioPart, ...]:
+        if isinstance(self.content, str):
+            return ()
+        return tuple(p for p in self.content if isinstance(p, AudioPart))
+
+    def text_content(self) -> str:
+        if isinstance(self.content, str):
+            return self.content
+        return "".join(p.text for p in self.content if isinstance(p, TextPart))
 
 
 @dataclass(frozen=True, slots=True)

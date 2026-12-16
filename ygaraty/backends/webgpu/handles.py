@@ -116,6 +116,9 @@ class WebGPUHandle:
                 self.session.executor, self._produce
             )
         except Exception:
+            import logging
+
+            logging.getLogger(__name__).exception("Generation execution failed")
             terminal = dict(
                 kind=EventKind.FAILED,
                 failure=Failure(

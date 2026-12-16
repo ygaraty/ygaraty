@@ -297,7 +297,8 @@ def lower_tape_to_stage_ir(
                     builder.buffer(partial, a["heads"] * tiles * (a["head_dim"] + 4) * 4)
                 args = [*args[:-1], tile]
                 builder.emit_dispatch("q35_attention_tile", ["qkv_buf", kv_name, partial],
-                                      (tiles, a["heads"], 1), push=args, push_patches=[(3, "position")])
+                                      (tiles, a["heads"], 1), push=args, push_patches=[(3, "position")],
+                                      active_tile_size=tile)
                 builder.emit_dispatch("q35_attention_merge", ["qkv_buf", partial, "h"],
                                       (a["heads"], 1, 1), push=args, push_patches=[(3, "position")])
             else:
@@ -330,7 +331,8 @@ def lower_tape_to_stage_ir(
                                   (a["heads"] + a["kv_heads"], 1, 1),
                                   push=qk_args, push_patches=[(3, "position")])
             builder.emit_dispatch("q3moe_attention_tile", ["qkv_buf", kv_name, partial],
-                                  (tiles, a["heads"], 1), push=attn_args, push_patches=[(3, "position")])
+                                  (tiles, a["heads"], 1), push=attn_args, push_patches=[(3, "position")],
+                                  active_tile_size=tile)
             builder.emit_dispatch("q3moe_attention_merge", [partial, "h"],
                                   (a["heads"], 1, 1), push=attn_args, push_patches=[(3, "position")])
         elif op == "qwen3moe_router":
@@ -689,6 +691,76 @@ def lower_tape_to_stage_ir(
             tensor_prefill,
             tail=all_cmds[stage_body_end:] if (tensor_prefill and is_final) else None,
         )
+
+    # Multimodal Stage-0 hidden-state prefill injection: clone the prefill
+    # program(s) (and single-token decode program) with the leading token-embedding
+    # dispatch stripped and Q/K RoPE switched to 3D MRoPE (`q35_qk_mrope_batch`)
+    # so callers can write pre-merged [T, hidden] embeddings + (t, h, w) positions.
+    if first == 0 and cfg.get("family") == "qwen35":
+        embed_kernels = {"embed_q4k", "embed_q6k"}
+        mrope_buf_id = builder.buffer("mrope_pos", max(512, ctx) * 3 * 4)
+        builder.data["mropePos"] = mrope_buf_id
+        rotary = int(cfg.get("rotary", 64))
+        half_rot = rotary // 2
+        if half_rot == 32:
+            sec_t, sec_h, sec_w = 11, 11, 10
+        else:
+            sec_t = half_rot // 3
+            sec_h = half_rot // 3
+            sec_w = half_rot - sec_t - sec_h
+        mrope_shader_id = builder.register_shader("q35_qk_mrope_batch")
+        mrope_binding_cache: dict[tuple[int, ...], int] = {}
+
+        def _mrope_binding(orig_binding_id: int) -> int:
+            _, entries = builder.data["bindings"][orig_binding_id]
+            new_entries = list(entries) + [mrope_buf_id, 0, builder.data["buffers"][mrope_buf_id]["size"]]
+            key = tuple(new_entries)
+            if key not in mrope_binding_cache:
+                mrope_binding_cache[key] = len(builder.data["bindings"])
+                builder.data["bindings"].append([mrope_shader_id, new_entries])
+            return mrope_binding_cache[key]
+
+        def _strip_embed(program_batches):
+            out = []
+            for batch in program_batches:
+                kept = []
+                for cmd in batch["commands"]:
+                    if isinstance(cmd, dict) and cmd.get("op") == "dispatch":
+                        sh_idx = builder.data["bindings"][cmd["binding"]][0]
+                        kname = builder.data["shaders"][sh_idx].get("kernel")
+                        if kname in embed_kernels:
+                            continue
+                        if kname == "q35_qk":
+                            p = list(cmd["push"])
+                            new_push = [p[0], p[1], p[2], p[3], p[4], p[5], p[6], 0, 1, sec_t, sec_h, sec_w]
+                            kept.append({
+                                **cmd,
+                                "binding": _mrope_binding(cmd["binding"]),
+                                "push": new_push,
+                            })
+                            continue
+                        if kname == "q35_qk_batch":
+                            p = list(cmd["push"])
+                            p[9], p[10], p[11] = sec_t, sec_h, sec_w
+                            kept.append({
+                                **cmd,
+                                "binding": _mrope_binding(cmd["binding"]),
+                                "push": p,
+                            })
+                            continue
+                    kept.append(cmd)
+                out.append({**batch, "commands": kept})
+            return out
+
+        builder.data["programHidden"] = _strip_embed(decode_program)
+        if "prefillTiles" in builder.data:
+            builder.data["prefillHiddenTiles"] = {
+                k: _strip_embed(v) for k, v in builder.data["prefillTiles"].items()
+            }
+        if "prefillFour" in builder.data:
+            builder.data["prefillHiddenFour"] = _strip_embed(builder.data["prefillFour"])
+        if "prefillSingle" in builder.data:
+            builder.data["prefillHiddenSingle"] = _strip_embed(builder.data["prefillSingle"])
 
     if verify_drafts > 0:
         if not (cfg.get("family") == "qwen35" and hidden in (1024, 2560, 4096, 5120)

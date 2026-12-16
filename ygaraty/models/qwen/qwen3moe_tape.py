@@ -334,7 +334,7 @@ def compile_qwen3moe_direct_stage(
     slots: int = 1,
     fold_rms_norm: bool = True,
     compile_spirv: bool = False,
-    projection_tile: int | None = 256,
+    projection_tile: int | None = 512,
     tensor_prefill: bool = True,
 ) -> dict[str, Any]:
     """Compile a direct-GGUF Qwen3-MoE slice [first, last) via ShapeTape -> StageImageV2."""

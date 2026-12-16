@@ -72,7 +72,8 @@ kernel void q3moe_qk(device float *packed [[buffer(0)]],
         uint half_d = p.rotary >> 1u;
         uint i = j % half_d;
         float angle = float(p.pos) * pow(p.base, -float(2u * i) / float(p.rotary));
-        float cs = cos(angle), sn = sin(angle);
+        float cs;
+        float sn = sincos(angle, cs);
         v = (j < half_d) ? (v * cs - tmp[i + half_d] * sn)
                          : (v * cs + tmp[i] * sn);
     }
@@ -114,7 +115,8 @@ kernel void q3moe_qk_batch(device float *packed [[buffer(0)]],
         uint half_d = p.rotary >> 1u;
         uint i = j % half_d;
         float angle = float(pos) * pow(p.base, -float(2u * i) / float(p.rotary));
-        float cs = cos(angle), sn = sin(angle);
+        float cs;
+        float sn = sincos(angle, cs);
         v = (j < half_d) ? (v * cs - tmp[i + half_d] * sn)
                          : (v * cs + tmp[i] * sn);
     }
@@ -175,6 +177,10 @@ kernel void q3moe_attention_merge(device const float *partial [[buffer(0)]],
     uint first_tile = min_pos / p.tile;
     uint n_tiles = p.pos / p.tile;
     device const float *row = partial + ulong(head * slots + first_tile) * (p.dim + 4u);
+    if (first_tile == n_tiles) {
+        out[head * p.dim + j] = row[j];
+        return;
+    }
     float high = -INFINITY, den = 0.0f, acc = 0.0f;
     for (uint t = first_tile; t <= n_tiles; ++t, row += p.dim + 4u) {
         float score = row[p.dim], next = max(high, score);
