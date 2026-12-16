@@ -24,10 +24,12 @@ Audio inputs are validated in the OpenAI request schema (`input_audio`) and clea
 1. **OpenAI Multipart API & Capabilities**
    - `ygaraty/backend_contracts/chat.py` & `models.py`: `TextPart`, `ImagePart`, `AudioPart`, `Message.content: str | tuple[ContentPart, ...]`, and `EffectiveCapabilities.modalities`.
    - `ygaraty/backends/webgpu/http_api.py`, `server.py`, `session.py`, and `qwen4_session.py`: expose `modalities` on `GET /v1/models`, `GET /v1/status`, and `GET /v1/session`; accept multipart `content` (up to 32 MiB) on `POST /v1/chat/completions` when non-text modalities are enabled.
-2. **Coordinator Vision Encoder (`ygaraty/multimodal/`)**
+2. **Coordinator & Distributable Vision Encoder (`ygaraty/multimodal/` + `qwen_vision_tape.py`)**
    - `mmproj.py`: reads `clip.vision.*` metadata and `F32` / `F16` / `BF16` / `Q8_0` tensors directly from `mmproj-*.gguf` via `gguf_remote`.
    - `image.py`: decodes `data:image/...;base64,...` URIs and local files (Pillow when installed, pure-Python PNG fallback), applies Qwen-VL `smart_resize`, normalizes, and extracts spatial-merge patches.
-   - `qwen_vision.py`: runs the Qwen-VL ViT + 2×2 spatial merger (`QwenVisionEncoder`), computes 3D MRoPE `(t, h, w)` coordinates (`compute_mrope_positions`), and merges projected vision vectors into `[T, hidden]` text embeddings (`merge_multimodal_embeddings`).
+   - `qwen_vision.py`: CPU/NumPy reference `QwenVisionEncoder` (patch embed + split `v.patch_embd.weight.1`, 2D interpolated `v.position_embd.weight`, 2D RoPE ViT, spatial 2×2 merger), 3D MRoPE `(t, h, w)` position generator (`compute_mrope_positions`), and `[T, hidden]` embedding merger (`merge_multimodal_embeddings`).
+   - `ygaraty/models/qwen/qwen_vision_tape.py` + `ygaraty/compiler/metal_kernels/qwen_vision.metal`: compiles `mmproj-*.gguf` via `build_qwen_vision_tape()` → `compile_qwen_vision_stage()` into a distributable **StageImageV2** (`stageRole="vision"`, direct GGUF `pread()` slices) with native Metal kernels (`vision_layernorm`, `vision_bf16_gemm`, `vision_f32_gemm`, `vision_add_pos_embd`, `vision_2d_rope`, `vision_bidir_attn`, `vision_gelu`).
+   - `ygaraty/compiler/gguf_planner.py` (`plan_vision_placement`) & `--vision-placement {auto,coordinator,stage0,worker}`: selects co-location on native Stage 0 (when VRAM headroom permits), offload to a dedicated vision contributor, or coordinator CPU fallback.
 3. **Stage-0 Hidden Prefill (`prompt_hidden`)**
    - `ygaraty/compiler/tape_inference.py` emits companion `prefillHiddenTiles` / `prefillHiddenFour` / `prefillHiddenSingle` programs on Stage 0 (with `embed_q4k` / `embed_q6k` stripped).
    - `ygaraty/backends/webgpu/factory.py` discovers sibling `mmproj*.gguf` (or `YGARATY_MMPROJ`) and attaches lazy `get_vision_encoder()` + row-level `embed_tokens()` lookup.

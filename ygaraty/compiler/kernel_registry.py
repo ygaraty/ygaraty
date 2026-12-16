@@ -319,6 +319,23 @@ for entry, threads, bindings, push in (
         push_bytes=push,
     )
 
+for entry, threads, bindings, push in (
+    ("vision_layernorm", 256, 4, 16),
+    ("vision_bf16_gemm", 128, 4, 16),
+    ("vision_f32_gemm", 128, 4, 16),
+    ("vision_add_pos_embd", 256, 2, 32),
+    ("vision_2d_rope", 128, 1, 32),
+    ("vision_bidir_attn", 32, 2, 16),
+    ("vision_gelu", 128, 1, 16),
+):
+    KERNEL_REGISTRY[entry] = KernelSpec(
+        entry, entry, "SHADER_" + entry, metal_threads=(threads, 1, 1),
+        vulkan_bindings=("storage",) * bindings,
+        metal_source=METAL_PACKED_DIR / "qwen_vision.metal",
+        vulkan_source=VULKAN_QWEN35_SOURCE,
+        push_bytes=push,
+    )
+
 for entry, bindings, push in (
     ("q3moe_build_expert_map", 3, 16),
     ("q3moe_fgu_tensor_q4k", 5, 32),

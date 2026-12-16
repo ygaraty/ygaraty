@@ -430,6 +430,114 @@ class MultimodalSupportTests(unittest.TestCase):
         self.assertEqual(ctx3.exception.failure.code, ErrorCode.UNSUPPORTED_CAPABILITY)
         sess_text.executor.shutdown(wait=False)
 
+    def test_vision_placement_planner_and_cli_flag(self):
+        import argparse
+        from ygaraty.compiler.gguf_planner import GIB, MIB, WorkerProfile, plan_vision_placement
+        from ygaraty.backends.webgpu.launch import add_run_parser
+
+        m5 = WorkerProfile(memory_budget_bytes=24 * GIB, bandwidth_gb_s=150.0, backend="metal", name="Apple M5")
+        tight = WorkerProfile(memory_budget_bytes=8 * GIB, bandwidth_gb_s=68.0, backend="metal", name="Apple M1")
+        spare = WorkerProfile(memory_budget_bytes=16 * GIB, bandwidth_gb_s=60.0, backend="vulkan", name="Radeon 680M")
+        web = WorkerProfile(memory_budget_bytes=4 * GIB, bandwidth_gb_s=20.0, backend="webgpu", name="Chrome")
+
+        # Auto -> co-locates on roomy native Stage 0
+        p1 = plan_vision_placement(200 * MIB, [m5], stage0_used_bytes=2 * GIB)
+        self.assertEqual(p1.placement, "stage0")
+        self.assertEqual(p1.worker_index, 0)
+        self.assertEqual(p1.backend, "metal")
+
+        # Auto -> offloads to spare worker when Stage 0 is tight
+        p2 = plan_vision_placement(1024 * MIB, [tight], stage0_used_bytes=7500 * MIB, spare_workers=[spare])
+        self.assertEqual(p2.placement, "worker")
+        self.assertEqual(p2.backend, "vulkan")
+
+        # Auto -> falls back to coordinator when no native GPU headroom
+        p3 = plan_vision_placement(200 * MIB, [web])
+        self.assertEqual(p3.placement, "coordinator")
+        self.assertEqual(p3.backend, "cpu")
+
+        # Explicit coordinator override
+        p4 = plan_vision_placement(200 * MIB, [m5], preference="coordinator")
+        self.assertEqual(p4.placement, "coordinator")
+
+        # CLI flag parsing
+        root = argparse.ArgumentParser()
+        sub = root.add_subparsers(dest="cmd")
+        add_run_parser(sub)
+        ns = root.parse_args(["run", "qwen3.5-0.8b", "--vision-placement", "worker"])
+        self.assertEqual(ns.vision_placement, "worker")
+
+    def test_qwen_vision_tape_and_stage_image_compiler(self):
+        from ygaraty.models.qwen import build_qwen_vision_tape, compile_qwen_vision_stage
+
+        for k in (
+            "vision_layernorm", "vision_bf16_gemm", "vision_f32_gemm",
+            "vision_add_pos_embd", "vision_2d_rope", "vision_bidir_attn", "vision_gelu",
+        ):
+            self.assertIn(k, KERNEL_REGISTRY)
+
+        # Synthetic info matching Qwen3.5-0.8B mmproj structure
+        cfg = MmprojConfig(
+            projector_type="qwen3vl_merger",
+            has_vision=True,
+            has_audio=False,
+            patch_size=16,
+            spatial_merge_size=2,
+            temporal_patch_size=2,
+            hidden_size=768,
+            intermediate_size=3072,
+            num_layers=2,
+            num_heads=12,
+            projection_dim=1024,
+            eps=1e-6,
+            image_mean=(0.5, 0.5, 0.5),
+            image_std=(0.5, 0.5, 0.5),
+            min_pixels=3136,
+            max_pixels=1003520,
+            use_gelu=True,
+            use_rms_norm=False,
+        )
+        tensors = {
+            "v.patch_embd.weight": {"offset": 0, "nbytes": 768 * 3 * 16 * 16 * 4, "shape": (768, 3, 16, 16), "kind": "F32"},
+            "v.patch_embd.weight.1": {"offset": 0, "nbytes": 768 * 3 * 16 * 16 * 4, "shape": (768, 3, 16, 16), "kind": "F32"},
+            "v.patch_embd.bias": {"offset": 0, "nbytes": 768 * 4, "shape": (768,), "kind": "F32"},
+            "v.position_embd.weight": {"offset": 0, "nbytes": 2304 * 768 * 4, "shape": (2304, 768), "kind": "F32"},
+            "v.post_ln.weight": {"offset": 0, "nbytes": 768 * 4, "shape": (768,), "kind": "F32"},
+            "v.post_ln.bias": {"offset": 0, "nbytes": 768 * 4, "shape": (768,), "kind": "F32"},
+            "mm.0.weight": {"offset": 0, "nbytes": 3072 * 3072 * 2, "shape": (3072, 3072), "kind": "BF16"},
+            "mm.0.bias": {"offset": 0, "nbytes": 3072 * 4, "shape": (3072,), "kind": "F32"},
+            "mm.2.weight": {"offset": 0, "nbytes": 1024 * 3072 * 2, "shape": (1024, 3072), "kind": "BF16"},
+            "mm.2.bias": {"offset": 0, "nbytes": 1024 * 4, "shape": (1024,), "kind": "F32"},
+        }
+        for i in range(2):
+            p = f"v.blk.{i}."
+            tensors[p + "ln1.weight"] = {"offset": 0, "nbytes": 768 * 4, "shape": (768,), "kind": "F32"}
+            tensors[p + "ln1.bias"] = {"offset": 0, "nbytes": 768 * 4, "shape": (768,), "kind": "F32"}
+            tensors[p + "ln2.weight"] = {"offset": 0, "nbytes": 768 * 4, "shape": (768,), "kind": "F32"}
+            tensors[p + "ln2.bias"] = {"offset": 0, "nbytes": 768 * 4, "shape": (768,), "kind": "F32"}
+            tensors[p + "attn_qkv.weight"] = {"offset": 0, "nbytes": 2304 * 768 * 2, "shape": (2304, 768), "kind": "BF16"}
+            tensors[p + "attn_qkv.bias"] = {"offset": 0, "nbytes": 2304 * 4, "shape": (2304,), "kind": "F32"}
+            tensors[p + "attn_out.weight"] = {"offset": 0, "nbytes": 768 * 768 * 2, "shape": (768, 768), "kind": "BF16"}
+            tensors[p + "attn_out.bias"] = {"offset": 0, "nbytes": 768 * 4, "shape": (768,), "kind": "F32"}
+            tensors[p + "ffn_up.weight"] = {"offset": 0, "nbytes": 3072 * 768 * 2, "shape": (3072, 768), "kind": "BF16"}
+            tensors[p + "ffn_up.bias"] = {"offset": 0, "nbytes": 3072 * 4, "shape": (3072,), "kind": "F32"}
+            tensors[p + "ffn_down.weight"] = {"offset": 0, "nbytes": 768 * 3072 * 2, "shape": (768, 3072), "kind": "BF16"}
+            tensors[p + "ffn_down.bias"] = {"offset": 0, "nbytes": 768 * 4, "shape": (768,), "kind": "F32"}
+        tape = build_qwen_vision_tape({"path": "/tmp/fake-mmproj.gguf", "config": cfg, "tensors": tensors}, max_patches=256)
+        ops = {n.op for n in tape.nodes}
+        self.assertIn("vision_patch_embed", ops)
+        self.assertIn("vision_add_pos_embd", ops)
+        self.assertIn("vision_2d_rope", ops)
+        self.assertIn("vision_bidir_attn", ops)
+
+        # If real mmproj-BF16.gguf is cached locally, verify full Metal StageImageV2 compile!
+        real_mmproj = Path("ygaraty-multimodal/runs/qwen3.5-0.8b-multimodal/mmproj-BF16.gguf")
+        if real_mmproj.is_file():
+            stage_img = compile_qwen_vision_stage(real_mmproj, target="metal", max_patches=256)
+            self.assertEqual(stage_img["stageRole"], "vision")
+            self.assertEqual(stage_img["projectionDim"], 1024)
+            self.assertGreater(len(stage_img["programs"][0][0]["commands"]), 100)
+
 
 if __name__ == "__main__":
     unittest.main()

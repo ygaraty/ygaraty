@@ -437,6 +437,12 @@ def _add_launch_arguments(parser):
         default="auto",
         help="Compute backend for local/native workers (default: auto)",
     )
+    workers.add_argument(
+        "--vision-placement",
+        choices=("auto", "coordinator", "stage0", "worker"),
+        default="auto",
+        help="Where to run multimodal mmproj vision encoding (default: auto)",
+    )
     model.add_argument(
         "--gguf",
         default="model.gguf",
