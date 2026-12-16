@@ -466,12 +466,14 @@ def mailbox_bytes(stage):
         plan = manifest.get("plan") or {}
         width = (manifest.get("config") or {}).get("hidden", 0) * max(1, plan.get("input_vectors") or 1)
         call = fixture.get("max_tokens", 64) * width * (4 if fixture.get("wire") == "f32" else 2)
+        prompt_hidden_cap = fixture.get("max_positions", 4096) * width * 4
     except (AttributeError, KeyError, TypeError):
         call = 0
+        prompt_hidden_cap = 0
     window = mailbox_calls()
     if window and call:  # WS-51: senders wait for room (backpressure), so a few calls are enough
-        return window * call
-    return max(32 * 1024 * 1024, calls * call)
+        return max(window * call, prompt_hidden_cap)
+    return max(32 * 1024 * 1024, calls * call, prompt_hidden_cap)
 
 
 def recv_wait_seconds():
