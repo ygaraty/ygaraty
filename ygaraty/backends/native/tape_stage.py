@@ -162,7 +162,8 @@ def compile_session_image(recipe, *, backend="metal", projection_tile=None, tens
             model = dict(config=config, tensors=tensors)
             capacity = fixture["max_positions"]
             can_tensor = bool(tensor_prefill and backend in ("metal", "vulkan"))
-            tile_width = projection_tile or (256 if can_tensor else None)
+            default_tile = 512 if (can_tensor and backend == "metal") else (256 if can_tensor else None)
+            tile_width = projection_tile or default_tile
             tape = build_qwen3moe_tape(
                 model,
                 first,

@@ -107,9 +107,11 @@ class Conversations:
         cancel_event=None,
         *,
         prompt_tokens=None,
+        prompt_hidden=None,
         max_tokens=None,
         direct_lease=None,
         conversation_id=None,
+        **_extra,
     ):
         from .qwen_protocol import validate_conversation_id, chat_prompt
         from .chat_contract import encode_ids
@@ -222,12 +224,20 @@ class Conversations:
             if cancel_event is not None and cancel_event.is_set():
                 return
             start, clock = time.time(), time.monotonic()
-            packet = (
-                "prompt",
-                packet_meta,
-                np.asarray(tokens, dtype=np.uint32).tobytes(),
-            )
-            if direct:
+            if prompt_hidden is not None:
+                hidden_arr = np.ascontiguousarray(prompt_hidden, dtype=np.float32)
+                packet = (
+                    "prompt_hidden",
+                    dict(packet_meta, tokens=int(hidden_arr.shape[0])),
+                    hidden_arr.tobytes(),
+                )
+            else:
+                packet = (
+                    "prompt",
+                    packet_meta,
+                    np.asarray(tokens, dtype=np.uint32).tobytes(),
+                )
+            if direct and prompt_hidden is None:
                 invitation = direct.prepare(
                     direct_lease,
                     tokens,

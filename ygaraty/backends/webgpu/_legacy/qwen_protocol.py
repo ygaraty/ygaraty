@@ -1376,9 +1376,11 @@ class SessionProtocol:
         cancel_event=None,
         *,
         prompt_tokens=None,
+        prompt_hidden=None,
         max_tokens=None,
         direct_lease=None,
         conversation_id=None,
+        **_extra,
     ):
         """One turn: yields events (dicts) as the answer's tokens arrive."""
         with self.chat_lock:
@@ -1489,11 +1491,19 @@ class SessionProtocol:
                     self.turn_id += 1
                     self.fed = {}
                 # `limit` and `turn`: in a direct session the first stage stops the turn itself, by this rule
-                prompt_packet = (
-                    "prompt",
-                    dict(limit=limit, turn=self.turn_id),
-                    np.asarray(tokens, dtype=np.uint32).tobytes(),
-                )
+                if prompt_hidden is not None:
+                    hidden_arr = np.ascontiguousarray(prompt_hidden, dtype=np.float32)
+                    prompt_packet = (
+                        "prompt_hidden",
+                        dict(limit=limit, turn=self.turn_id, tokens=int(hidden_arr.shape[0])),
+                        hidden_arr.tobytes(),
+                    )
+                else:
+                    prompt_packet = (
+                        "prompt",
+                        dict(limit=limit, turn=self.turn_id),
+                        np.asarray(tokens, dtype=np.uint32).tobytes(),
+                    )
                 direct = getattr(self, "chat_direct", None)
                 invitation = (
                     direct.prepare(

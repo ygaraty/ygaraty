@@ -10,8 +10,9 @@ from functools import cache
 from importlib.resources import files
 
 SCHEMA = 1
-_MODEL_KEYS = {"family", "layers", "splits", "memory_gb", "evidence", "validation", "hf"}
-_HF_KEYS = {"repo", "quant", "revision", "drafter", "download_bytes", "state_16k_kib", "metadata_repo"}
+_MODEL_KEYS = {"family", "layers", "splits", "memory_gb", "evidence", "validation", "hf", "modalities"}
+_HF_KEYS = {"repo", "quant", "revision", "drafter", "mmproj", "download_bytes", "state_16k_kib", "metadata_repo"}
+_VALID_MODALITIES = {"text", "image", "audio"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +24,7 @@ class HfSource:
     download_bytes: int | None = None
     state_16k_kib: int | None = None
     metadata_repo: str | None = None
+    mmproj: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +37,7 @@ class ModelRecord:
     evidence: str
     validation: str
     hf: HfSource | None = None
+    modalities: tuple[str, ...] = ("text",)
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,7 +68,16 @@ def _hf(name, raw):
         _int(raw["download_bytes"], name) if "download_bytes" in raw else None,
         _int(raw["state_16k_kib"], name) if "state_16k_kib" in raw else None,
         _text(raw["metadata_repo"], name) if "metadata_repo" in raw else None,
+        _text(raw["mmproj"], f"{name}.hf.mmproj") if "mmproj" in raw else None,
     )
+
+
+def _modalities(name, raw):
+    if raw is None:
+        return ("text",)
+    if not isinstance(raw, list) or not raw or any(not isinstance(m, str) or m not in _VALID_MODALITIES for m in raw):
+        raise ValueError(f"models.toml: {name}.modalities must be a non-empty list of {sorted(_VALID_MODALITIES)}")
+    return tuple(dict.fromkeys(raw))
 
 
 def parse(data):
@@ -73,10 +85,10 @@ def parse(data):
     if data.get("schema") != SCHEMA or set(data) != {"schema", "models"}:
         raise ValueError(f"models.toml: expected schema = {SCHEMA} and models")
     models = {}
-    required = _MODEL_KEYS - {"hf"}
+    required = _MODEL_KEYS - {"hf", "modalities"}
     for name, raw in data["models"].items():
         if not isinstance(raw, dict) or not set(raw) <= _MODEL_KEYS or not required <= set(raw):
-            raise ValueError(f"models.toml: {name} needs exactly {sorted(required)} (+ optional hf)")
+            raise ValueError(f"models.toml: {name} needs exactly {sorted(required)} (+ optional hf, modalities)")
         layers = _int(raw["layers"], f"{name}.layers")
         splits = raw["splits"]
         if (
@@ -96,6 +108,7 @@ def parse(data):
             _text(raw["evidence"], f"{name}.evidence"),
             _text(raw["validation"], f"{name}.validation"),
             _hf(name, raw["hf"]) if "hf" in raw else None,
+            _modalities(name, raw.get("modalities")),
         )
     return Registry(models)
 

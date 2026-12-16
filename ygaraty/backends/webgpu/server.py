@@ -284,6 +284,7 @@ def create_app(
     @app.get("/v1/models")
     async def models(request: Request):
         owner(request)
+        modalities = list(getattr(app.state.session, "modalities", ("text",)))
         return {
             "object": "list",
             "data": [
@@ -292,6 +293,7 @@ def create_app(
                     "object": "model",
                     "created": 0,
                     "owned_by": "local",
+                    "modalities": modalities,
                 }
             ],
         }
@@ -299,7 +301,12 @@ def create_app(
     @app.post("/v1/chat/completions")
     async def chat(request: Request):
         grant = owner(request)
-        value, streaming = await read_chat(request, spec.model.model_id)
+        modalities = getattr(app.state.session, "modalities", ("text",))
+        value, streaming = await read_chat(
+            request,
+            spec.model.model_id,
+            allow_multimodal=any(m != "text" for m in modalities),
+        )
         try:
             handle = await app.state.session.admit(value, grant)
         except BackendError as error:

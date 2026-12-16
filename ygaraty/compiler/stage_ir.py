@@ -182,12 +182,13 @@ class StageImageV2Builder:
         slices: Mapping[str, tuple[int, int]] | None = None,
         push: Sequence[int] = (),
         push_patches: Sequence[tuple[int, str]] = (),
+        active_tile_size: int | None = None,
     ) -> dict[str, Any]:
         """Emit a compute dispatch with optional push constants and runtime var patches."""
         if self.batch is None:
             raise RuntimeError("Call begin_batch() before emitting commands")
         binding_id = self._bind(kernel_id, buffer_names, slices=slices)
-        if not push and not push_patches:
+        if not push and not push_patches and active_tile_size is None:
             cmd: Any = [binding_id, int(grid[0]), int(grid[1]), int(grid[2])]
             self.batch["commands"].append(cmd)
             return {"op": "dispatch", "binding": binding_id, "grid": list(grid)}
@@ -206,6 +207,10 @@ class StageImageV2Builder:
             cmd["pushPatches"] = [
                 {"word": int(w), "var": str(v)} for w, v in push_patches
             ]
+        if active_tile_size is not None:
+            if active_tile_size < 1:
+                raise ValueError("active_tile_size must be positive")
+            cmd["gridXActiveTiles"] = int(active_tile_size)
         self.batch["commands"].append(cmd)
         return cmd
 

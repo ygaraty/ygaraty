@@ -60,6 +60,22 @@ class WebGPUSession:
         self._last_state = None
         self.stats = SessionStats()
 
+    @property
+    def modalities(self) -> tuple[str, ...]:
+        if getattr(self.engine, "vision_encoder", None) is not None or getattr(
+            self.engine, "mmproj_path", None
+        ) is not None:
+            return ("text", "image")
+        try:
+            from . import model_registry
+
+            rec = model_registry.load().models.get(self.spec.model.model_id)
+            if rec is not None:
+                return rec.modalities
+        except Exception:
+            pass
+        return ("text",)
+
     def snapshot(self) -> SessionSnapshot:
         state = (
             SessionState.READY
@@ -83,6 +99,7 @@ class WebGPUSession:
                 tuple(HistoryMode),
                 (self.config.route,),
                 True,
+                self.modalities,
             )
         return SessionSnapshot(
             self.spec.session_id,
@@ -98,6 +115,7 @@ class WebGPUSession:
         stages = getattr(engine, "owner", None)
         return dict(
             model=self.spec.model.model_id,
+            modalities=list(self.modalities),
             context_tokens=getattr(engine, "capacity", None),
             max_output_tokens=getattr(engine, "max_output", None),
             workers=len(stages) if isinstance(stages, list) else None,
@@ -132,17 +150,61 @@ class WebGPUSession:
         return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
     def _arguments(self, request, identity):
+        from ygaraty.inference_support.chat import format_multimodal_content
+
         from ._legacy.chat_contract import chat_prompt, encode_ids
 
         if request.model_id != self.spec.model.model_id:
             reject(ErrorCode.INVALID_REQUEST, "Model does not match session")
+        all_images = [p for m in request.messages for p in m.image_parts()]
+        all_audio = [p for m in request.messages for p in m.audio_parts()]
+        if all_audio and "audio" not in self.modalities:
+            reject(
+                ErrorCode.UNSUPPORTED_CAPABILITY,
+                "Audio inputs are not supported by this model",
+            )
+        if all_images and "image" not in self.modalities:
+            reject(
+                ErrorCode.UNSUPPORTED_CAPABILITY,
+                "Image inputs are not supported by this model",
+            )
+
         arguments = dict(
             message="",
             conversation_id=identity,
             reset=request.history_mode == HistoryMode.RESET,
         )
+
+        image_token_counts = None
+        image_embeddings = []
+        image_grids = []
+        if all_images:
+            encoder = getattr(self.engine, "vision_encoder", None)
+            if encoder is None and callable(getattr(self.engine, "get_vision_encoder", None)):
+                encoder = self.engine.get_vision_encoder()
+            if encoder is None:
+                reject(
+                    ErrorCode.UNSUPPORTED_CAPABILITY,
+                    "Image inputs require an mmproj-*.gguf vision encoder loaded on this session (place mmproj-BF16.gguf beside the model or set YGARATY_MMPROJ)",
+                )
+            image_token_counts = []
+            for part in all_images:
+                try:
+                    emb, grid = encoder.encode_image(part.url)
+                except ValueError as err:
+                    reject(ErrorCode.INVALID_REQUEST, str(err))
+                image_embeddings.append(emb)
+                image_grids.append(grid)
+                image_token_counts.append(int(emb.shape[0]))
+            arguments["image_embeddings"] = image_embeddings
+            arguments["image_grids"] = image_grids
+
+        counts_iter = iter(image_token_counts) if image_token_counts is not None else None
         if request.history_mode == HistoryMode.FULL:
-            messages = [(m.role.value, m.content) for m in request.messages]
+            messages = [
+                (m.role.value, format_multimodal_content(m.content, counts_iter))
+                for m in request.messages
+            ]
             tokens = encode_ids(
                 self.engine.tokenizer,
                 chat_prompt(messages, self.engine.chat_style),
@@ -159,7 +221,9 @@ class WebGPUSession:
                 )
             if not request.messages:
                 return arguments
-            arguments["message"] = request.messages[0].content
+            arguments["message"] = format_multimodal_content(
+                request.messages[0].content, counts_iter
+            )
             pool = self.engine.concurrent_chat
             with pool.lock:
                 history = (
@@ -174,6 +238,33 @@ class WebGPUSession:
                     self.engine.chat_style,
                 ),
             )
+
+        if all_images:
+            from ygaraty.multimodal.qwen_vision import (
+                compute_mrope_positions,
+                merge_multimodal_embeddings,
+            )
+
+            pad_id = getattr(self.engine, "image_pad_token_id", None)
+            if pad_id is None and hasattr(self.engine.tokenizer, "token_to_id"):
+                pad_id = self.engine.tokenizer.token_to_id("<|image_pad|>")
+            if pad_id is not None:
+                pos3d, next_pos = compute_mrope_positions(
+                    tokens,
+                    image_grids,
+                    image_pad_id=int(pad_id),
+                    spatial_merge_size=int(encoder.cfg.spatial_merge_size),
+                )
+                arguments["mrope_positions"] = pos3d
+                arguments["mrope_next_position"] = next_pos
+                embed_fn = getattr(self.engine, "embed_tokens", None)
+                if callable(embed_fn):
+                    arguments["prompt_hidden"] = merge_multimodal_embeddings(
+                        tokens,
+                        embed_fn,
+                        image_embeddings,
+                        image_pad_id=int(pad_id),
+                    )
         remaining = self.engine.capacity - len(tokens)
         if remaining <= 0:
             reject(

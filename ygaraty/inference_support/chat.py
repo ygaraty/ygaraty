@@ -2,6 +2,35 @@
 import re
 
 QWEN_CHAT = dict(first="", generation="<|im_start|>assistant\n<think>\n\n</think>\n\n")
+QWEN_VISION_TOKENS = dict(
+    vision_start="<|vision_start|>",
+    image_pad="<|image_pad|>",
+    vision_end="<|vision_end|>",
+)
+
+
+def format_multimodal_content(content, image_token_counts=None, *, vision_tokens=None):
+    """Render str or multipart ContentPart tuple into template text with media placeholders.
+
+    `image_token_counts`, if provided, is an iterator/list of post-merger token counts
+    for each image part encountered (defaults to 1 pad token per image if omitted).
+    """
+    if isinstance(content, str):
+        return content
+    vt = vision_tokens or QWEN_VISION_TOKENS
+    counts_iter = iter(image_token_counts) if image_token_counts is not None else None
+    pieces = []
+    for part in content:
+        if hasattr(part, "text"):
+            pieces.append(part.text)
+        elif hasattr(part, "url"):
+            n_tok = next(counts_iter, 1) if counts_iter is not None else 1
+            pieces.append(f"{vt['vision_start']}{vt['image_pad'] * int(n_tok)}{vt['vision_end']}")
+        elif hasattr(part, "data"):
+            raise ValueError("Audio content parts are not yet supported by this template")
+        else:
+            raise ValueError(f"Unsupported content part: {type(part).__name__}")
+    return "".join(pieces)
 
 
 CHAT_SEPARATORS = ("\n", "<|im_sep|>")  # after the role: ChatML's newline, Phi-4's <|im_sep|>

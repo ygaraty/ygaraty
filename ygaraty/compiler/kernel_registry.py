@@ -280,7 +280,8 @@ KERNEL_REGISTRY["down_residual_add_q5k"] = replace(
 for entry, threads, bindings, push in (
     ("q35_half_check", 128, 3, 16), ("q35_conv", 128, 3, 16), ("q35_delta", 128, 6, 16),
     ("q35_delta_batch", 128, 6, 32),
-    ("q35_qk", 256, 4, 32), ("q35_qk_batch", 256, 4, 48), ("q35_attention", 256, 3, 32),
+    ("q35_qk", 256, 4, 32), ("q35_qk_batch", 256, 4, 48), ("q35_qk_mrope_batch", 256, 5, 48),
+    ("q35_attention", 256, 3, 32),
     ("q35_attention_tile", 32, 3, 32), ("q35_attention_merge", 256, 3, 32),
     ("q35_attention_tile_batch", 32, 3, 48), ("q35_attention_merge_batch", 256, 3, 48),
     ("q35_rms_norm_f16", 256, 4, 16), ("q35_silu_mul_f16", 128, 3, 16),

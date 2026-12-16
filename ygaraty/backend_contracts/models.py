@@ -100,6 +100,9 @@ class SessionSpec:
             raise ValueError("Expected BackendConfiguration")
 
 
+SUPPORTED_MODALITIES = frozenset({"text", "image", "audio"})
+
+
 @dataclass(frozen=True, slots=True)
 class EffectiveCapabilities:
     context_tokens: int
@@ -109,6 +112,7 @@ class EffectiveCapabilities:
     history_modes: tuple[HistoryMode, ...]
     routes: tuple[Route, ...]
     browser_contribution: bool
+    modalities: tuple[str, ...] = ("text",)
 
     def __post_init__(self) -> None:
         for name in ("context_tokens", "active_requests"):
@@ -118,6 +122,9 @@ class EffectiveCapabilities:
         integer(self.queued_requests, "queued_requests")
         if self.output_tokens > self.context_tokens:
             raise ValueError("Output limit exceeds context capacity")
+        immutable_items(self.modalities, str, "modalities")
+        if not self.modalities or any(m not in SUPPORTED_MODALITIES for m in self.modalities):
+            raise ValueError("Unsupported modality in EffectiveCapabilities")
         for name, kind in (("history_modes", HistoryMode), ("routes", Route)):
             value = getattr(self, name)
             immutable_items(value, kind, name)

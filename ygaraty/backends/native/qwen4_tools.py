@@ -27,20 +27,55 @@ def _format_tool_defs(tools: list[dict]) -> str:
     return _TOOLS_HEADER + "\n".join(lines) + _TOOLS_FOOTER
 
 
+def extract_multimodal_parts(content) -> tuple[str, list[dict]]:
+    """Normalize OpenAI content (str or multipart list) into text + extracted media parts.
+
+    Image parts are replaced inline with `<|vision_start|><|image_pad|><|vision_end|>`
+    placeholders (expanded to exact patch counts once the vision encoder runs).
+    """
+    if content is None:
+        return "", []
+    if isinstance(content, str):
+        return content, []
+    if not isinstance(content, list):
+        return json.dumps(content, ensure_ascii=False), []
+    pieces: list[str] = []
+    media: list[dict] = []
+    for item in content:
+        if not isinstance(item, dict):
+            pieces.append(str(item))
+            continue
+        ptype = item.get("type")
+        if ptype == "text":
+            pieces.append(str(item.get("text", "")))
+        elif ptype == "image_url":
+            img = item.get("image_url")
+            url = img if isinstance(img, str) else (img.get("url", "") if isinstance(img, dict) else "")
+            detail = img.get("detail", "auto") if isinstance(img, dict) else "auto"
+            media.append({"type": "image", "url": url, "detail": detail})
+            pieces.append("<|vision_start|><|image_pad|><|vision_end|>")
+        elif ptype == "input_audio":
+            aud = item.get("input_audio") or {}
+            media.append({"type": "audio", "data": aud.get("data", ""), "format": aud.get("format", "wav")})
+        else:
+            pieces.append(json.dumps(item, ensure_ascii=False))
+    return "".join(pieces), media
+
+
 def prepare_messages_with_tools(
     messages: list[dict],
     tools: list[dict] | None = None,
     tool_choice=None,
-) -> list[dict]:
-    """Normalize OpenAI messages (including tool roles and tool_calls) for Qwen4."""
+    *,
+    return_media: bool = False,
+) -> list[dict] | tuple[list[dict], list[dict]]:
+    """Normalize OpenAI messages (including tool roles, tool_calls, and multimodal parts) for Qwen4."""
     out: list[dict] = []
+    all_media: list[dict] = []
     for msg in messages:
         role = msg.get("role", "user")
-        content = msg.get("content")
-        if content is None:
-            content = ""
-        elif not isinstance(content, str):
-            content = json.dumps(content, ensure_ascii=False)
+        content, media = extract_multimodal_parts(msg.get("content"))
+        all_media.extend(media)
 
         if role == "tool":
             payload = f"<tool_response>\n{content}\n</tool_response>"
@@ -75,7 +110,7 @@ def prepare_messages_with_tools(
             out[0] = {"role": "system", "content": out[0]["content"] + block}
         else:
             out.insert(0, {"role": "system", "content": "You are a helpful assistant." + block})
-    return out
+    return (out, all_media) if return_media else out
 
 
 def parse_tool_calls(text: str) -> tuple[str, list[dict]]:

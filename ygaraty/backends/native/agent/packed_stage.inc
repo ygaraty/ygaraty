@@ -207,10 +207,20 @@ static void execute(J *program, const uint32_t *feedback_copy) {
                 if (!strcmp(kind, "dispatch")) {
                     emit_push_constants(op, 0, &cmd, &queued, &cap);
                     J *grid = need(op, "grid");
+                    uint32_t gx = num(item(grid, 0));
+                    J *active_tile = field(op, "gridXActiveTiles");
+                    if (active_tile) {
+                        uint32_t tile = num(active_tile);
+                        if (tile > 0) {
+                            uint32_t active_gx = (position + current_seq_len - 1) / tile + 1;
+                            if (active_gx < gx)
+                                gx = active_gx;
+                        }
+                    }
                     uint32_t w[6] = {
                         YG_CMD_DISPATCH,
                         binding(number(op, "binding")),
-                        num(item(grid, 0)),
+                        gx,
                         num(item(grid, 1)),
                         num(item(grid, 2)),
                         0,
@@ -492,6 +502,96 @@ static void submit_step(const uint32_t *ids, uint32_t n, int emit) {
     if (n == 1)
         run_speculative_if_present();
     position += n;
+}
+static void submit_hidden_step(const void *data, uint32_t n, int emit) {
+    uint32_t capacity = number(image, "capacity");
+    check(data && n && position <= capacity && n <= capacity - position, "hidden prefill context limit");
+    J *head = field(image, "prefillHead");
+    J *tiles = field(image, "prefillHiddenTiles");
+    J *single = field(image, "prefillHiddenSingle");
+    J *four = field(image, "prefillHiddenFour");
+    check(tiles || single, "Stage 0 image missing prefillHidden* programs for multimodal input");
+    int non_final = (model_layers > 0 && last_layer < model_layers);
+    uint32_t x_id = number(image, "x");
+    const unsigned char *src = (const unsigned char *)data;
+
+    if ((head || non_final) && tiles) {
+        const char *keys[] = {"512", "256", "128", "64", "32"};
+        const uint32_t widths[] = {512, 256, 128, 64, 32};
+        char *staged = NULL;
+        for (uint32_t i = 0; i < n;) {
+            uint32_t rem = n - i;
+            J *program = NULL;
+            uint32_t tile_w = 0;
+            for (int j = 4; j >= 0; j--) {
+                J *cand = field(tiles, keys[j]);
+                if (cand && widths[j] >= rem) {
+                    program = cand;
+                    tile_w = widths[j];
+                    break;
+                }
+            }
+            if (!program) {
+                for (int j = 0; j < 5; j++) {
+                    J *cand = field(tiles, keys[j]);
+                    if (cand) {
+                        program = cand;
+                        tile_w = widths[j];
+                        break;
+                    }
+                }
+            }
+            check(program != NULL && tile_w >= 32 && tile_w <= 512, "missing hidden prefill tile");
+            uint32_t rows = rem < tile_w ? rem : tile_w;
+            if (non_final && n > tile_w && !staged)
+                staged = array(n, hidden_row_bytes);
+            check(yg_write(gpu, buffer_id(x_id), 0, src + (size_t)i * hidden_row_bytes,
+                           rows * hidden_row_bytes), "hidden prefill upload");
+            current_seq_len = rows;
+            execute(program, NULL);
+            if (head && emit && i + rows == n)
+                execute(head, NULL);
+            if (staged) {
+                void *chunk_out = readback(x_id, rows * hidden_row_bytes);
+                memcpy(staged + (size_t)i * hidden_row_bytes, chunk_out, (size_t)rows * hidden_row_bytes);
+                free(chunk_out);
+            }
+            position += rows;
+            i += rows;
+        }
+        if (staged) {
+            check(yg_write(gpu, buffer_id(x_id), 0, staged, n * hidden_row_bytes),
+                  "stage multi-tile multimodal hidden rows");
+            free(staged);
+        }
+        return;
+    }
+
+    for (uint32_t i = 0; i < n;) {
+        uint32_t rows = (n - i >= 4 && four) ? 4 : 1;
+        J *program = (rows == 4 && four) ? four : single;
+        if (tiles) {
+            const char *keys[] = {"256", "128", "64", "32", "16"};
+            const uint32_t widths[] = {256, 128, 64, 32, 16};
+            for (unsigned j = 0; j < 5; j++) {
+                J *cand = field(tiles, keys[j]);
+                if (cand && widths[j] <= n - i) {
+                    rows = widths[j];
+                    program = cand;
+                    break;
+                }
+            }
+        }
+        check(program != NULL, "missing hidden prefill program");
+        check(yg_write(gpu, buffer_id(x_id), 0, src + (size_t)i * hidden_row_bytes,
+                       rows * hidden_row_bytes), "hidden prefill upload");
+        current_seq_len = rows;
+        execute(program, NULL);
+        if (head && emit && i + rows == n)
+            execute(head, NULL);
+        position += rows;
+        i += rows;
+    }
 }
 static uint32_t read_token(void) {
     uint32_t *result = readback(number(image, "token"), 4);

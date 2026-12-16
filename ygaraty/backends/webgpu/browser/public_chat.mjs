@@ -9,6 +9,75 @@ let barText = null;
 if ($('session-bar')) import('./session_stats_view.mjs').then(view => { barText = view.barText; }, () => {});
 
 let messages = [], conversation = crypto.randomUUID(), controller = null, ready = false, network = null;
+let supportedModalities = ['text'], pendingImages = [];
+
+function messageText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.filter(p => p?.type === 'text').map(p => p.text || '').join('');
+}
+
+function messageImages(content) {
+  if (!Array.isArray(content)) return [];
+  return content.filter(p => p?.type === 'image_url' && p.image_url?.url).map(p => p.image_url.url);
+}
+
+function syncModalities(mods) {
+  supportedModalities = Array.isArray(mods) && mods.length ? mods : ['text'];
+  const allowImg = supportedModalities.includes('image');
+  const fileInput = $('file');
+  const attachBtn = $('attach');
+  if (fileInput) {
+    fileInput.accept = allowImg
+      ? 'image/png,image/jpeg,image/webp,image/gif,.txt,.md,.csv,.json,.py,.js'
+      : '.txt,.md,.csv,.json,.py,.js';
+  }
+  if (attachBtn) {
+    attachBtn.title = allowImg
+      ? 'Attach an image or text file (or paste an image)'
+      : 'Insert a text file (32 KiB max)';
+  }
+}
+
+function renderAttachments() {
+  const wrap = $('attachments');
+  if (!wrap) return;
+  wrap.textContent = '';
+  wrap.hidden = pendingImages.length === 0;
+  pendingImages.forEach((url, idx) => {
+    const chip = document.createElement('div');
+    chip.className = 'attach-chip';
+    const img = document.createElement('img');
+    img.src = url;
+    img.alt = 'Attached image ' + (idx + 1);
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.textContent = '×';
+    del.title = 'Remove image';
+    del.onclick = () => { pendingImages.splice(idx, 1); renderAttachments(); };
+    chip.append(img, del);
+    wrap.append(chip);
+  });
+}
+
+function addImageFile(file) {
+  if (!supportedModalities.includes('image')) {
+    $('hint').textContent = 'This model does not support image inputs.';
+    return;
+  }
+  if (file.size > 16 * 1024 * 1024) {
+    $('hint').textContent = 'Image exceeds 16 MiB limit.';
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    if (typeof reader.result === 'string' && reader.result.startsWith('data:image/')) {
+      pendingImages.push(reader.result);
+      renderAttachments();
+    }
+  };
+  reader.readAsDataURL(file);
+}
 let contextLimit = 32768, lastPromptTokens = 0, lastCompletionTokens = 0;
 let autoScroll = true;
 let apiOrigin = '';
@@ -248,7 +317,7 @@ function updateContextMeter(usedTokens = null) {
   if (!$('ctx-label') || !$('ctx-fill')) return;
   const est = usedTokens != null
     ? usedTokens
-    : Math.round(messages.reduce((n, m) => n + (m.content?.length || 0) / 3.6 + 8, 0));
+    : Math.round(messages.reduce((n, m) => n + messageText(m.content).length / 3.6 + messageImages(m.content).length * 256 + 8, 0));
   const pct = Math.min(100, Math.round((est / Math.max(contextLimit, 1)) * 100));
   const limitLabel = contextLimit >= 1024 ? `${Math.round(contextLimit / 1024)}k` : String(contextLimit);
   $('ctx-label').textContent = `${est.toLocaleString()} / ${limitLabel}`;
@@ -324,6 +393,7 @@ async function refreshStatus() {
       ready = session.state === 'ready';
       network = session.network || null;
       if (enhanced) workerPanel(session.details);
+      if (session.details?.modalities) syncModalities(session.details.modalities);
       if (session.details?.context_tokens) {
         contextLimit = session.details.context_tokens;
         updateContextMeter(lastPromptTokens + lastCompletionTokens || null);
@@ -339,6 +409,7 @@ async function refreshStatus() {
         const info = await models.json();
         if (version !== statusVersion || origin !== apiOrigin || credential !== $('key').value) return;
         $('model').value = info.data[0]?.id || '';
+        if (info.data[0]?.modalities) syncModalities(info.data[0].modalities);
         if (enhanced) remember(origin, credential, $('model').value);
         else if ($('model-name')) $('model-name').textContent = $('model').value;
       }
@@ -376,7 +447,7 @@ function persistCurrent(prefix = '') {
   const saved = loadConversations();
   const existing = saved.find(c => c.id === conversation);
   const list = saved.filter(c => c.id !== conversation);
-  const firstUser = messages.find(m => m.role === 'user')?.content || 'New chat';
+  const firstUser = messageText(messages.find(m => m.role === 'user')?.content) || (messageImages(messages.find(m => m.role === 'user')?.content).length ? 'Image prompt' : 'New chat');
   list.unshift({id: conversation, title: existing?.title || prefix + firstUser.slice(0, 60), archived: !!existing?.archived, updated: Date.now(), messages});
   saveConversations(list);
   renderHistoryList();
@@ -446,7 +517,7 @@ function renderHistoryList() {
   const saved = loadConversations();
   const list = [...draftThreads(saved), ...saved].filter(c => !!c.archived === archived &&
     (!query || c.title.toLowerCase().includes(query) ||
-      c.messages.some(m => m.content.toLowerCase().includes(query))));
+      c.messages.some(m => messageText(m.content).toLowerCase().includes(query))));
   host.replaceChildren();
   if (!list.length) {
     const empty = document.createElement('p');
@@ -658,7 +729,23 @@ function addMessage(role, text = '') {
   row.className = `message ${role}`;
   const bubble = document.createElement('div');
   bubble.className = 'bubble';
-  setBubbleContent(bubble, text, role === 'assistant');
+  const imgs = messageImages(text);
+  if (imgs.length) {
+    const gallery = document.createElement('div');
+    gallery.className = 'msg-images';
+    for (const url of imgs) {
+      const im = document.createElement('img');
+      im.src = url;
+      im.alt = 'Attached image';
+      gallery.append(im);
+    }
+    bubble.append(gallery);
+    const body = document.createElement('div');
+    setBubbleContent(body, messageText(text), role === 'assistant');
+    bubble.append(body);
+  } else {
+    setBubbleContent(bubble, messageText(text), role === 'assistant');
+  }
   row.append(bubble);
   $('answer').append(row);
   scrollDown();
@@ -856,9 +943,12 @@ async function streamReply(reply, payload, origin, key, signal, primary) {
 }
 
 async function sendMessage(text) {
-  if (controller || !ready || !text) return;
+  const attached = pendingImages.slice();
+  if (controller || !ready || (!text && !attached.length)) return;
   clearRetry();
   controller = new AbortController();
+  pendingImages = [];
+  renderAttachments();
   pendingDraft = text;
   saveDraft();
   if (enhanced) { togglePanel(); $('reconnect').hidden = true; }
@@ -868,9 +958,12 @@ async function sendMessage(text) {
   autoScroll = true;
 
   const userIndex = messages.length;
-  const pending = [...messages, {role: 'user', content: text}];
-  const userRow = addMessage('user', text);
-  addMessageActions(userRow.row, {role: 'user', text, index: userIndex});
+  const userContent = attached.length
+    ? [...(text ? [{type: 'text', text}] : []), ...attached.map(url => ({type: 'image_url', image_url: {url}}))]
+    : text;
+  const pending = [...messages, {role: 'user', content: userContent}];
+  const userRow = addMessage('user', userContent);
+  addMessageActions(userRow.row, {role: 'user', text: messageText(userContent), index: userIndex});
 
   const reply = addMessage('assistant');
   reply.row.classList?.add('pending');
@@ -1578,6 +1671,11 @@ if (enhanced) {
     const file = $('file').files[0], box = $('message'), id = conversation;
     $('file').value = '';
     if (!file) return;
+    if (file.type && file.type.startsWith('image/')) {
+      addImageFile(file);
+      box.focus();
+      return;
+    }
     try {
       const text = await attachment(file);
       if (id !== conversation) return;
@@ -1585,7 +1683,22 @@ if (enhanced) {
       box.oninput();
       box.focus();
     } catch {
-      $('hint').textContent = 'Choose UTF-8 txt, md, csv, json, py or js up to 32 KiB.';
+      $('hint').textContent = supportedModalities.includes('image')
+        ? 'Choose an image (PNG/JPEG/WebP/GIF) or UTF-8 text file up to 32 KiB.'
+        : 'Choose UTF-8 txt, md, csv, json, py or js up to 32 KiB.';
     }
   };
+  $('message').addEventListener('paste', event => {
+    const items = event.clipboardData?.items;
+    if (!items) return;
+    for (const item of items) {
+      if (item.type && item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) {
+          event.preventDefault();
+          addImageFile(file);
+        }
+      }
+    }
+  });
 }

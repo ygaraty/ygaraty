@@ -16,6 +16,93 @@ from .preparation import prepare_session
 from .session import WebGPUSession
 
 
+def _attach_multimodal(engine, bundle_path, metadata):
+    """Attach optional mmproj auto-discovery, lazy vision encoder, and Stage-0 token embed lookup."""
+    import os
+    import threading
+    import numpy as np
+    from .checkpoints.source import find_mmproj_gguf
+    from .checkpoints.gguf_remote import GGML_TYPES
+    from ygaraty.multimodal.mmproj import dequantize_rows, load_mmproj
+    from ygaraty.multimodal.qwen_vision import QwenVisionEncoder
+
+    env_mmproj = os.environ.get("YGARATY_MMPROJ")
+    mmproj = Path(env_mmproj).expanduser().resolve() if env_mmproj else None
+    if mmproj is not None and not mmproj.is_file():
+        mmproj = None
+    if mmproj is None:
+        mmproj = find_mmproj_gguf(bundle_path)
+    engine.mmproj_path = mmproj
+    engine.vision_encoder = None
+    enc_lock = threading.Lock()
+
+    def get_vision_encoder():
+        if engine.vision_encoder is not None:
+            return engine.vision_encoder
+        if engine.mmproj_path is None:
+            return None
+        with enc_lock:
+            if engine.vision_encoder is None:
+                engine.vision_encoder = QwenVisionEncoder(load_mmproj(engine.mmproj_path))
+        return engine.vision_encoder
+
+    engine.get_vision_encoder = get_vision_encoder
+
+    # Build a lightweight row-lookup helper for token_embd.weight from Stage 0's embed chunks.
+    stage0 = (engine.stages[0]["manifest"] if getattr(engine, "stages", None) else {}) or {}
+    embed_info = stage0.get("embed")
+    chunks = (embed_info or {}).get("chunks") or []
+    files_map = getattr(engine, "files", None) or {}
+    block_by_kind = {kind: (cnt, sz) for kind, cnt, sz in GGML_TYPES.values()}
+
+    if chunks:
+        chunk_specs = []
+        cursor = 0
+        for part in chunks:
+            rows = int(part["shape"][0])
+            cols = int(part["shape"][1])
+            kind = str(part["kind"])
+            blk, bsz = block_by_kind[kind]
+            row_bytes = (cols // blk) * bsz
+            fpath = files_map.get(part["file"])
+            if fpath is None:
+                fpath = Path(bundle_path).parent / part["file"]
+            chunk_specs.append((cursor, cursor + rows, kind, cols, row_bytes, Path(fpath)))
+            cursor += rows
+
+        def embed_tokens(token_ids):
+            if not token_ids:
+                return np.zeros((0, chunk_specs[0][3]), dtype=np.float32)
+            hidden = chunk_specs[0][3]
+            out = np.empty((len(token_ids), hidden), dtype=np.float32)
+            # Group lookups by chunk file to minimize seeks.
+            by_chunk = {}
+            for idx, tid in enumerate(token_ids):
+                tid_i = int(tid)
+                for c_idx, (lo, hi, *_rest) in enumerate(chunk_specs):
+                    if lo <= tid_i < hi:
+                        by_chunk.setdefault(c_idx, []).append((idx, tid_i - lo))
+                        break
+                else:
+                    raise ValueError(f"Token ID {tid_i} out of embedding table range")
+            for c_idx, pairs in by_chunk.items():
+                _, _, kind, cols, row_bytes, fpath = chunk_specs[c_idx]
+                buf = bytearray(len(pairs) * row_bytes)
+                with fpath.open("rb") as fh:
+                    for pos, (_, local_row) in enumerate(pairs):
+                        fh.seek(local_row * row_bytes)
+                        raw = fh.read(row_bytes)
+                        if len(raw) != row_bytes:
+                            raise ValueError(f"Truncated embedding row {local_row} in {fpath}")
+                        buf[pos * row_bytes : (pos + 1) * row_bytes] = raw
+                decoded = dequantize_rows(bytes(buf), kind, len(pairs), cols)
+                for pos, (out_idx, _) in enumerate(pairs):
+                    out[out_idx] = decoded[pos]
+            return out
+
+        engine.embed_tokens = embed_tokens
+
+
 def load_engine(path, output, config, metadata, *, turn=None):
     from ._legacy.prepared import PreparedSession
 
@@ -40,6 +127,7 @@ def load_engine(path, output, config, metadata, *, turn=None):
         # Chat/API ingress stays on HTTP; only contributor links use WebRTC.
         for stage in engine.stages:
             stage["fixture"]["chat_direct"] = False
+        _attach_multimodal(engine, path, metadata)
     except BaseException:
         log = getattr(engine, "log", None)
         if log is not None:

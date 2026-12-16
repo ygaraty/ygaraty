@@ -145,6 +145,30 @@ def _is_sidecar_gguf(name: str) -> bool:
     )
 
 
+def find_mmproj_gguf(path_or_dir: str | Path, *, preferred: str | None = None) -> Path | None:
+    """Locate a sibling multimodal projector (mmproj*.gguf) beside a GGUF shard or directory."""
+    p = Path(path_or_dir).expanduser().resolve()
+    root = p if p.is_dir() else p.parent
+    if not root.is_dir():
+        return None
+    if preferred:
+        exact = root / preferred
+        if exact.is_file():
+            return exact
+    candidates = sorted(
+        cand for cand in root.glob("*.gguf")
+        if cand.is_file() and "mmproj" in cand.name.lower()
+    )
+    if not candidates:
+        return None
+    priority = ("bf16", "f16", "f32", "q8_0")
+    for tag in priority:
+        for cand in candidates:
+            if tag in cand.name.lower():
+                return cand
+    return candidates[0]
+
+
 def _group_gguf_paths(paths: list[Path]) -> list[tuple[str, Path, tuple[Path, ...]]]:
     """Group GGUF files into logical model candidates: (label, first_shard, shards)."""
     groups: dict[str, list[tuple[int, Path]]] = {}
