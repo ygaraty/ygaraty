@@ -466,14 +466,12 @@ def mailbox_bytes(stage):
         plan = manifest.get("plan") or {}
         width = (manifest.get("config") or {}).get("hidden", 0) * max(1, plan.get("input_vectors") or 1)
         call = fixture.get("max_tokens", 64) * width * (4 if fixture.get("wire") == "f32" else 2)
-        prompt_hidden_cap = fixture.get("max_positions", 4096) * (width * 4 + 12)
     except (AttributeError, KeyError, TypeError):
         call = 0
-        prompt_hidden_cap = 0
     window = mailbox_calls()
     if window and call:  # WS-51: senders wait for room (backpressure), so a few calls are enough
-        return max(window * call, prompt_hidden_cap)
-    return max(32 * 1024 * 1024, calls * call, prompt_hidden_cap)
+        return window * call
+    return max(32 * 1024 * 1024, calls * call)
 
 
 def recv_wait_seconds():
@@ -815,9 +813,13 @@ class SessionProtocol:
                     if self.epoch:
                         # A new owner starts at go. The old owner's outstanding
                         # poll, pending reset, and replay batch belong together.
-                        self.inbox[k] = BoundedMailbox(
-                            max_bytes=mailbox_bytes(self.stages[k])
-                        )
+                        box_bytes = mailbox_bytes(self.stages[k])
+                        if k == 0 and getattr(self, "mmproj_path", None) is not None:
+                            st0 = self.stages[0]
+                            h0 = int(((st0.get("manifest") or {}).get("config") or {}).get("hidden", 0))
+                            c0 = int((st0.get("fixture") or {}).get("max_positions", 4096))
+                            box_bytes = max(box_bytes, c0 * (h0 * 4 + 12))
+                        self.inbox[k] = BoundedMailbox(max_bytes=box_bytes)
                         self.handed[k] = None
                     self.owner[k] = cid
                     c["stage"] = k

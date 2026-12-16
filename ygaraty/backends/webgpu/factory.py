@@ -77,7 +77,13 @@ def _attach_multimodal(engine, bundle_path, metadata, *, model_id: str | None = 
     engine.get_vision_encoder = get_vision_encoder
 
     # Build a lightweight row-lookup helper for token_embd.weight from Stage 0's embed chunks.
-    stage0 = (engine.stages[0]["manifest"] if getattr(engine, "stages", None) else {}) or {}
+    stage0_entry = engine.stages[0] if getattr(engine, "stages", None) else {}
+    stage0 = (stage0_entry.get("manifest") if isinstance(stage0_entry, dict) else {}) or {}
+    if engine.mmproj_path is not None and getattr(engine, "inbox", None):
+        hidden_dim = int((stage0.get("config") or {}).get("hidden", 0))
+        cap = int(getattr(engine, "capacity", 4096) or 4096)
+        if hidden_dim > 0 and hasattr(engine.inbox[0], "max_bytes"):
+            engine.inbox[0].max_bytes = max(engine.inbox[0].max_bytes, cap * (hidden_dim * 4 + 12))
     embed_info = stage0.get("embed")
     chunks = (embed_info or {}).get("chunks") or []
     files_map = getattr(engine, "files", None) or {}
