@@ -125,7 +125,7 @@ static size_t header(char *ptr, size_t size, size_t n, void *arg) {
         while (start < len && ptr[start] == ' ')
             start++;
         size_t end = start;
-        while (end < len && isalpha((unsigned char)ptr[end]))
+        while (end < len && (isalpha((unsigned char)ptr[end]) || ptr[end] == '_'))
             end++;
         if (end - start >= sizeof(r->kind))
             return 0;

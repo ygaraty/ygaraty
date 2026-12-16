@@ -691,33 +691,36 @@ def lower_tape_to_stage_ir(
             tensor_prefill,
             tail=all_cmds[stage_body_end:] if (tensor_prefill and is_final) else None,
         )
-        # Multimodal Stage-0 hidden-state prefill injection: clone the prefill
-        # program(s) with the leading token-embedding dispatch stripped so callers
-        # can write pre-merged [T, hidden] vision+text embeddings directly into `x`.
-        if first == 0 and cfg.get("family") == "qwen35":
-            embed_kernels = {"embed_q4k", "embed_q6k"}
 
-            def _strip_embed(program_batches):
-                out = []
-                for batch in program_batches:
-                    kept = []
-                    for cmd in batch["commands"]:
-                        if isinstance(cmd, dict) and cmd.get("op") == "dispatch":
-                            sh_idx = builder.data["bindings"][cmd["binding"]][0]
-                            if builder.data["shaders"][sh_idx].get("kernel") in embed_kernels:
-                                continue
-                        kept.append(cmd)
-                    out.append({**batch, "commands": kept})
-                return out
+    # Multimodal Stage-0 hidden-state prefill injection: clone the prefill
+    # program(s) (and single-token decode program) with the leading token-embedding
+    # dispatch stripped so callers can write pre-merged [T, hidden] vision+text
+    # embeddings directly into `x`.
+    if first == 0 and cfg.get("family") == "qwen35":
+        embed_kernels = {"embed_q4k", "embed_q6k"}
 
-            if "prefillTiles" in builder.data:
-                builder.data["prefillHiddenTiles"] = {
-                    k: _strip_embed(v) for k, v in builder.data["prefillTiles"].items()
-                }
-            if "prefillFour" in builder.data:
-                builder.data["prefillHiddenFour"] = _strip_embed(builder.data["prefillFour"])
-            if "prefillSingle" in builder.data:
-                builder.data["prefillHiddenSingle"] = _strip_embed(builder.data["prefillSingle"])
+        def _strip_embed(program_batches):
+            out = []
+            for batch in program_batches:
+                kept = []
+                for cmd in batch["commands"]:
+                    if isinstance(cmd, dict) and cmd.get("op") == "dispatch":
+                        sh_idx = builder.data["bindings"][cmd["binding"]][0]
+                        if builder.data["shaders"][sh_idx].get("kernel") in embed_kernels:
+                            continue
+                    kept.append(cmd)
+                out.append({**batch, "commands": kept})
+            return out
+
+        builder.data["programHidden"] = _strip_embed(decode_program)
+        if "prefillTiles" in builder.data:
+            builder.data["prefillHiddenTiles"] = {
+                k: _strip_embed(v) for k, v in builder.data["prefillTiles"].items()
+            }
+        if "prefillFour" in builder.data:
+            builder.data["prefillHiddenFour"] = _strip_embed(builder.data["prefillFour"])
+        if "prefillSingle" in builder.data:
+            builder.data["prefillHiddenSingle"] = _strip_embed(builder.data["prefillSingle"])
 
     if verify_drafts > 0:
         if not (cfg.get("family") == "qwen35" and hidden in (1024, 2560, 4096, 5120)

@@ -510,10 +510,33 @@ static void submit_hidden_step(const void *data, uint32_t n, int emit) {
     J *tiles = field(image, "prefillHiddenTiles");
     J *single = field(image, "prefillHiddenSingle");
     J *four = field(image, "prefillHiddenFour");
-    check(tiles || single, "Stage 0 image missing prefillHidden* programs for multimodal input");
+    J *prog_hidden = field(image, "programHidden");
+    check(tiles || single || prog_hidden, "Stage 0 image missing prefillHidden*/programHidden for multimodal input");
     int non_final = (model_layers > 0 && last_layer < model_layers);
     uint32_t x_id = number(image, "x");
     const unsigned char *src = (const unsigned char *)data;
+
+    if (!tiles && !single && prog_hidden) {
+        char *staged = (non_final && n > 1) ? array(n, hidden_row_bytes) : NULL;
+        for (uint32_t i = 0; i < n; ++i) {
+            check(yg_write(gpu, buffer_id(x_id), 0, src + (size_t)i * hidden_row_bytes,
+                           hidden_row_bytes), "hidden step upload");
+            current_seq_len = 1;
+            execute(prog_hidden, NULL);
+            if (staged) {
+                void *row = readback(x_id, hidden_row_bytes);
+                memcpy(staged + (size_t)i * hidden_row_bytes, row, hidden_row_bytes);
+                free(row);
+            }
+            position += 1;
+        }
+        if (staged) {
+            check(yg_write(gpu, buffer_id(x_id), 0, staged, n * hidden_row_bytes),
+                  "stage serial multimodal hidden rows");
+            free(staged);
+        }
+        return;
+    }
 
     if ((head || non_final) && tiles) {
         const char *keys[] = {"512", "256", "128", "64", "32"};
