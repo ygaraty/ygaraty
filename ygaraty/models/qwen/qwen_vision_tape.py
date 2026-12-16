@@ -352,20 +352,26 @@ def compile_qwen_vision_stage(
             b = _gguf(a["bias"]) if a.get("bias") else "zero_bias"
             flags = 2 if a.get("bias") else 0
             k0 = _gemm_kernel(tensors[a["weight"]]["kind"])
+            tile0 = 32 if k0 == "vision_bf16_gemm" else 4
             builder.emit_dispatch(
                 k0,
                 [w0, "patches_in", b, "x"],
-                (_ceildiv(hidden, 4), max_patches, 1),
+                (_ceildiv(hidden, tile0), _ceildiv(max_patches, tile0), 1),
                 push=[max_patches, hidden, patch_feat, flags],
+                push_patches=[(0, "n_patches")],
+                grid_patches=[{"axis": 1, "var": "n_patches", "div": tile0}],
             )
             if a.get("weight_1"):
                 w1 = _gguf(a["weight_1"])
                 k1 = _gemm_kernel(tensors[a["weight_1"]]["kind"])
+                tile1 = 32 if k1 == "vision_bf16_gemm" else 4
                 builder.emit_dispatch(
                     k1,
                     [w1, "patches_in", "zero_bias", "x"],
-                    (_ceildiv(hidden, 4), max_patches, 1),
+                    (_ceildiv(hidden, tile1), _ceildiv(max_patches, tile1), 1),
                     push=[max_patches, hidden, patch_feat, 1],  # residual add into x
+                    push_patches=[(0, "n_patches")],
+                    grid_patches=[{"axis": 1, "var": "n_patches", "div": tile1}],
                 )
         elif op == "vision_add_pos_embd":
             wp = _gguf(a["weight"])
@@ -375,6 +381,8 @@ def compile_qwen_vision_stage(
                 ["x", wp],
                 (max_patches, 1, 1),
                 push=[side, side, a["merge_size"], a["base_side"], hidden, 0, 0, 0],
+                push_patches=[(0, "grid_h"), (1, "grid_w")],
+                grid_patches=[{"axis": 0, "var": "n_patches"}],
             )
         elif op == "vision_norm":
             wn = _gguf(a["weight"])
@@ -386,18 +394,22 @@ def compile_qwen_vision_stage(
                 ["x", wn, bn, dst],
                 (max_patches, 1, 1),
                 push=[max_patches, a["dim"], flags, _f32_bits(a["eps"])],
+                push_patches=[(0, "n_patches")],
+                grid_patches=[{"axis": 0, "var": "n_patches"}],
             )
         elif op == "vision_linear":
             wt = _gguf(a["weight"])
             bt = _gguf(a["bias"]) if a.get("bias") else "zero_bias"
             k = _gemm_kernel(tensors[a["weight"]]["kind"])
-            rows = max_merged if a.get("merged") else max_patches
+            is_merged = bool(a.get("merged"))
+            rows = max_merged if is_merged else max_patches
+            row_var = "n_merged" if is_merged else "n_patches"
             out_dim, in_dim = int(a["out_dim"]), int(a["in_dim"])
             flags = (1 if a.get("residual") else 0) | (2 if a.get("bias") else 0)
             role = a.get("role")
             if a.get("output"):
                 src_buf, dst_buf = "ffn_buf", "vision_out"
-            elif a.get("merged"):
+            elif is_merged:
                 src_buf, dst_buf = "x", "ffn_buf"
             elif role == "qkv":
                 src_buf, dst_buf = "h", "qkv"
@@ -407,11 +419,14 @@ def compile_qwen_vision_stage(
                 src_buf, dst_buf = "h", "ffn_buf"
             else:
                 src_buf, dst_buf = "ffn_buf", "x"
+            tile = 32 if k == "vision_bf16_gemm" else 4
             builder.emit_dispatch(
                 k,
                 [wt, src_buf, bt, dst_buf],
-                (_ceildiv(out_dim, 4), rows, 1),
+                (_ceildiv(out_dim, tile), _ceildiv(rows, tile), 1),
                 push=[rows, out_dim, in_dim, flags],
+                push_patches=[(0, row_var)],
+                grid_patches=[{"axis": 1, "var": row_var, "div": tile}],
             )
         elif op == "vision_2d_rope":
             side = int(round(math.sqrt(max_patches)))
@@ -423,23 +438,31 @@ def compile_qwen_vision_stage(
                     side, side, a["merge_size"], a["heads"], a["head_dim"],
                     _f32_bits(a["theta"]), 0, 0,
                 ],
+                push_patches=[(0, "grid_h"), (1, "grid_w")],
+                grid_patches=[{"axis": 1, "var": "n_patches"}],
             )
         elif op == "vision_bidir_attn":
             scale = 1.0 / math.sqrt(a["head_dim"])
             builder.emit_dispatch(
                 "vision_bidir_attn",
                 ["qkv", "h"],
-                (a["heads"], max_patches, 1),
+                (a["heads"], _ceildiv(max_patches, 4), 1),
                 push=[max_patches, a["heads"], a["head_dim"], _f32_bits(scale)],
+                push_patches=[(0, "n_patches")],
+                grid_patches=[{"axis": 1, "var": "n_patches", "div": 4}],
             )
         elif op == "vision_gelu":
-            rows = max_merged if a.get("merged") else max_patches
+            is_merged = bool(a.get("merged"))
+            rows = max_merged if is_merged else max_patches
             total = rows * int(a["dim"])
+            total_var = "total_merged" if is_merged else "total_ffn"
             builder.emit_dispatch(
                 "vision_gelu",
                 ["ffn_buf"],
                 (_ceildiv(total, 128), 1, 1),
                 push=[total, 0, 0, 0],
+                push_patches=[(0, total_var)],
+                grid_patches=[{"axis": 0, "var": total_var, "div": 128}],
             )
         else:
             raise ValueError(f"Unsupported vision ShapeTape op: {op!r}")

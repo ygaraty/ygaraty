@@ -726,6 +726,11 @@ def _run(args, quiet_json=False):
         os.environ["YGARATY_MODE"] = "vision"
     else:
         os.environ.pop("YGARATY_MODE", None)
+    vision_placement = getattr(args, "vision_placement", "auto")
+    if vision_placement and vision_placement != "auto":
+        os.environ["YGARATY_VISION_PLACEMENT"] = vision_placement
+    else:
+        os.environ.pop("YGARATY_VISION_PLACEMENT", None)
 
     metadata_repo = None
     if not (args.bundle or args.bundle_url) and args.checkpoint is None:

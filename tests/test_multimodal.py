@@ -540,13 +540,20 @@ class MultimodalSupportTests(unittest.TestCase):
         self.assertIn("vision_2d_rope", ops)
         self.assertIn("vision_bidir_attn", ops)
 
-        # If real mmproj-BF16.gguf is cached locally, verify full Metal StageImageV2 compile!
+        # If real mmproj-BF16.gguf is cached locally, verify full Metal StageImageV2 compile + live GPU parity!
         real_mmproj = Path("ygaraty-multimodal/runs/qwen3.5-0.8b-multimodal/mmproj-BF16.gguf")
         if real_mmproj.is_file():
             stage_img = compile_qwen_vision_stage(real_mmproj, target="metal", max_patches=256)
             self.assertEqual(stage_img["stageRole"], "vision")
             self.assertEqual(stage_img["projectionDim"], 1024)
             self.assertGreater(len(stage_img["programs"][0][0]["commands"]), 100)
+            # Verify dynamic pushPatches + gridPatches are present on vision ops
+            self.assertTrue(
+                any(
+                    isinstance(c, dict) and c.get("gridPatches")
+                    for c in stage_img["programs"][0][0]["commands"]
+                )
+            )
 
 
 if __name__ == "__main__":

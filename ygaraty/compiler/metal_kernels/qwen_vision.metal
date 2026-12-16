@@ -12,6 +12,7 @@ static inline float vision_group_sum(float v, uint tid, uint n, threadgroup floa
     float total = 0.0f;
     uint groups = (n + 31u) >> 5u;
     for (uint i = 0u; i < groups; ++i) total += sums[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     return total;
 }
 
@@ -57,6 +58,7 @@ kernel void vision_layernorm(device const float *x [[buffer(0)]],
 }
 
 // 2. General Linear Projection: out[n, m] = (flags&1 ? out[n, m] : 0) + (flags&2 ? bias[m] : 0) + dot(x[n], W[m])
+//    vision_bf16_gemm uses 32x32x32 simdgroup_float8x8 hardware matrix tiles (4 simdgroups = 128 threads).
 struct VisionGemmParams {
     uint rows, outDim, inDim, flags;
 };
@@ -67,22 +69,72 @@ kernel void vision_bf16_gemm(device const ushort *W [[buffer(0)]],
                              device float *out [[buffer(3)]],
                              constant VisionGemmParams &p [[buffer(4)]],
                              uint2 tg [[threadgroup_position_in_grid]],
-                             uint simd [[simdgroup_index_in_threadgroup]],
-                             uint lane [[thread_index_in_simdgroup]]) {
-    uint m = tg.x * 4u + simd;
-    uint r = tg.y;
-    if (m >= p.outDim || r >= p.rows) return;
-    device const ushort *wr = W + ulong(m) * p.inDim;
-    device const float *xr = x + ulong(r) * p.inDim;
-    float acc = 0.0f;
-    for (uint k = lane; k < p.inDim; k += 32u) {
-        acc += bf16_to_f32(wr[k]) * xr[k];
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint simd [[simdgroup_index_in_threadgroup]]) {
+    uint n0 = tg.x * 32u; // outDim tile start
+    uint m0 = tg.y * 32u; // rows (patch) tile start
+    if (n0 >= p.outDim || m0 >= p.rows) return;
+
+    threadgroup float As[32][32]; // [m_local][k_local]
+    threadgroup float Bs[32][32]; // [k_local][n_local]
+
+    uint sg_m = (simd >> 1u) * 16u;
+    uint sg_n = (simd & 1u) * 16u;
+
+    simdgroup_float8x8 C00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 C01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 C10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 C11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0u; k0 < p.inDim; k0 += 32u) {
+        // 128 threads load 32x32 = 1024 elements (8 elements per thread)
+        for (uint e = 0u; e < 8u; ++e) {
+            uint idx = tid + e * 128u;
+            uint r = idx >> 5u;
+            uint c = idx & 31u;
+            uint gr = m0 + r;
+            uint gk = k0 + c;
+            As[r][c] = (gr < p.rows && gk < p.inDim) ? x[ulong(gr) * p.inDim + gk] : 0.0f;
+
+            uint gn = n0 + r; // W is [outDim, inDim], store transposed into Bs[c][r]
+            Bs[c][r] = (gn < p.outDim && gk < p.inDim) ? bf16_to_f32(W[ulong(gn) * p.inDim + gk]) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_float8x8 A0, A1, B0, B1;
+            simdgroup_load(A0, &As[sg_m][kk], 32);
+            simdgroup_load(A1, &As[sg_m + 8u][kk], 32);
+            simdgroup_load(B0, &Bs[kk][sg_n], 32);
+            simdgroup_load(B1, &Bs[kk][sg_n + 8u], 32);
+            simdgroup_multiply_accumulate(C00, A0, B0, C00);
+            simdgroup_multiply_accumulate(C01, A0, B1, C01);
+            simdgroup_multiply_accumulate(C10, A1, B0, C10);
+            simdgroup_multiply_accumulate(C11, A1, B1, C11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    float sum = simd_sum(acc);
-    if (lane == 0u) {
-        if (p.flags & 2u) sum += bias[m];
-        ulong dst = ulong(r) * p.outDim + m;
-        out[dst] = (p.flags & 1u) ? (out[dst] + sum) : sum;
+
+    // Reuse As[32][32] to stage C tile, then apply bias / residual and store cleanly with bounds checks.
+    simdgroup_store(C00, &As[sg_m][sg_n], 32);
+    simdgroup_store(C01, &As[sg_m][sg_n + 8u], 32);
+    simdgroup_store(C10, &As[sg_m + 8u][sg_n], 32);
+    simdgroup_store(C11, &As[sg_m + 8u][sg_n + 8u], 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    bool add = (p.flags & 1u) != 0u;
+    bool use_bias = (p.flags & 2u) != 0u;
+    for (uint e = 0u; e < 8u; ++e) {
+        uint idx = tid + e * 128u;
+        uint r = idx >> 5u;
+        uint c = idx & 31u;
+        uint gr = m0 + r;
+        uint gn = n0 + c;
+        if (gr < p.rows && gn < p.outDim) {
+            float val = As[r][c] + (use_bias ? bias[gn] : 0.0f);
+            ulong dst = ulong(gr) * p.outDim + gn;
+            out[dst] = add ? (out[dst] + val) : val;
+        }
     }
 }
 
@@ -95,19 +147,32 @@ kernel void vision_f32_gemm(device const float *W [[buffer(0)]],
                             uint simd [[simdgroup_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
     uint m = tg.x * 4u + simd;
-    uint r = tg.y;
-    if (m >= p.outDim || r >= p.rows) return;
-    device const float *wr = W + ulong(m) * p.inDim;
-    device const float *xr = x + ulong(r) * p.inDim;
-    float acc = 0.0f;
-    for (uint k = lane; k < p.inDim; k += 32u) {
-        acc += wr[k] * xr[k];
+    uint r0 = tg.y * 4u;
+    if (m >= p.outDim || r0 >= p.rows) return;
+    uint nr = min(4u, p.rows - r0);
+    uint k4 = p.inDim >> 2u;
+    device const float4 *wr4 = reinterpret_cast<device const float4 *>(W + ulong(m) * p.inDim);
+    device const float4 *x0 = reinterpret_cast<device const float4 *>(x + ulong(r0) * p.inDim);
+    device const float4 *x1 = reinterpret_cast<device const float4 *>(x + ulong(min(r0 + 1u, p.rows - 1u)) * p.inDim);
+    device const float4 *x2 = reinterpret_cast<device const float4 *>(x + ulong(min(r0 + 2u, p.rows - 1u)) * p.inDim);
+    device const float4 *x3 = reinterpret_cast<device const float4 *>(x + ulong(min(r0 + 3u, p.rows - 1u)) * p.inDim);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint k = lane; k < k4; k += 32u) {
+        float4 wv = wr4[k];
+        a0 += dot(wv, x0[k]);
+        if (nr > 1u) a1 += dot(wv, x1[k]);
+        if (nr > 2u) a2 += dot(wv, x2[k]);
+        if (nr > 3u) a3 += dot(wv, x3[k]);
     }
-    float sum = simd_sum(acc);
+    float bval = (p.flags & 2u) ? bias[m] : 0.0f;
+    float s0 = simd_sum(a0), s1 = simd_sum(a1), s2 = simd_sum(a2), s3 = simd_sum(a3);
     if (lane == 0u) {
-        if (p.flags & 2u) sum += bias[m];
-        ulong dst = ulong(r) * p.outDim + m;
-        out[dst] = (p.flags & 1u) ? (out[dst] + sum) : sum;
+        bool add = (p.flags & 1u) != 0u;
+        ulong d0 = ulong(r0) * p.outDim + m;
+        out[d0] = add ? (out[d0] + s0 + bval) : (s0 + bval);
+        if (nr > 1u) { ulong d1 = d0 + p.outDim; out[d1] = add ? (out[d1] + s1 + bval) : (s1 + bval); }
+        if (nr > 2u) { ulong d2 = d0 + 2u * p.outDim; out[d2] = add ? (out[d2] + s2 + bval) : (s2 + bval); }
+        if (nr > 3u) { ulong d3 = d0 + 3u * p.outDim; out[d3] = add ? (out[d3] + s3 + bval) : (s3 + bval); }
     }
 }
 
@@ -191,7 +256,7 @@ kernel void vision_2d_rope(device float *qkv [[buffer(0)]],
     qkv[base + tid + half_d] = x1 * cs + x0 * sn;
 }
 
-// 5. Non-Causal Bidirectional Multi-Head Self-Attention over fused QKV [N, 3, heads, headDim]
+// 5. Non-Causal Bidirectional Multi-Head Self-Attention (4 query rows per SIMD group, reusing each K/V load 4x)
 struct VisionAttnParams {
     uint nPatches, heads, headDim;
     float scale;
@@ -203,42 +268,60 @@ kernel void vision_bidir_attn(device const float *qkv [[buffer(0)]],
                               uint2 tg [[threadgroup_position_in_grid]],
                               uint lane [[thread_index_in_simdgroup]]) {
     uint head = tg.x;
-    uint q_idx = tg.y;
-    if (head >= p.heads || q_idx >= p.nPatches) return;
+    uint q0 = tg.y * 4u;
+    if (head >= p.heads || q0 >= p.nPatches) return;
+    uint nq = min(4u, p.nPatches - q0);
     uint d = p.headDim;
-    ulong q_base = ((ulong(q_idx) * 3u) * p.heads + head) * d;
-    float q_local[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     uint n_elem = (d + 31u) >> 5u;
-    for (uint e = 0u; e < n_elem; ++e) {
-        uint idx = lane + e * 32u;
-        if (idx < d) q_local[e] = qkv[q_base + idx];
+
+    float ql[4][4];
+    float acc[4][4];
+    float high[4];
+    float den[4];
+    for (uint r = 0u; r < nq; ++r) {
+        ulong qb = ((ulong(q0 + r) * 3u) * p.heads + head) * d;
+        high[r] = 0.0f;
+        den[r] = 0.0f;
+        for (uint e = 0u; e < n_elem; ++e) {
+            uint idx = lane + e * 32u;
+            ql[r][e] = (idx < d) ? qkv[qb + idx] : 0.0f;
+            acc[r][e] = 0.0f;
+        }
     }
-    float high = -INFINITY, den = 0.0f;
     for (uint k_idx = 0u; k_idx < p.nPatches; ++k_idx) {
         ulong k_base = ((ulong(k_idx) * 3u + 1u) * p.heads + head) * d;
         ulong v_base = ((ulong(k_idx) * 3u + 2u) * p.heads + head) * d;
-        float dot_part = 0.0f;
+        float kv[4], vv[4];
         for (uint e = 0u; e < n_elem; ++e) {
             uint idx = lane + e * 32u;
-            if (idx < d) dot_part += q_local[e] * qkv[k_base + idx];
+            kv[e] = (idx < d) ? qkv[k_base + idx] : 0.0f;
+            vv[e] = (idx < d) ? qkv[v_base + idx] : 0.0f;
         }
-        float score = simd_sum(dot_part) * p.scale;
-        float next = max(high, score);
-        float prev = exp(high - next);
-        float w = exp(score - next);
-        for (uint e = 0u; e < n_elem; ++e) {
-            uint idx = lane + e * 32u;
-            if (idx < d) acc[e] = acc[e] * prev + w * qkv[v_base + idx];
+        for (uint r = 0u; r < nq; ++r) {
+            float dp = 0.0f;
+            for (uint e = 0u; e < n_elem; ++e) dp += ql[r][e] * kv[e];
+            float score = simd_sum(dp) * p.scale;
+            if (k_idx == 0u) {
+                high[r] = score;
+                den[r] = 1.0f;
+                for (uint e = 0u; e < n_elem; ++e) acc[r][e] = vv[e];
+            } else {
+                float next = max(high[r], score);
+                float prev = exp(high[r] - next);
+                float w = exp(score - next);
+                for (uint e = 0u; e < n_elem; ++e) acc[r][e] = acc[r][e] * prev + w * vv[e];
+                den[r] = den[r] * prev + w;
+                high[r] = next;
+            }
         }
-        den = den * prev + w;
-        high = next;
     }
-    ulong out_base = (ulong(q_idx) * p.heads + head) * d;
-    float inv_den = 1.0f / den;
-    for (uint e = 0u; e < n_elem; ++e) {
-        uint idx = lane + e * 32u;
-        if (idx < d) out[out_base + idx] = acc[e] * inv_den;
+    for (uint r = 0u; r < nq; ++r) {
+        ulong out_base = (ulong(q0 + r) * p.heads + head) * d;
+        float inv_den = 1.0f / den[r];
+        for (uint e = 0u; e < n_elem; ++e) {
+            uint idx = lane + e * 32u;
+            if (idx < d) out[out_base + idx] = acc[r][e] * inv_den;
+        }
     }
 }
 
@@ -252,6 +335,7 @@ kernel void vision_gelu(device float *x [[buffer(0)]],
                         uint gid [[thread_position_in_grid]]) {
     if (gid >= p.total) return;
     float v = x[gid];
-    float c = 0.7978845608f * (v + 0.044715f * v * v * v);
+    float vc = clamp(v, -10.0f, 10.0f);
+    float c = clamp(0.7978845608f * (vc + 0.044715f * vc * vc * vc), -15.0f, 15.0f);
     x[gid] = 0.5f * v * (1.0f + tanh(c));
 }

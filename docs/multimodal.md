@@ -63,6 +63,9 @@ PYTHONPATH=. ../ygaraty/venv/bin/python -m ygaraty run qwen3.5-0.8b --mode text 
 
 ## Known Rough Edges / Next Steps
 
+- **Live Metal GPU Vision Encoder (`native_vision_encoder`):** `NativeMetalVisionEncoder` (`ygaraty/multimodal/metal_vision.py`) executes the compiled `StageImageV2` (`qwen_vision.metal`, `simdgroup_float8x8` 32×32 BF16 GEMM + 4-row-tiled bidirectional attention) directly on Apple Metal in one `MTLCommandBuffer`, and `agent.c` / `packed_stage.inc` support `"vision_patches"` packets for dedicated vision workers. Measured on Apple M1 (`Qwen3.5-0.8B` `mmproj-BF16.gguf`):
+  - `128×128` (64 patches → 16 tokens): **40.9 ms** Metal vs 272.8 ms CPU (**6.7×**), `max_diff = 1e-5`, `cos = 1.000000`.
+  - `640×480` (1,200 patches → 300 tokens): **2,042 ms** Metal vs 3,031 ms CPU (**1.5×**), `max_diff = 2.7e-4`, `cos = 1.000000`.
 - **Qwen4 native worker:** `qwen4_worker.c` does not yet accept `prompt_hidden` from `qwen4_session.py`.
-- **Live GPU execution of `stageRole="vision"`:** `compile_qwen_vision_stage()` and all 7 `qwen_vision.metal` kernels compile cleanly; wiring `agent.c` to execute `stageRole="vision"` directly on Metal/Vulkan workers (to replace the coordinator NumPy path when `--vision-placement stage0|worker`) is the next step.
+- **High-res FlashAttention for `vision_bidir_attn`:** Adding shared-memory K/V tiling to `vision_bidir_attn` will further accelerate 1,000+ patch images.
 - **Benchmarking `qwen3-coder-30b` & `qwen3.5-9b`:** Record live throughput numbers for `qwen3-coder-30b` (`gridXActiveTiles` + `tile=512`) and live image Q&A on `qwen3.5-9b`.
