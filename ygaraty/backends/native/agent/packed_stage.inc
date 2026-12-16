@@ -503,7 +503,29 @@ static void submit_step(const uint32_t *ids, uint32_t n, int emit) {
         run_speculative_if_present();
     position += n;
 }
-static void submit_hidden_step(const void *data, uint32_t n, int emit) {
+static void upload_mrope_chunk(const uint32_t *mrope_all, size_t total_n, size_t offset, uint32_t rows) {
+    J *mrope_field = field(image, "mropePos");
+    if (!mrope_field) return;
+    uint32_t mrope_id = buffer_id(num(mrope_field));
+    uint32_t *tmp = array((size_t)3 * rows, sizeof(uint32_t));
+    if (mrope_all && offset + rows <= total_n) {
+        memcpy(tmp, mrope_all + offset, rows * sizeof(uint32_t));
+        memcpy(tmp + rows, mrope_all + total_n + offset, rows * sizeof(uint32_t));
+        memcpy(tmp + 2 * rows, mrope_all + 2 * total_n + offset, rows * sizeof(uint32_t));
+    } else {
+        for (uint32_t r = 0; r < rows; ++r) {
+            uint32_t p = position + r;
+            tmp[r] = p;
+            tmp[rows + r] = p;
+            tmp[2 * rows + r] = p;
+        }
+    }
+    check(yg_write(gpu, mrope_id, 0, tmp, 3 * rows * sizeof(uint32_t)), "mrope_pos upload");
+    free(tmp);
+}
+
+static void submit_hidden_step(const void *data, uint32_t n, int emit,
+                               const uint32_t *mrope_all, size_t total_n, size_t base_offset) {
     uint32_t capacity = number(image, "capacity");
     check(data && n && position <= capacity && n <= capacity - position, "hidden prefill context limit");
     J *head = field(image, "prefillHead");
@@ -521,6 +543,7 @@ static void submit_hidden_step(const void *data, uint32_t n, int emit) {
         for (uint32_t i = 0; i < n; ++i) {
             check(yg_write(gpu, buffer_id(x_id), 0, src + (size_t)i * hidden_row_bytes,
                            hidden_row_bytes), "hidden step upload");
+            upload_mrope_chunk(mrope_all, total_n, base_offset + i, 1);
             current_seq_len = 1;
             execute(prog_hidden, NULL);
             if (staged) {
@@ -570,6 +593,7 @@ static void submit_hidden_step(const void *data, uint32_t n, int emit) {
                 staged = array(n, hidden_row_bytes);
             check(yg_write(gpu, buffer_id(x_id), 0, src + (size_t)i * hidden_row_bytes,
                            rows * hidden_row_bytes), "hidden prefill upload");
+            upload_mrope_chunk(mrope_all, total_n, base_offset + i, rows);
             current_seq_len = rows;
             execute(program, NULL);
             if (head && emit && i + rows == n)
@@ -608,6 +632,7 @@ static void submit_hidden_step(const void *data, uint32_t n, int emit) {
         check(program != NULL, "missing hidden prefill program");
         check(yg_write(gpu, buffer_id(x_id), 0, src + (size_t)i * hidden_row_bytes,
                        rows * hidden_row_bytes), "hidden prefill upload");
+        upload_mrope_chunk(mrope_all, total_n, base_offset + i, rows);
         current_seq_len = rows;
         execute(program, NULL);
         if (head && emit && i + rows == n)

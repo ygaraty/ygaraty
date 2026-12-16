@@ -761,7 +761,7 @@ static void serve(void) {
             if (!inbox_pop(&r, &from_peer, 250))
                 continue;
         } else {
-            size_t row_cap = hidden_row_bytes > sizeof(uint32_t) ? hidden_row_bytes : sizeof(uint32_t);
+            size_t row_cap = (hidden_row_bytes > sizeof(uint32_t) ? hidden_row_bytes : sizeof(uint32_t)) + 3 * sizeof(uint32_t);
             size_t limit = first_layer ? chunk_limit() * hidden_row_bytes
                                        : (size_t)number(image, "capacity") * row_cap;
             r = request(path, NULL, 0, limit);
@@ -866,8 +866,20 @@ static void serve(void) {
                 report_token(token, turn, 0);
         } else if (!strcmp(r.kind, "prompt_hidden")) {
 #if defined(YGARATY_PACKED_METAL) || defined(YGARATY_VULKAN)
-            check(!first_layer && r.n > 0 && hidden_row_bytes > 0 && r.n % hidden_row_bytes == 0,
-                  "invalid prompt_hidden bytes");
+            check(!first_layer && r.n > 0 && hidden_row_bytes > 0, "invalid prompt_hidden bytes");
+            int has_mrope = field(r.meta, "mrope") && json_object_get_boolean(field(r.meta, "mrope"));
+            size_t n = 0;
+            const uint32_t *mrope_all = NULL;
+            const unsigned char *hdata = (const unsigned char *)r.data;
+            if (has_mrope) {
+                n = number(r.meta, "tokens");
+                check(n > 0 && r.n == n * hidden_row_bytes + 3 * n * sizeof(uint32_t),
+                      "invalid prompt_hidden+mrope bytes");
+                mrope_all = (const uint32_t *)(hdata + n * hidden_row_bytes);
+            } else {
+                check(r.n % hidden_row_bytes == 0, "invalid prompt_hidden bytes");
+                n = r.n / hidden_row_bytes;
+            }
             if (pending_m > 0) {
                 commit_verify_state(pending_got, pending_m);
                 draft_commit_state(pending_got);
@@ -890,12 +902,10 @@ static void serve(void) {
             uint32_t token = 0, max = (uint32_t)chunk_limit();
             if (last_layer == model_layers && field(image, "prefillHiddenSingle") && max < prefill_max_tile())
                 max = prefill_max_tile();
-            size_t n = r.n / hidden_row_bytes;
-            const unsigned char *hdata = (const unsigned char *)r.data;
             for (size_t i = 0; i < n; i += max) {
                 uint32_t k = n - i < max ? (uint32_t)(n - i) : max;
                 if (stopping) break;
-                submit_hidden_step(hdata + i * hidden_row_bytes, k, i + k == n);
+                submit_hidden_step(hdata + i * hidden_row_bytes, k, i + k == n, mrope_all, n, i);
                 prefill_heartbeat(turn, i + k);
                 if (last_layer < model_layers)
                     forward_hidden_ex(k, i + k == n, turn, i + k < n);

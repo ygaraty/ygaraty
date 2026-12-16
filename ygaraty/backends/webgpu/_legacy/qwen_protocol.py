@@ -466,7 +466,7 @@ def mailbox_bytes(stage):
         plan = manifest.get("plan") or {}
         width = (manifest.get("config") or {}).get("hidden", 0) * max(1, plan.get("input_vectors") or 1)
         call = fixture.get("max_tokens", 64) * width * (4 if fixture.get("wire") == "f32" else 2)
-        prompt_hidden_cap = fixture.get("max_positions", 4096) * width * 4
+        prompt_hidden_cap = fixture.get("max_positions", 4096) * (width * 4 + 12)
     except (AttributeError, KeyError, TypeError):
         call = 0
         prompt_hidden_cap = 0
@@ -1379,6 +1379,7 @@ class SessionProtocol:
         *,
         prompt_tokens=None,
         prompt_hidden=None,
+        mrope_positions=None,
         max_tokens=None,
         direct_lease=None,
         conversation_id=None,
@@ -1495,11 +1496,14 @@ class SessionProtocol:
                 # `limit` and `turn`: in a direct session the first stage stops the turn itself, by this rule
                 if prompt_hidden is not None:
                     hidden_arr = np.ascontiguousarray(prompt_hidden, dtype=np.float32)
-                    prompt_packet = (
-                        "prompt_hidden",
-                        dict(limit=limit, turn=self.turn_id, tokens=int(hidden_arr.shape[0])),
-                        hidden_arr.tobytes(),
-                    )
+                    payload_bytes = hidden_arr.tobytes()
+                    meta_h = dict(limit=limit, turn=self.turn_id, tokens=int(hidden_arr.shape[0]))
+                    if mrope_positions is not None:
+                        mrope_arr = np.ascontiguousarray(mrope_positions, dtype=np.uint32)
+                        if mrope_arr.shape == (3, int(hidden_arr.shape[0])):
+                            payload_bytes += mrope_arr.tobytes()
+                            meta_h["mrope"] = True
+                    prompt_packet = ("prompt_hidden", meta_h, payload_bytes)
                 else:
                     prompt_packet = (
                         "prompt",

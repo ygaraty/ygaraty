@@ -108,6 +108,7 @@ class Conversations:
         *,
         prompt_tokens=None,
         prompt_hidden=None,
+        mrope_positions=None,
         max_tokens=None,
         direct_lease=None,
         conversation_id=None,
@@ -226,11 +227,14 @@ class Conversations:
             start, clock = time.time(), time.monotonic()
             if prompt_hidden is not None:
                 hidden_arr = np.ascontiguousarray(prompt_hidden, dtype=np.float32)
-                packet = (
-                    "prompt_hidden",
-                    dict(packet_meta, tokens=int(hidden_arr.shape[0])),
-                    hidden_arr.tobytes(),
-                )
+                payload_bytes = hidden_arr.tobytes()
+                meta_h = dict(packet_meta, tokens=int(hidden_arr.shape[0]))
+                if mrope_positions is not None:
+                    mrope_arr = np.ascontiguousarray(mrope_positions, dtype=np.uint32)
+                    if mrope_arr.shape == (3, int(hidden_arr.shape[0])):
+                        payload_bytes += mrope_arr.tobytes()
+                        meta_h["mrope"] = True
+                packet = ("prompt_hidden", meta_h, payload_bytes)
             else:
                 packet = (
                     "prompt",

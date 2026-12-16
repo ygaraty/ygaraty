@@ -252,13 +252,20 @@ class MultimodalSupportTests(unittest.TestCase):
         self.assertIn("prefillTiles", ir)
         self.assertIn("prefillHiddenTiles", ir)
         self.assertIn("prefillHiddenSingle", ir)
-        # prefillHiddenTiles / prefillHiddenSingle must not contain embed_q4k/embed_q6k
-        for prog in (*ir["prefillHiddenTiles"].values(), ir["prefillHiddenSingle"]):
+        self.assertIn("programHidden", ir)
+        self.assertIn("mropePos", ir)
+        # prefillHiddenTiles / prefillHiddenSingle / programHidden must not contain embed_q4k/embed_q6k
+        # and must rewrite q35_qk/q35_qk_batch to q35_qk_mrope_batch.
+        saw_mrope = False
+        for prog in (*ir["prefillHiddenTiles"].values(), ir["prefillHiddenSingle"], ir["programHidden"]):
             for batch in prog:
                 for cmd in batch["commands"]:
                     if isinstance(cmd, dict) and cmd.get("op") == "dispatch":
                         sh = ir["shaders"][ir["bindings"][cmd["binding"]][0]]["kernel"]
-                        self.assertNotIn(sh, ("embed_q4k", "embed_q6k"))
+                        self.assertNotIn(sh, ("embed_q4k", "embed_q6k", "q35_qk", "q35_qk_batch"))
+                        if sh == "q35_qk_mrope_batch":
+                            saw_mrope = True
+        self.assertTrue(saw_mrope)
 
         # Decode attention_tile must carry gridXActiveTiles=128
         decode_cmds = ir["programs"][0][0]["commands"]

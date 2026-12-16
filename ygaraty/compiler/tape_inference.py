@@ -694,10 +694,31 @@ def lower_tape_to_stage_ir(
 
     # Multimodal Stage-0 hidden-state prefill injection: clone the prefill
     # program(s) (and single-token decode program) with the leading token-embedding
-    # dispatch stripped so callers can write pre-merged [T, hidden] vision+text
-    # embeddings directly into `x`.
+    # dispatch stripped and Q/K RoPE switched to 3D MRoPE (`q35_qk_mrope_batch`)
+    # so callers can write pre-merged [T, hidden] embeddings + (t, h, w) positions.
     if first == 0 and cfg.get("family") == "qwen35":
         embed_kernels = {"embed_q4k", "embed_q6k"}
+        mrope_buf_id = builder.buffer("mrope_pos", max(512, ctx) * 3 * 4)
+        builder.data["mropePos"] = mrope_buf_id
+        rotary = int(cfg.get("rotary", 64))
+        half_rot = rotary // 2
+        if half_rot == 32:
+            sec_t, sec_h, sec_w = 11, 11, 10
+        else:
+            sec_t = half_rot // 3
+            sec_h = half_rot // 3
+            sec_w = half_rot - sec_t - sec_h
+        mrope_shader_id = builder.register_shader("q35_qk_mrope_batch")
+        mrope_binding_cache: dict[tuple[int, ...], int] = {}
+
+        def _mrope_binding(orig_binding_id: int) -> int:
+            _, entries = builder.data["bindings"][orig_binding_id]
+            new_entries = list(entries) + [mrope_buf_id, 0, builder.data["buffers"][mrope_buf_id]["size"]]
+            key = tuple(new_entries)
+            if key not in mrope_binding_cache:
+                mrope_binding_cache[key] = len(builder.data["bindings"])
+                builder.data["bindings"].append([mrope_shader_id, new_entries])
+            return mrope_binding_cache[key]
 
         def _strip_embed(program_batches):
             out = []
@@ -706,7 +727,26 @@ def lower_tape_to_stage_ir(
                 for cmd in batch["commands"]:
                     if isinstance(cmd, dict) and cmd.get("op") == "dispatch":
                         sh_idx = builder.data["bindings"][cmd["binding"]][0]
-                        if builder.data["shaders"][sh_idx].get("kernel") in embed_kernels:
+                        kname = builder.data["shaders"][sh_idx].get("kernel")
+                        if kname in embed_kernels:
+                            continue
+                        if kname == "q35_qk":
+                            p = list(cmd["push"])
+                            new_push = [p[0], p[1], p[2], p[3], p[4], p[5], p[6], 0, 1, sec_t, sec_h, sec_w]
+                            kept.append({
+                                **cmd,
+                                "binding": _mrope_binding(cmd["binding"]),
+                                "push": new_push,
+                            })
+                            continue
+                        if kname == "q35_qk_batch":
+                            p = list(cmd["push"])
+                            p[9], p[10], p[11] = sec_t, sec_h, sec_w
+                            kept.append({
+                                **cmd,
+                                "binding": _mrope_binding(cmd["binding"]),
+                                "push": p,
+                            })
                             continue
                     kept.append(cmd)
                 out.append({**batch, "commands": kept})

@@ -61,7 +61,6 @@ YGARATY_MMPROJ=/path/to/mmproj-BF16.gguf \
 
 ## Known Rough Edges / Next Steps
 
-- **3D MRoPE runtime upload:** `q35_qk_mrope_batch` is implemented and registered in `kernel_registry.py`, and `compute_mrope_positions()` computes exact `(t, h, w)` arrays, but `prefillHidden*` still runs 1D `q35_qk_batch` until `agent.c` / `packed_stage.inc` uploads the `mrope_pos` buffer.
-- **Auto-downloading `mmproj`:** `models.toml` records `hf.mmproj = "mmproj-BF16.gguf"`, but `ygaraty run` does not yet automatically fetch the `mmproj` file from Hugging Face (place it beside the model or pass `YGARATY_MMPROJ`).
 - **Qwen4 native worker:** `qwen4_worker.c` does not yet accept `prompt_hidden` from `qwen4_session.py`.
-- **Host Metal/Vulkan compile & benchmark:** Rebuild the native agent on host macOS/Linux to compile the updated `.metal` shaders and measure live `qwen3-coder-30b` and `qwen3.5` throughput.
+- **Live GPU execution of `stageRole="vision"`:** `compile_qwen_vision_stage()` and all 7 `qwen_vision.metal` kernels compile cleanly; wiring `agent.c` to execute `stageRole="vision"` directly on Metal/Vulkan workers (to replace the coordinator NumPy path when `--vision-placement stage0|worker`) is the next step.
+- **Benchmarking `qwen3-coder-30b` & `qwen3.5-9b`:** Record live throughput numbers for `qwen3-coder-30b` (`gridXActiveTiles` + `tile=512`) and live image Q&A on `qwen3.5-9b`.

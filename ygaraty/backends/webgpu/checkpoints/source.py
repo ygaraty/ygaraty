@@ -656,6 +656,37 @@ def resolve_hf_repo(
     return discover_local_gguf(dest_root, quant=quant)
 
 
+def ensure_mmproj_gguf(
+    repo: str,
+    filename: str,
+    *,
+    revision: str = "main",
+    dest_dir: Path | None = None,
+    cache_root: Path | None = None,
+    opener=None,
+    quiet: bool = False,
+) -> Path | None:
+    """Reuse a cached `mmproj` sidecar or download it from Hugging Face next to the model."""
+    search_dirs: list[Path] = []
+    if dest_dir is not None:
+        search_dirs.append(Path(dest_dir))
+    search_dirs.extend(standard_hf_hub_dirs(repo))
+    search_dirs.append((cache_root or hf_cache_root()) / repo.replace("/", "--"))
+    for folder in search_dirs:
+        found = find_mmproj_gguf(folder, preferred=filename)
+        if found is not None:
+            return found
+    target_dir = Path(dest_dir) if dest_dir is not None else ((cache_root or hf_cache_root()) / repo.replace("/", "--"))
+    target = target_dir / filename
+    try:
+        stage("Vision", f"Downloading {filename}", quiet=quiet)
+        _download_hf_file(repo, filename, target, revision=revision, opener=opener, quiet=quiet)
+        return target if target.is_file() else None
+    except Exception:
+        # Never block text-only or offline runs if the optional vision sidecar is unavailable.
+        return None
+
+
 def resolve_model_source(
     ref: str,
     quant: str | None = None,
@@ -688,7 +719,7 @@ def resolve_model_source(
     reg = model_registry.load()
     rec = reg.models.get(parsed.target) or reg.models.get(parsed.target.lower())
     if rec and rec.hf is not None:
-        return resolve_hf_repo(
+        layout = resolve_hf_repo(
             rec.hf.repo,
             quant=parsed.quant or rec.hf.quant,
             revision=rec.hf.revision,
@@ -697,6 +728,17 @@ def resolve_model_source(
             opener=opener,
             quiet=quiet,
         )
+        if rec.hf.mmproj:
+            ensure_mmproj_gguf(
+                rec.hf.repo,
+                rec.hf.mmproj,
+                revision=rec.hf.revision,
+                dest_dir=layout.root,
+                cache_root=cache_root,
+                opener=opener,
+                quiet=quiet,
+            )
+        return layout
     return None
 
 

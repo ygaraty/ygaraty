@@ -16,12 +16,12 @@ from .preparation import prepare_session
 from .session import WebGPUSession
 
 
-def _attach_multimodal(engine, bundle_path, metadata):
+def _attach_multimodal(engine, bundle_path, metadata, *, model_id: str | None = None):
     """Attach optional mmproj auto-discovery, lazy vision encoder, and Stage-0 token embed lookup."""
     import os
     import threading
     import numpy as np
-    from .checkpoints.source import find_mmproj_gguf
+    from .checkpoints.source import find_mmproj_gguf, hf_cache_root, standard_hf_hub_dirs
     from .checkpoints.gguf_remote import GGML_TYPES
     from ygaraty.multimodal.mmproj import dequantize_rows, load_mmproj
     from ygaraty.multimodal.qwen_vision import QwenVisionEncoder
@@ -31,7 +31,26 @@ def _attach_multimodal(engine, bundle_path, metadata):
     if mmproj is not None and not mmproj.is_file():
         mmproj = None
     if mmproj is None:
-        mmproj = find_mmproj_gguf(bundle_path)
+        search_paths = [Path(bundle_path), Path(bundle_path).parent.parent]
+        for entry in (getattr(engine, "files", None) or {}).values():
+            p = Path(entry[0]) if isinstance(entry, tuple) else Path(entry)
+            if p.suffix.lower() == ".gguf":
+                search_paths.append(p)
+                break
+        if model_id:
+            try:
+                from . import model_registry
+
+                rec = model_registry.load().models.get(model_id)
+                if rec and rec.hf and rec.hf.mmproj:
+                    search_paths.extend(standard_hf_hub_dirs(rec.hf.repo))
+                    search_paths.append(hf_cache_root() / rec.hf.repo.replace("/", "--"))
+            except Exception:
+                pass
+        for cand in search_paths:
+            mmproj = find_mmproj_gguf(cand)
+            if mmproj is not None:
+                break
     engine.mmproj_path = mmproj
     engine.vision_encoder = None
     enc_lock = threading.Lock()
@@ -107,7 +126,7 @@ def _attach_multimodal(engine, bundle_path, metadata):
         engine.embed_tokens = embed_tokens
 
 
-def load_engine(path, output, config, metadata, *, turn=None):
+def load_engine(path, output, config, metadata, *, turn=None, model_id=None):
     from ._legacy.prepared import PreparedSession
 
     # __new__ lets failed initialization unwind handles acquired before errors.
@@ -131,7 +150,7 @@ def load_engine(path, output, config, metadata, *, turn=None):
         # Chat/API ingress stays on HTTP; only contributor links use WebRTC.
         for stage in engine.stages:
             stage["fixture"]["chat_direct"] = False
-        _attach_multimodal(engine, path, metadata)
+        _attach_multimodal(engine, path, metadata, model_id=model_id)
     except BaseException:
         log = getattr(engine, "log", None)
         if log is not None:
@@ -176,6 +195,9 @@ class WebGPUFactory:
         metadata = json_object(raw)
         remote_base(metadata)  # local, or public HTTPS weight pieces
         # Retain the worker until initialization completes, even on cancel.
+        extra_kwargs = {"turn": self.turn} if config.route != Route.RELAY else {}
+        if self._loader is load_engine:
+            extra_kwargs["model_id"] = spec.model.model_id
         loading = asyncio.create_task(
             asyncio.to_thread(
                 self._loader,
@@ -183,7 +205,7 @@ class WebGPUFactory:
                 self.output,
                 config,
                 metadata,
-                **({"turn": self.turn} if config.route != Route.RELAY else {}),
+                **extra_kwargs,
             )
         )
         try:
