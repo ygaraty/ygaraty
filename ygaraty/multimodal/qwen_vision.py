@@ -97,24 +97,62 @@ class QwenVisionEncoder:
         if n_patches != grid_t * grid_h * grid_w:
             raise ValueError(f"Patch count {n_patches} does not match grid {grid_thw}")
 
-        # 1. Patch embedding (Conv3D/Conv2D flattened into linear projection)
-        pe_w = self.mmproj.get("v.patch_embd.weight")
-        pe_w_2d = pe_w.reshape(cfg.hidden_size, -1)
+        # 1. Patch embedding (Conv3D split into v.patch_embd.weight + v.patch_embd.weight.1 in llama.cpp GGUF,
+        #    or single flattened Conv3D/Conv2D weight).
+        pe_w0 = self.mmproj.get("v.patch_embd.weight")
+        pe_w1 = self.mmproj.get("v.patch_embd.weight.1", required=False)
         pe_b = self.mmproj.get("v.patch_embd.bias", required=False)
-        if patches.shape[1] != pe_w_2d.shape[1]:
-            # Support 2D-only patch embedding (temporal_patch_size=1) seamlessly.
-            if patches.shape[1] == 2 * pe_w_2d.shape[1]:
-                patches = patches[:, : pe_w_2d.shape[1]]
-            else:
-                raise ValueError(
-                    f"Patch feature width {patches.shape[1]} != weight input {pe_w_2d.shape[1]}"
-                )
-        x = _linear(patches, pe_w_2d, pe_b)  # (N, hidden)
+        if pe_w1 is not None:
+            # GGUF splits temporal_patch_size=2 into two (hidden, C, P, P) tensors.
+            # patches layout is (N, C, T, P, P) -> split along T and sum both frames.
+            c = 3
+            t = cfg.temporal_patch_size
+            p_sz = cfg.patch_size
+            p5 = patches.reshape(n_patches, c, t, p_sz, p_sz)
+            f0 = p5[:, :, 0, :, :].reshape(n_patches, -1)
+            f1 = p5[:, :, 1, :, :].reshape(n_patches, -1) if t > 1 else f0
+            w0 = pe_w0.reshape(cfg.hidden_size, -1)
+            w1 = pe_w1.reshape(cfg.hidden_size, -1)
+            x = _linear(f0, w0, pe_b) + _linear(f1, w1, None)
+        else:
+            pe_w_2d = pe_w0.reshape(cfg.hidden_size, -1)
+            if patches.shape[1] != pe_w_2d.shape[1]:
+                if patches.shape[1] == 2 * pe_w_2d.shape[1]:
+                    patches = patches[:, : pe_w_2d.shape[1]]
+                else:
+                    raise ValueError(
+                        f"Patch feature width {patches.shape[1]} != weight input {pe_w_2d.shape[1]}"
+                    )
+            x = _linear(patches, pe_w_2d, pe_b)  # (N, hidden)
 
-        # Optional additive learned position embedding (some Qwen3-VL / ViT variants)
+        # Optional 2D bilinearly interpolated learned position embedding (Qwen3-VL / Qwen3.5)
         pos_emb = self.mmproj.get("v.position_embd.weight", required=False)
-        if pos_emb is not None and pos_emb.shape[0] >= n_patches:
-            x = x + pos_emb[:n_patches]
+        if pos_emb is not None:
+            base_side = int(round(math.sqrt(pos_emb.shape[0])))
+            if base_side * base_side == pos_emb.shape[0]:
+                grid_emb = pos_emb.reshape(base_side, base_side, cfg.hidden_size)
+                ys = np.linspace(0.0, base_side - 1.0, grid_h, dtype=np.float32)
+                xs = np.linspace(0.0, base_side - 1.0, grid_w, dtype=np.float32)
+                y0 = np.floor(ys).astype(np.int32)
+                x0 = np.floor(xs).astype(np.int32)
+                y1 = np.minimum(y0 + 1, base_side - 1)
+                x1 = np.minimum(x0 + 1, base_side - 1)
+                wy = (ys - y0)[:, None, None]
+                wx = (xs - x0)[None, :, None]
+                top = grid_emb[y0][:, x0] * (1.0 - wx) + grid_emb[y0][:, x1] * wx
+                bot = grid_emb[y1][:, x0] * (1.0 - wx) + grid_emb[y1][:, x1] * wx
+                interp = top * (1.0 - wy) + bot * wy  # (grid_h, grid_w, hidden)
+                m = cfg.spatial_merge_size
+                interp = (
+                    interp.reshape(grid_h // m, m, grid_w // m, m, cfg.hidden_size)
+                    .transpose(0, 2, 1, 3, 4)
+                    .reshape(grid_h * grid_w, cfg.hidden_size)
+                )
+                if grid_t > 1:
+                    interp = np.tile(interp, (grid_t, 1))
+                x = x + interp
+            elif pos_emb.shape[0] >= n_patches:
+                x = x + pos_emb[:n_patches]
 
         head_dim = cfg.hidden_size // cfg.num_heads
         cos, sin = _build_vision_2d_rope(

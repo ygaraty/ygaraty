@@ -84,9 +84,10 @@ def dequantize_rows(
 
 
 def _meta(header: Any, *keys: str, default: Any = None) -> Any:
+    meta = getattr(header, "metadata", None) or getattr(header, "meta", {})
     for key in keys:
-        if key in header.meta:
-            return header.meta[key]
+        if key in meta:
+            return meta[key]
     return default
 
 
