@@ -52,9 +52,11 @@ cd /Users/felipecruz/Projects/ygaraty/ygaraty-multimodal
 PYTHONPATH=. ../ygaraty/venv/bin/python -m unittest tests/test_multimodal.py tests/test_public_api.py -v
 PYTHONPATH=. ../ygaraty/venv/bin/python -m unittest discover -s tests/contracts -q
 
-# Live web chat with vision on Qwen3.5-0.8B
-YGARATY_MMPROJ=/path/to/mmproj-BF16.gguf \
-  PYTHONPATH=. ../ygaraty/venv/bin/python -m ygaraty run qwen3.5-0.8b --open-chat
+# Live web chat with vision on Qwen3.5-0.8B (auto-downloads mmproj-BF16.gguf)
+PYTHONPATH=. ../ygaraty/venv/bin/python -m ygaraty run qwen3.5-0.8b --mode vision --open-chat
+
+# Text-only mode (skips downloading/loading mmproj)
+PYTHONPATH=. ../ygaraty/venv/bin/python -m ygaraty run qwen3.5-0.8b --mode text --open-chat
 ```
 
 ---

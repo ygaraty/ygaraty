@@ -26,6 +26,15 @@ def _attach_multimodal(engine, bundle_path, metadata, *, model_id: str | None = 
     from ygaraty.multimodal.mmproj import dequantize_rows, load_mmproj
     from ygaraty.multimodal.qwen_vision import QwenVisionEncoder
 
+    mode = os.environ.get("YGARATY_MODE", "auto").strip().lower()
+    if mode == "text":
+        engine.mmproj_path = None
+        engine.vision_encoder = None
+        engine.vision_disabled = True
+        engine.get_vision_encoder = lambda: None
+        return
+
+    engine.vision_disabled = False
     env_mmproj = os.environ.get("YGARATY_MMPROJ")
     mmproj = Path(env_mmproj).expanduser().resolve() if env_mmproj else None
     if mmproj is not None and not mmproj.is_file():

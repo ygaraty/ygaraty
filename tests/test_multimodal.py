@@ -467,12 +467,15 @@ class MultimodalSupportTests(unittest.TestCase):
         p4 = plan_vision_placement(200 * MIB, [m5], preference="coordinator")
         self.assertEqual(p4.placement, "coordinator")
 
-        # CLI flag parsing
+        # CLI flag parsing (--vision-placement and --mode)
         root = argparse.ArgumentParser()
         sub = root.add_subparsers(dest="cmd")
         add_run_parser(sub)
-        ns = root.parse_args(["run", "qwen3.5-0.8b", "--vision-placement", "worker"])
+        ns = root.parse_args(["run", "qwen3.5-0.8b", "--vision-placement", "worker", "--mode", "vision"])
         self.assertEqual(ns.vision_placement, "worker")
+        self.assertEqual(ns.mode, "vision")
+        ns_text = root.parse_args(["run", "qwen3.5-0.8b", "--mode", "text"])
+        self.assertEqual(ns_text.mode, "text")
 
     def test_qwen_vision_tape_and_stage_image_compiler(self):
         from ygaraty.models.qwen import build_qwen_vision_tape, compile_qwen_vision_stage

@@ -694,6 +694,7 @@ def resolve_model_source(
     opener=None,
     quiet: bool = False,
     workspace: Path | None = None,
+    include_mmproj: bool = True,
 ) -> LocalModelLayout | None:
     """Resolve a local file, local folder, HF repo, or HF-backed registry model.
 
@@ -728,7 +729,7 @@ def resolve_model_source(
             opener=opener,
             quiet=quiet,
         )
-        if rec.hf.mmproj:
+        if include_mmproj and rec.hf.mmproj:
             ensure_mmproj_gguf(
                 rec.hf.repo,
                 rec.hf.mmproj,

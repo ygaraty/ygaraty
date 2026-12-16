@@ -62,6 +62,8 @@ class WebGPUSession:
 
     @property
     def modalities(self) -> tuple[str, ...]:
+        if getattr(self.engine, "vision_disabled", False):
+            return ("text",)
         if getattr(self.engine, "vision_encoder", None) is not None or getattr(
             self.engine, "mmproj_path", None
         ) is not None:
