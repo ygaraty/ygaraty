@@ -64,10 +64,14 @@ def _attach_multimodal(engine, bundle_path, metadata):
             kind = str(part["kind"])
             blk, bsz = block_by_kind[kind]
             row_bytes = (cols // blk) * bsz
-            fpath = files_map.get(part["file"])
-            if fpath is None:
-                fpath = Path(bundle_path).parent / part["file"]
-            chunk_specs.append((cursor, cursor + rows, kind, cols, row_bytes, Path(fpath)))
+            entry = files_map.get(part["file"])
+            if isinstance(entry, tuple):
+                fpath, base_offset = Path(entry[0]), int(entry[1])
+            elif entry is not None:
+                fpath, base_offset = Path(entry), 0
+            else:
+                fpath, base_offset = Path(bundle_path).parent / part["file"], 0
+            chunk_specs.append((cursor, cursor + rows, kind, cols, row_bytes, fpath, base_offset))
             cursor += rows
 
         def embed_tokens(token_ids):
@@ -86,11 +90,11 @@ def _attach_multimodal(engine, bundle_path, metadata):
                 else:
                     raise ValueError(f"Token ID {tid_i} out of embedding table range")
             for c_idx, pairs in by_chunk.items():
-                _, _, kind, cols, row_bytes, fpath = chunk_specs[c_idx]
+                _, _, kind, cols, row_bytes, fpath, base_offset = chunk_specs[c_idx]
                 buf = bytearray(len(pairs) * row_bytes)
                 with fpath.open("rb") as fh:
                     for pos, (_, local_row) in enumerate(pairs):
-                        fh.seek(local_row * row_bytes)
+                        fh.seek(base_offset + local_row * row_bytes)
                         raw = fh.read(row_bytes)
                         if len(raw) != row_bytes:
                             raise ValueError(f"Truncated embedding row {local_row} in {fpath}")
