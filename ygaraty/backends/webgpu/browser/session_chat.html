@@ -472,7 +472,11 @@ body:not(.metrics) #answer > .message:not(.error) .stats, body:not(.metrics) #li
 .hist-title{min-width:0}
 .hist-empty{color:var(--muted);font-size:.86rem;text-align:center}
 .top-row{padding:.85rem 1.25rem}
-.top-row h1{font-size:1.3rem}
+.top-row h1{font-size:1.3rem;display:flex;align-items:center;gap:.38rem;flex:none}
+.top-row h1::before{
+  content:"";width:1.28em;height:1.28em;background:var(--accent);
+  mask:url("/vendor/ygaraty-symbol.svg") center/contain no-repeat;
+}
 #model-name,#status{border:0;background:none;text-transform:none;letter-spacing:0;font-size:.8rem}
 #model-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:34vw}
 .icon-btn,#new-chat-side,#send,#stop,.code-copy,.msg-btn{font:500 .84rem var(--font-sans);text-transform:none;letter-spacing:0;border-radius:9px}
@@ -526,7 +530,8 @@ textarea#message{font-size:16px;min-width:0;padding:.4rem;max-height:min(28dvh,1
   #telemetry .ctx-wrap{width:100%}
 }
 @media(max-width:540px){
-  .title-wrap{flex:1}
+  .title-wrap{flex:1;gap:.25rem}
+  .top-row h1{font-size:1.1rem;gap:.25rem}
   .top-right{width:100%}
   #status{margin-right:auto}
   #model-name{max-width:55vw}
@@ -582,7 +587,12 @@ textarea#message{font-size:16px;min-width:0;padding:.4rem;max-height:min(28dvh,1
 #switch-model,#worker-toggle{border:1px solid transparent;background:transparent;min-width:0;color:var(--muted);gap:.32rem}
 #switch-model:hover,#worker-toggle:hover,#switch-model[aria-expanded=true],#worker-toggle[aria-expanded=true]{background:var(--surface);color:var(--text)}
 #switch-model{padding:.32rem .48rem}
-#switch-model #model-name{color:inherit;font:500 .88rem var(--font-sans)}
+.panel-chevron{
+  width:1rem;height:1rem;flex:none;fill:none;stroke:currentColor;stroke-width:2;
+  stroke-linecap:round;stroke-linejoin:round;transition:transform .15s;
+}
+.icon-btn[aria-expanded=true] .panel-chevron{transform:rotate(180deg)}
+#switch-model #model-name{padding:0;color:inherit;font:500 .88rem var(--font-sans)}
 #worker-toggle{padding:.22rem .36rem}
 #worker-toggle #status{padding:0;max-width:22rem;overflow-wrap:anywhere;white-space:normal;text-align:left}
 #reconnect{color:var(--accent-hover)}
@@ -646,12 +656,14 @@ textarea#message{font-size:16px;min-width:0;padding:.4rem;max-height:min(28dvh,1
       <div class="title-wrap">
         <h1>Ygaraty</h1>
         <button type="button" class="icon-btn" id="switch-model" aria-controls="model-panel" aria-expanded="false" title="Switch model">
-          <span id="model-name">Models</span><span aria-hidden="true">⌄</span>
+          <span id="model-name">Models</span>
+          <svg class="panel-chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
         </button>
       </div>
       <div class="top-right">
         <button type="button" id="worker-toggle" class="icon-btn" aria-expanded="false" aria-controls="worker-panel" title="Worker details">
-          <span id="status" role="status">Connecting…</span><span aria-hidden="true">⌄</span>
+          <span id="status" role="status">Connecting…</span>
+          <svg class="panel-chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
         </button>
         <button type="button" id="reconnect" class="icon-btn" hidden>Reconnect</button>
         <button type="button" id="compare-toggle" aria-pressed="false" aria-controls="models-panel" class="icon-btn">Compare</button>
