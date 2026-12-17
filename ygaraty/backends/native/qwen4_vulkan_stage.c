@@ -813,14 +813,14 @@ int qwen4_vulkan_stage_forward(void *handle, const uint32_t *tokens, const float
 
     memcpy(ctx->tokInBuf.mapped, tokens, count * 4);
     if (ple_embs) memcpy(ctx->pleInBuf.mapped, ple_embs, (size_t)count * 2048 * 4);
-    if (ctx->first > 0 && hidden_in) memcpy(ctx->resBuf.mapped, hidden_in, (size_t)count * 8192 * 4);
+    if (hidden_in) memcpy(ctx->resBuf.mapped, hidden_in, (size_t)count * 8192 * 4);
 
     vkResetCommandBuffer(ctx->cmd, 0);
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     vkBeginCommandBuffer(ctx->cmd, &bi);
     VkCommandBuffer cb = ctx->cmd;
 
-    if (ctx->first == 0) {
+    if (ctx->first == 0 && !hidden_in) {
         struct { uint64_t emb, tok, res; } pc = { ctx->embTable.addr, ctx->tokInBuf.addr, ctx->resBuf.addr };
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->embedPipe);
         vkCmdPushConstants(cb, ctx->pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);

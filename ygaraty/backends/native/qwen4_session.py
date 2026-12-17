@@ -72,6 +72,7 @@ class Slot:
         self.activation_batch_max = 4
         self.prefix_fork = False
         self.prefill_batch = 1
+        self.prefill_hidden = False
         self.mtp_verify = False
         self.mtp_head = False
         self.capabilities = None
@@ -307,6 +308,7 @@ class Session:
             slot.prefix_fork = data.get("prefixFork") is True
             slot.mtp_verify = data.get("mtpVerify") is True
             slot.mtp_head = data.get("mtpHead") is True
+            slot.prefill_hidden = data.get("prefillHidden") is True
             slot.capabilities = (
                 dict(data["capabilities"])
                 if isinstance(data.get("capabilities"), dict)
@@ -426,6 +428,61 @@ class Session:
     @property
     def modalities(self):
         return ["text", "image"] if self.mmproj_path is not None else ["text"]
+
+    def _get_vision_encoder(self):
+        if self.vision_encoder is not None:
+            return self.vision_encoder
+        if self.mmproj_path is None:
+            raise ValueError("Image inputs require an mmproj-*.gguf sidecar beside the Qwen4 shards")
+        import sys as _sys
+
+        placement = os.environ.get("YGARATY_VISION_PLACEMENT", "auto").strip().lower()
+        if _sys.platform == "darwin" and placement != "coordinator":
+            try:
+                from ygaraty.multimodal.metal_vision import NativeMetalVisionEncoder
+
+                self.vision_encoder = NativeMetalVisionEncoder(self.mmproj_path)
+                return self.vision_encoder
+            except Exception:
+                pass
+        from ygaraty.multimodal import MmprojModel, QwenVisionEncoder
+
+        self.vision_encoder = QwenVisionEncoder(MmprojModel.from_gguf(self.mmproj_path))
+        return self.vision_encoder
+
+    def _load_token_embeddings(self, token_ids):
+        t = self.manifest["tensors"]["token_embd.weight"]
+        paths = self.manifest.get("paths") or []
+        shard_path = paths[int(t["shard"])]
+        offset = int(t["offset"])
+        row_bytes = int(t["row_bytes"])
+        kind = str(t["kind"])
+        hidden = int(t["shape"][1])
+        out = np.empty((len(token_ids), hidden), dtype=np.float32)
+        fd = os.open(shard_path, os.O_RDONLY)
+        try:
+            cache: dict[int, np.ndarray] = {}
+            for i, tid in enumerate(token_ids):
+                tid_int = int(tid)
+                row = cache.get(tid_int)
+                if row is None:
+                    raw = os.pread(fd, row_bytes, offset + tid_int * row_bytes)
+                    if kind == "BF16":
+                        u16 = np.frombuffer(raw, dtype="<u2")
+                        row = (u16.astype(np.uint32) << 16).view(np.float32)
+                    elif kind == "F16":
+                        row = np.frombuffer(raw, dtype="<f2").astype(np.float32)
+                    elif kind == "F32":
+                        row = np.frombuffer(raw, dtype="<f4").copy()
+                    else:
+                        from ..webgpu.checkpoints.gguf_remote import decode_tensor_bytes
+
+                        row = decode_tensor_bytes(raw, kind, (1, hidden)).reshape(hidden)
+                    cache[tid_int] = row
+                out[i] = row
+        finally:
+            os.close(fd)
+        return out
 
     def status(self):
         out = dict(
@@ -636,15 +693,39 @@ class Session:
         )
         if any(m["type"] == "audio" for m in media_parts):
             raise ValueError("Audio inputs are not supported by Qwen4-35B-A3B")
-        if any(m["type"] == "image" for m in media_parts):
+        image_parts = [m for m in media_parts if m["type"] == "image"]
+        prompt_embeddings = None
+        if image_parts:
             if self.mmproj_path is None:
                 raise ValueError(
                     "Image inputs require an mmproj-*.gguf sidecar beside the Qwen4 shards"
                 )
-            raise ValueError(
-                "Qwen4 mmproj discovered; Stage-0 native vision hidden injection is not yet wired into qwen4_worker.c"
+            if not self.slots[0].prefill_hidden:
+                raise RuntimeError(
+                    "Stage-0 contributor does not advertise prefillHidden support for vision inputs"
+                )
+            if share:
+                raise ValueError("shared_prefix_tokens cannot be combined with image inputs")
+            from ygaraty.multimodal import merge_multimodal_embeddings
+
+            encoder = self._get_vision_encoder()
+            encoded_embeds = []
+            for part in image_parts:
+                emb, _grid = encoder.encode_image(part["url"])
+                encoded_embeds.append(emb)
+            ids = self.tokenizer.chat(
+                norm_messages,
+                image_token_counts=[int(e.shape[0]) for e in encoded_embeds],
             )
-        ids = self.tokenizer.chat(norm_messages)
+            image_pad_id = self.tokenizer.special["<|image_pad|>"]
+            prompt_embeddings = merge_multimodal_embeddings(
+                ids[:-1],
+                self._load_token_embeddings,
+                encoded_embeds,
+                image_pad_id=image_pad_id,
+            )
+        else:
+            ids = self.tokenizer.chat(norm_messages)
         maximum = min(maximum, self.config["context"] - len(ids))
         if not ids or maximum < 1:
             raise ValueError("Prompt leaves no room for a reply in the context window")
@@ -671,7 +752,7 @@ class Session:
                 free = self.available.difference(self.warm_slots)
                 chat = min(free) if free else next(iter(self.warm_slots))
             entry = self.warm_slots.pop(chat, None)
-            if entry and entry[:2] == (conversation, settings) and not share:
+            if entry and entry[:2] == (conversation, settings) and not share and prompt_embeddings is None:
                 consumed = entry[2]
                 if len(consumed) < len(ids) and ids[:len(consumed)] == consumed:
                     resumed = len(consumed)
@@ -705,7 +786,11 @@ class Session:
                         raise ValueError("Invalid reset acknowledgement")
             decoder = codecs.getincrementaldecoder("utf-8")("replace") if on_text else None
             tokens, generated, samples = list(ids), [], []
-            prefix = len(ids) - 1 if skip and batch_size > 1 else resumed
+            if prompt_embeddings is not None:
+                batch_size = min(self.slots[0].prefill_batch, max(batch_size, 8))
+                prefix = len(ids) - 1
+            else:
+                prefix = len(ids) - 1 if skip and batch_size > 1 else resumed
             if (pipeline and len(self.slots) == 2):
                 executor = ThreadPoolExecutor(max_workers=1)
             first = self.slots[0]
@@ -717,7 +802,14 @@ class Session:
                 return count - count % 4 if batch_size >= 8 and count >= 8 else count
 
             def batch_at(start):
-                chunk = ids[start:start + count_at(start)]
+                end = start + count_at(start)
+                chunk = ids[start:end]
+                if prompt_embeddings is not None:
+                    pkt = (
+                        struct.pack(f"<{len(chunk)}I", *chunk)
+                        + np.ascontiguousarray(prompt_embeddings[start:end], dtype="<f4").tobytes()
+                    )
+                    return dispatch(first, "prefill-hidden", pkt, start)
                 return dispatch(first, "prefill-batch", struct.pack(f"<{len(chunk)}I", *chunk), start)
 
             if share:
@@ -1040,7 +1132,7 @@ class Session:
                         self.last_ttft_s = ttft
                         self.ttft_sum += ttft
                         self.ttft_count += 1
-            if conversation:
+            if conversation and prompt_embeddings is None:
                 # The last sampled token has not been consumed by either worker.
                 retain = (conversation, settings, ids + generated[:-1])
             msg_obj = dict(role="assistant", content=clean_text if not tool_calls else (clean_text or None))

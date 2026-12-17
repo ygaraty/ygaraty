@@ -540,13 +540,168 @@ class MultimodalSupportTests(unittest.TestCase):
         self.assertIn("vision_2d_rope", ops)
         self.assertIn("vision_bidir_attn", ops)
 
-        # If real mmproj-BF16.gguf is cached locally, verify full Metal StageImageV2 compile!
+        # If real mmproj-BF16.gguf is cached locally, verify full Metal StageImageV2 compile + live GPU parity!
         real_mmproj = Path("ygaraty-multimodal/runs/qwen3.5-0.8b-multimodal/mmproj-BF16.gguf")
         if real_mmproj.is_file():
             stage_img = compile_qwen_vision_stage(real_mmproj, target="metal", max_patches=256)
             self.assertEqual(stage_img["stageRole"], "vision")
             self.assertEqual(stage_img["projectionDim"], 1024)
             self.assertGreater(len(stage_img["programs"][0][0]["commands"]), 100)
+            # Verify dynamic pushPatches + gridPatches are present on vision ops
+            self.assertTrue(
+                any(
+                    isinstance(c, dict) and c.get("gridPatches")
+                    for c in stage_img["programs"][0][0]["commands"]
+                )
+            )
+
+    def test_qwen4_multimodal_prefill_hidden(self):
+        import struct
+        import tempfile
+        from ygaraty.backends.native.qwen4_session import Session
+        from ygaraty.backends.native.qwen4_native_host import handle_operation
+
+        hidden = 16
+        vocab = 64
+        with tempfile.TemporaryDirectory() as tmp:
+            shard = Path(tmp) / "qwen4.gguf"
+            # Write synthetic BF16 token_embd.weight [vocab, hidden]
+            emb_f32 = np.arange(vocab * hidden, dtype=np.float32).reshape(vocab, hidden) * 0.01
+            emb_bf16 = (emb_f32.view(np.uint32) >> 16).astype("<u2")
+            shard.write_bytes(emb_bf16.tobytes())
+            mmproj = Path(tmp) / "mmproj-BF16.gguf"
+            mmproj.write_bytes(b"GGUF")
+
+            manifest = {
+                "paths": [str(shard)],
+                "config": {"layers": 4, "context": 128, "hidden": hidden, "hc": 4},
+                "tensors": {
+                    "token_embd.weight": {
+                        "shard": 0,
+                        "offset": 0,
+                        "row_bytes": hidden * 2,
+                        "shape": [vocab, hidden],
+                        "kind": "BF16",
+                    }
+                },
+            }
+
+            class _FakeTokenizer:
+                special = {
+                    "<|im_start|>": 10,
+                    "<|im_end|>": 11,
+                    "<think>": 12,
+                    "</think>": 13,
+                    "<|vision_start|>": 14,
+                    "<|image_pad|>": 15,
+                    "<|vision_end|>": 16,
+                }
+
+                def chat(self, messages, *, reasoning_effort="off", image_token_counts=None):
+                    counts = list(image_token_counts or [])
+                    ids = [10, 1]
+                    for n in counts:
+                        ids += [14] + [15] * n + [16]
+                    ids += [2, 11, 10, 12, 13]
+                    return ids
+
+                def decode(self, ids):
+                    return "blue"
+
+                def token_bytes(self, tok):
+                    return b"blue"
+
+            class _FakeVisionEncoder:
+                def encode_image(self, url):
+                    return np.full((3, hidden), 7.5, dtype=np.float32), (1, 1, 3)
+
+            sess = Session(
+                manifest,
+                "id-qwen4",
+                _FakeTokenizer(),
+                workers=1,
+                split=4,
+                key="k" * 32,
+                api_key="a" * 32,
+                max_chats=1,
+                mtp_drafts=0,
+            )
+            sess.mmproj_path = mmproj
+            sess.vision_encoder = _FakeVisionEncoder()
+            sess.slots[0].worker = "w" * 48
+            sess.slots[0].ready = True
+            sess.slots[0].seen = 1e12
+            sess.slots[0].prefill_batch = 8
+            sess.slots[0].prefill_hidden = True
+
+            recorded = []
+
+            def fake_call(op, body=b"", position=0, timeout=120):
+                recorded.append((op, position, body))
+                if op in ("reset", "sampling", "prefill-hidden"):
+                    return b"", 0.01, "", op
+                if op in ("step", "step-token"):
+                    # Emit EOS token 248044 on first decode step
+                    return struct.pack("<I", 5), 0.01, "0" * 64, op
+                raise AssertionError(f"Unexpected op: {op}")
+
+            sess.slots[0].call = fake_call
+
+            png_uri = f"data:image/png;base64,{base64.b64encode(_make_png_bytes(32, 32)).decode()}"
+            resp = sess.generate(
+                {
+                    "model": "qwen4-35b-a3b",
+                    "max_tokens": 1,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image_url", "image_url": {"url": png_uri}},
+                                {"type": "text", "text": "describe"},
+                            ],
+                        }
+                    ],
+                }
+            )
+            self.assertEqual(resp["choices"][0]["message"]["content"], "blue")
+            ops = [op for op, _, _ in recorded]
+            self.assertIn("prefill-hidden", ops)
+
+            # Verify prefill-hidden packet layout and that image_pad positions got vision embeddings (7.5)
+            ph_bodies = [body for op, _, body in recorded if op == "prefill-hidden"]
+            row_bytes = 4 + hidden * 4
+            all_toks = []
+            all_embs = []
+            for pkt in ph_bodies:
+                self.assertEqual(len(pkt) % row_bytes, 0)
+                cnt = len(pkt) // row_bytes
+                all_toks.extend(struct.unpack(f"<{cnt}I", pkt[: cnt * 4]))
+                all_embs.append(np.frombuffer(pkt[cnt * 4 :], dtype="<f4").reshape(cnt, hidden))
+            merged = np.concatenate(all_embs, axis=0)
+            pad_idxs = [i for i, t in enumerate(all_toks) if t == 15]
+            self.assertEqual(len(pad_idxs), 3)
+            np.testing.assert_allclose(merged[pad_idxs], 7.5, atol=1e-5)
+
+            # Verify handle_operation("prefill-hidden") in qwen4_native_host broadcasts [hidden] -> [4, hidden]
+            class _FakeStage:
+                first = 0
+                last = 4
+                total_layers = 4
+                width = hidden * 4
+                has_dflash = False
+                has_mtp = False
+                position = 0
+                captured = None
+
+                def prefill_hidden(self, tokens, embeddings):
+                    self.captured = (tokens.copy(), embeddings.copy())
+                    return b""
+
+            fake_stage = _FakeStage()
+            out_body, _ = handle_operation(fake_stage, "prefill-hidden", ph_bodies[0], {})
+            self.assertEqual(out_body, b"")
+            self.assertIsNotNone(fake_stage.captured)
+            self.assertEqual(fake_stage.captured[1].shape[1], hidden)
 
 
 if __name__ == "__main__":

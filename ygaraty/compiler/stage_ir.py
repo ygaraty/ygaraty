@@ -36,6 +36,12 @@ RUNTIME_PUSH_VARS = frozenset(
         "top_p_bits",
         "top_k",
         "seed",
+        "n_patches",
+        "n_merged",
+        "grid_h",
+        "grid_w",
+        "total_ffn",
+        "total_merged",
     }
 )
 
@@ -182,13 +188,14 @@ class StageImageV2Builder:
         slices: Mapping[str, tuple[int, int]] | None = None,
         push: Sequence[int] = (),
         push_patches: Sequence[tuple[int, str]] = (),
+        grid_patches: Sequence[dict[str, Any]] = (),
         active_tile_size: int | None = None,
     ) -> dict[str, Any]:
         """Emit a compute dispatch with optional push constants and runtime var patches."""
         if self.batch is None:
             raise RuntimeError("Call begin_batch() before emitting commands")
         binding_id = self._bind(kernel_id, buffer_names, slices=slices)
-        if not push and not push_patches and active_tile_size is None:
+        if not push and not push_patches and not grid_patches and active_tile_size is None:
             cmd: Any = [binding_id, int(grid[0]), int(grid[1]), int(grid[2])]
             self.batch["commands"].append(cmd)
             return {"op": "dispatch", "binding": binding_id, "grid": list(grid)}
@@ -207,6 +214,18 @@ class StageImageV2Builder:
             cmd["pushPatches"] = [
                 {"word": int(w), "var": str(v)} for w, v in push_patches
             ]
+        if grid_patches:
+            validated_gp = []
+            for gp in grid_patches:
+                axis = int(gp["axis"])
+                var = str(gp["var"])
+                if axis not in (0, 1, 2) or var not in RUNTIME_PUSH_VARS:
+                    raise ValueError(f"Invalid grid patch: {gp!r}")
+                item: dict[str, Any] = {"axis": axis, "var": var}
+                if "div" in gp:
+                    item["div"] = int(gp["div"])
+                validated_gp.append(item)
+            cmd["gridPatches"] = validated_gp
         if active_tile_size is not None:
             if active_tile_size < 1:
                 raise ValueError("active_tile_size must be positive")

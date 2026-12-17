@@ -71,7 +71,18 @@ def _attach_multimodal(engine, bundle_path, metadata, *, model_id: str | None = 
             return None
         with enc_lock:
             if engine.vision_encoder is None:
-                engine.vision_encoder = QwenVisionEncoder(load_mmproj(engine.mmproj_path))
+                import platform
+
+                placement = os.environ.get("YGARATY_VISION_PLACEMENT", "auto").strip().lower()
+                if placement != "coordinator" and platform.system() == "Darwin":
+                    try:
+                        from ygaraty.multimodal.metal_vision import NativeMetalVisionEncoder
+
+                        engine.vision_encoder = NativeMetalVisionEncoder(engine.mmproj_path)
+                    except Exception:
+                        engine.vision_encoder = QwenVisionEncoder(load_mmproj(engine.mmproj_path))
+                else:
+                    engine.vision_encoder = QwenVisionEncoder(load_mmproj(engine.mmproj_path))
         return engine.vision_encoder
 
     engine.get_vision_encoder = get_vision_encoder
