@@ -675,12 +675,12 @@ int qwen4_metal_stage_forward(
 
         memcpy(ctx->tokInBuf.contents, tokens, count * sizeof(uint32_t));
         if (ple_embs) memcpy(ctx->pleInBuf.contents, ple_embs, (size_t)count * 2048 * sizeof(float));
-        if (ctx->first > 0 && hidden_in) memcpy(ctx->resBuf.contents, hidden_in, (size_t)count * 8192 * sizeof(float));
+        if (hidden_in) memcpy(ctx->resBuf.contents, hidden_in, (size_t)count * 8192 * sizeof(float));
 
         id<MTLCommandBuffer> cb = [ctx->queue commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
-        if (ctx->first == 0) {
+        if (ctx->first == 0 && !hidden_in) {
             [enc setComputePipelineState:ctx->embedPipe];
             [enc setBuffer:ctx->embTable offset:0 atIndex:0];
             [enc setBuffer:ctx->tokInBuf offset:0 atIndex:1];

@@ -1,6 +1,6 @@
-# Multimodal Support (Vision) & Qwen3-MoE Speedups — Work-in-Progress
+# Multimodal Support (Vision) & Qwen3-MoE Speedups
 
-> **Branch:** `feat/multimodal-vision-qwen` (initial milestone)
+> **Branches:** `feat/multimodal-vision-qwen` (merged in PR #34), `native_vision_encoder` (live Metal vision encoder + Qwen4 `prefill-hidden`)
 
 This document summarizes the initial vision-input architecture for **Qwen3.5 (`0.8B`, `9B`)** and **Qwen4 (`qwen4-35b-a3b`)**, along with shared Metal/Stage-IR speedups that accelerate **Qwen3-Coder-30B (`qwen3moe`)** and **Qwen3.5**.
 
@@ -12,7 +12,7 @@ This document summarizes the initial vision-input architecture for **Qwen3.5 (`0
 | --- | --- | --- | --- | --- |
 | `qwen3.5-0.8b` | `qwen35` | `text`, `image` | `mmproj-BF16.gguf` | End-to-end coordinator → Stage-0 `prompt_hidden` wired |
 | `qwen3.5-9b` | `qwen35` | `text`, `image` | `mmproj-BF16.gguf` | Same `qwen35` pipeline as `0.8b` |
-| `qwen4-35b-a3b` | `qwen4` | `text`, `image` | `mmproj-BF16.gguf` | API, `mmproj` discovery, and modality advertisement wired; native `qwen4_worker.c` hidden injection pending |
+| `qwen4-35b-a3b` | `qwen4` | `text`, `image` | `mmproj-BF16.gguf` | End-to-end `NativeMetalVisionEncoder` + Stage-0 `prefill-hidden` wired in `qwen4_worker.c`, `qwen4_metal_stage.m`, `qwen4_vulkan_stage.c`, `qwen4_native_host.py`, and `qwen4_session.py` |
 | `qwen3-coder-30b` | `qwen3moe` | `text` | — | Prefill tile `512`, `gridXActiveTiles` clamping, single-tile attention merge fast path, hardware `sincos` |
 
 Audio inputs are validated in the OpenAI request schema (`input_audio`) and cleanly rejected with `unsupported_capability` until an audio-capable model family is added.
@@ -46,23 +46,24 @@ Audio inputs are validated in the OpenAI request schema (`input_audio`) and clea
 ## Testing Locally
 
 ```sh
-cd /Users/felipecruz/Projects/ygaraty/ygaraty-multimodal
-
 # Unit tests (multimodal, contracts, public API)
-PYTHONPATH=. ../ygaraty/venv/bin/python -m unittest tests/test_multimodal.py tests/test_public_api.py -v
-PYTHONPATH=. ../ygaraty/venv/bin/python -m unittest discover -s tests/contracts -q
+python -m unittest tests/test_multimodal.py tests/test_public_api.py -v
+python -m unittest discover -s tests/contracts -q
 
 # Live web chat with vision on Qwen3.5-0.8B (auto-downloads mmproj-BF16.gguf)
-PYTHONPATH=. ../ygaraty/venv/bin/python -m ygaraty run qwen3.5-0.8b --mode vision --open-chat
+python -m ygaraty run qwen3.5-0.8b --mode vision --open-chat
 
 # Text-only mode (skips downloading/loading mmproj)
-PYTHONPATH=. ../ygaraty/venv/bin/python -m ygaraty run qwen3.5-0.8b --mode text --open-chat
+python -m ygaraty run qwen3.5-0.8b --mode text --open-chat
 ```
 
 ---
 
 ## Known Rough Edges / Next Steps
 
-- **Qwen4 native worker:** `qwen4_worker.c` does not yet accept `prompt_hidden` from `qwen4_session.py`.
-- **Live GPU execution of `stageRole="vision"`:** `compile_qwen_vision_stage()` and all 7 `qwen_vision.metal` kernels compile cleanly; wiring `agent.c` to execute `stageRole="vision"` directly on Metal/Vulkan workers (to replace the coordinator NumPy path when `--vision-placement stage0|worker`) is the next step.
+- **Live Metal GPU Vision Encoder (`native_vision_encoder`):** `NativeMetalVisionEncoder` (`ygaraty/multimodal/metal_vision.py`) executes the compiled `StageImageV2` (`qwen_vision.metal`, `simdgroup_float8x8` 32×32 BF16 GEMM + 4-row-tiled bidirectional attention) directly on Apple Metal in one `MTLCommandBuffer`, and `agent.c` / `packed_stage.inc` support `"vision_patches"` packets for dedicated vision workers. Measured on Apple M1 (`Qwen3.5-0.8B` `mmproj-BF16.gguf`):
+  - `128×128` (64 patches → 16 tokens): **40.9 ms** Metal vs 272.8 ms CPU (**6.7×**), `max_diff = 1e-5`, `cos = 1.000000`.
+  - `640×480` (1,200 patches → 300 tokens): **2,042 ms** Metal vs 3,031 ms CPU (**1.5×**), `max_diff = 2.7e-4`, `cos = 1.000000`.
+- **Qwen4 native vision (`prefill-hidden`):** Stage-0 hidden injection is wired end-to-end across `qwen4_session.py`, `qwen4_tokenizer.py`, `qwen4_worker.c`, `qwen4_native_host.py`, `qwen4_metal_stage.m`, and `qwen4_vulkan_stage.c`; live end-to-end verification on Qwen4-35B-A3B hardware is the next check.
+- **High-res FlashAttention for `vision_bidir_attn`:** Adding shared-memory K/V tiling to `vision_bidir_attn` will further accelerate 1,000+ patch images.
 - **Benchmarking `qwen3-coder-30b` & `qwen3.5-9b`:** Record live throughput numbers for `qwen3-coder-30b` (`gridXActiveTiles` + `tile=512`) and live image Q&A on `qwen3.5-9b`.

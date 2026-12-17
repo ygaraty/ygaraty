@@ -113,6 +113,8 @@ static uint32_t binding(uint32_t i) {
 }
 static void *readback(uint32_t id, uint32_t size);
 static uint32_t current_seq_len = 1, current_slot_idx = 0;
+static uint32_t vision_n_patches = 0, vision_n_merged = 0, vision_grid_h = 0, vision_grid_w = 0;
+static uint32_t vision_total_ffn = 0, vision_total_merged = 0;
 
 static uint32_t float_bits(float v) {
     uint32_t u = 0;
@@ -129,6 +131,12 @@ static uint32_t resolve_push_var(const char *name, uint32_t expert_slot) {
     if (!strcmp(name, "top_p_bits")) return float_bits(sampler_cfg.top_p);
     if (!strcmp(name, "top_k")) return sampler_cfg.top_k;
     if (!strcmp(name, "seed")) return (uint32_t)(sampler_cfg.rng & 0xFFFFFFFFu);
+    if (!strcmp(name, "n_patches")) return vision_n_patches;
+    if (!strcmp(name, "n_merged")) return vision_n_merged;
+    if (!strcmp(name, "grid_h")) return vision_grid_h;
+    if (!strcmp(name, "grid_w")) return vision_grid_w;
+    if (!strcmp(name, "total_ffn")) return vision_total_ffn;
+    if (!strcmp(name, "total_merged")) return vision_total_merged;
     return 0;
 }
 
@@ -207,22 +215,33 @@ static void execute(J *program, const uint32_t *feedback_copy) {
                 if (!strcmp(kind, "dispatch")) {
                     emit_push_constants(op, 0, &cmd, &queued, &cap);
                     J *grid = need(op, "grid");
-                    uint32_t gx = num(item(grid, 0));
+                    uint32_t g[3] = {num(item(grid, 0)), num(item(grid, 1)), num(item(grid, 2))};
+                    J *gpatches = field(op, "gridPatches");
+                    for (size_t k = 0; gpatches && k < count(gpatches); k++) {
+                        J *gp = item(gpatches, k);
+                        uint32_t axis = number(gp, "axis");
+                        uint32_t val = resolve_push_var(str(need(gp, "var")), 0);
+                        if (field(gp, "div")) {
+                            uint32_t d = number(gp, "div");
+                            if (d > 0) val = (val + d - 1) / d;
+                        }
+                        if (axis < 3) g[axis] = val;
+                    }
                     J *active_tile = field(op, "gridXActiveTiles");
                     if (active_tile) {
                         uint32_t tile = num(active_tile);
                         if (tile > 0) {
                             uint32_t active_gx = (position + current_seq_len - 1) / tile + 1;
-                            if (active_gx < gx)
-                                gx = active_gx;
+                            if (active_gx < g[0])
+                                g[0] = active_gx;
                         }
                     }
                     uint32_t w[6] = {
                         YG_CMD_DISPATCH,
                         binding(number(op, "binding")),
-                        gx,
-                        num(item(grid, 1)),
-                        num(item(grid, 2)),
+                        g[0],
+                        g[1],
+                        g[2],
                         0,
                     };
                     push_cmd(&cmd, &queued, &cap, w);
@@ -641,6 +660,30 @@ static void submit_hidden_step(const void *data, uint32_t n, int emit,
         i += rows;
     }
 }
+static void *run_vision_step(const void *patches, uint32_t bytes, uint32_t n_patches,
+                             uint32_t grid_h, uint32_t grid_w, uint32_t *out_bytes) {
+    J *cfg = need(need(image, "manifest"), "config");
+    uint32_t merge = number(cfg, "spatial_merge_size");
+    uint32_t merge_area = merge * merge;
+    uint32_t hidden = number(cfg, "hidden");
+    uint32_t ffn = number(cfg, "intermediate");
+    uint32_t proj_dim = number(image, "projectionDim");
+    uint32_t max_p = number(image, "maxPatches");
+    check(n_patches > 0 && n_patches <= max_p && n_patches % merge_area == 0, "invalid vision patch count");
+    vision_n_patches = n_patches;
+    vision_n_merged = n_patches / merge_area;
+    vision_grid_h = grid_h;
+    vision_grid_w = grid_w;
+    vision_total_ffn = n_patches * ffn;
+    vision_total_merged = vision_n_merged * merge_area * hidden;
+    uint32_t in_id = buffer_id(number(image, "input"));
+    uint32_t out_id = number(image, "output");
+    check(yg_write(gpu, in_id, 0, patches, bytes), "vision patch upload");
+    execute(item(need(image, "programs"), 0), NULL);
+    *out_bytes = vision_n_merged * proj_dim * sizeof(float);
+    return readback(out_id, *out_bytes);
+}
+
 static uint32_t read_token(void) {
     uint32_t *result = readback(number(image, "token"), 4);
     uint32_t token = *result;

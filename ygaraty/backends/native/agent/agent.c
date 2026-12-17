@@ -924,6 +924,24 @@ static void serve(void) {
 #else
             die("prompt_hidden requires native Metal or Vulkan Tape stage");
 #endif
+        } else if (!strcmp(r.kind, "vision_patches")) {
+#if defined(YGARATY_PACKED_METAL) || defined(YGARATY_VULKAN)
+            uint32_t n_patches = number(r.meta, "n_patches");
+            uint32_t grid_h = number(r.meta, "grid_h");
+            uint32_t grid_w = number(r.meta, "grid_w");
+            uint32_t out_bytes = 0;
+            void *emb = run_vision_step(r.data, (uint32_t)r.n, n_patches, grid_h, grid_w, &out_bytes);
+            J *reply_meta = json_object_new_object();
+            json_object_object_add(reply_meta, "tokens", json_object_new_int64(vision_n_merged));
+            if (field(r.meta, "turn"))
+                json_object_object_add(reply_meta, "turn", json_object_get(field(r.meta, "turn")));
+            Reply sr = send_output("vision_hidden", reply_meta, emb, out_bytes);
+            release(&sr);
+            json_object_put(reply_meta);
+            free(emb);
+#else
+            die("vision_patches requires native Metal or Vulkan Tape stage");
+#endif
         } else if (!strcmp(r.kind, "token")) {
             check(!first_layer, "unexpected token input");
             uint32_t id = number(r.meta, "token");
