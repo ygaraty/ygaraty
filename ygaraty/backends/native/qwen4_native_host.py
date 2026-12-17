@@ -313,6 +313,26 @@ class NativeStageFFI:
                 chunks.append(self.hid_out[: c * self.width].tobytes())
         return b"".join(chunks)
 
+    def prefill_hidden(self, tokens: np.ndarray, embeddings: np.ndarray) -> bytes:
+        is_final = self.last == self.total_layers
+        chunks: list[bytes] = []
+        hidden_dim = self.width // 4
+        for i in range(0, len(tokens), 8):
+            sl = tokens[i : i + 8]
+            c = len(sl)
+            start_pos = self.position
+            self.tok_in[:c] = sl
+            emb_chunk = embeddings[i : i + c].reshape(c, 1, hidden_dim)
+            broadcast = np.broadcast_to(emb_chunk, (c, 4, hidden_dim)).reshape(-1)
+            self.hid_in[: c * self.width] = broadcast
+            ple_ptr = self._fill_ple(sl, start_pos)
+            self._forward_chunk(c, ple_ptr, int(self.hid_in.ctypes.data), False, not is_final, False)
+            if self.has_dflash:
+                self.dflash_commit_context(c, start_pos)
+            if not is_final:
+                chunks.append(self.hid_out[: c * self.width].tobytes())
+        return b"".join(chunks)
+
     def prefill_residuals(self, tokens: np.ndarray, inputs: np.ndarray) -> None:
         for i in range(0, len(tokens), 8):
             sl = tokens[i : i + 8]
@@ -623,6 +643,14 @@ def handle_operation(
                     out[1 + accepted + idx] = d_tok
         return struct.pack(f"<{len(out)}I", *out), ""
 
+    if operation == "prefill-hidden":
+        hidden_dim = width // 4
+        row_bytes = 4 + hidden_dim * 4
+        count = len(raw) // row_bytes
+        tokens = np.frombuffer(raw, dtype=np.uint32, count=count, offset=0)
+        embeddings = np.frombuffer(raw, dtype=np.float32, count=count * hidden_dim, offset=count * 4).reshape(count, hidden_dim)
+        return stage.prefill_hidden(tokens, embeddings), ""
+
     if operation == "prefill-activations":
         count = len(raw) // (4 + width * 4)
         tokens = np.frombuffer(raw, dtype=np.uint32, count=count, offset=0)
@@ -700,6 +728,7 @@ def run_native_contributor(
             "mtpVerify": True,
             "mtpHead": bool(mtp_manifest_path or dflash_dir),
             "prefillBatch": 8,
+            "prefillHidden": True,
         }
         _, _, join_raw = client.post("/qwen4/join", json.dumps(join_payload).encode("utf-8"))
         joined = json.loads(join_raw)

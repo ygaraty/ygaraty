@@ -606,6 +606,7 @@ int main(int argc, char **argv) {
     json_object_object_add(join_req, "mtpVerify", json_object_new_boolean(1));
     json_object_object_add(join_req, "mtpHead", json_object_new_boolean((mtp_path && mtp_path[0]) || (dflash_dir && dflash_dir[0])));
     json_object_object_add(join_req, "prefillBatch", json_object_new_int(8));
+    json_object_object_add(join_req, "prefillHidden", json_object_new_boolean(1));
     if (caps_json && caps_json[0]) {
         J *caps = json_tokener_parse(caps_json);
         if (caps) json_object_object_add(join_req, "capabilities", caps);
@@ -825,6 +826,36 @@ int main(int argc, char **argv) {
                 out_len = (size_t)M * stage.width * sizeof(float);
                 out_buf = xcalloc(out_len, 1);
                 memcpy(out_buf, stage.hid_out, out_len);
+            }
+        } else if (!strcmp(op, "prefill-hidden")) {
+            uint32_t hidden_dim = stage.width / 4;
+            size_t row_bytes = sizeof(uint32_t) + (size_t)hidden_dim * sizeof(float);
+            check(ex.len % row_bytes == 0, "prefill-hidden payload size");
+            uint32_t total = (uint32_t)(ex.len / row_bytes);
+            const uint32_t *toks = (const uint32_t *)ex.data;
+            const float *embs = (const float *)(ex.data + (size_t)total * sizeof(uint32_t));
+            int is_final = (stage.last == stage.total_layers);
+            if (!is_final) {
+                out_len = (size_t)total * stage.width * sizeof(float);
+                out_buf = xcalloc(out_len, 1);
+            }
+            for (uint32_t i = 0; i < total; i += 8) {
+                uint32_t c = (total - i < 8) ? (total - i) : 8;
+                uint32_t start_pos = stage.position;
+                memcpy(stage.tok_in, toks + i, c * sizeof(uint32_t));
+                for (uint32_t j = 0; j < c; j++) {
+                    const float *src = embs + (size_t)(i + j) * hidden_dim;
+                    for (uint32_t h = 0; h < 4; h++) {
+                        memcpy(stage.hid_in + ((size_t)j * 4 + h) * hidden_dim,
+                               src, (size_t)hidden_dim * sizeof(float));
+                    }
+                }
+                const float *ple = stage_fill_ple(&stage, stage.tok_in, c, start_pos);
+                stage_forward(&stage, c, ple, stage.hid_in, 0, !is_final, 0);
+                if (stage.has_dflash) stage.dflash_commit(stage.handle, c, start_pos);
+                if (!is_final)
+                    memcpy(out_buf + (size_t)i * stage.width * sizeof(float),
+                           stage.hid_out, (size_t)c * stage.width * sizeof(float));
             }
         } else if (!strcmp(op, "prefill-batch")) {
             uint32_t total = (uint32_t)(ex.len / 4);

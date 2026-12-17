@@ -62,9 +62,11 @@ class TextTokenizer:
             raise ValueError("Qwen4 supports plain text strings only")
         return self.encoding.encode_ordinary(text)
 
-    def chat(self, messages, *, reasoning_effort="off"):
+    def chat(self, messages, *, reasoning_effort="off", image_token_counts=None):
         if reasoning_effort not in {"off", "low", "high", "xhigh"}:
             raise ValueError("Unsupported reasoning effort")
+        image_iter = iter(image_token_counts) if image_token_counts else None
+        placeholder = "<|vision_start|><|image_pad|><|vision_end|>"
         messages = [
             {
                 "role": "system",
@@ -97,9 +99,27 @@ class TextTokenizer:
                 result += self.ordinary(reasoning.strip())
                 result += [self.special["</think>"]]
                 content = content.strip()
-            result += self.ordinary(content)
+            if image_iter is not None and placeholder in content:
+                vs = self.special["<|vision_start|>"]
+                ip = self.special["<|image_pad|>"]
+                ve = self.special["<|vision_end|>"]
+                segments = content.split(placeholder)
+                for idx, seg in enumerate(segments):
+                    if seg:
+                        result += self.ordinary(seg)
+                    if idx + 1 < len(segments):
+                        n_img = next(image_iter, None)
+                        if n_img is None:
+                            raise ValueError("Image placeholder count exceeds encoded images")
+                        result.append(vs)
+                        result.extend([ip] * int(n_img))
+                        result.append(ve)
+            else:
+                result += self.ordinary(content)
             result += [self.special["<|im_end|>"]]
             result += self.ordinary("\n")
+        if image_iter is not None and next(image_iter, None) is not None:
+            raise ValueError("Encoded image count exceeds image placeholders")
         result += [self.special["<|im_start|>"]]
         result += self.ordinary("assistant\n")
         result += [self.special["<think>"]]
