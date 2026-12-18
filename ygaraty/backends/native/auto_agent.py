@@ -98,6 +98,7 @@ def supports_tensor_prefill(recipe, backend="metal"):
     cfg = recipe["stage"]["manifest"]["config"]
     if (cfg.get("layers"), cfg.get("hidden"), cfg.get("intermediate")) not in {
         (24, 1024, 3584),
+        (24, 2048, 6144),
         (32, 2560, 9216),
         (32, 4096, 12288),
         (48, 2048, 12288),
