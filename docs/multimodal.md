@@ -2,7 +2,7 @@
 
 > **Branches:** `feat/multimodal-vision-qwen` (merged in PR #34), `native_vision_encoder` (live Metal vision encoder + Qwen4 `prefill-hidden`)
 
-This document summarizes the initial vision-input architecture for **Qwen3.5 (`0.8B`, `9B`)** and **Qwen4 (`qwen4-35b-a3b`)**, along with shared Metal/Stage-IR speedups that accelerate **Qwen3-Coder-30B (`qwen3moe`)** and **Qwen3.5**.
+This document summarizes the initial vision-input architecture for **Qwen3.5 (`0.8B`, `2B`, `4B`, `9B`)** and **Qwen4 (`qwen4-35b-a3b`)**, along with shared Metal/Stage-IR speedups that accelerate **Qwen3-Coder-30B (`qwen3moe`)** and **Qwen3.5**.
 
 ---
 
@@ -11,6 +11,8 @@ This document summarizes the initial vision-input architecture for **Qwen3.5 (`0
 | Model | Family | Modalities | Sidecar | Notes |
 | --- | --- | --- | --- | --- |
 | `qwen3.5-0.8b` | `qwen35` | `text`, `image` | `mmproj-BF16.gguf` | End-to-end coordinator → Stage-0 `prompt_hidden` wired |
+| `qwen3.5-2b` | `qwen35` | `text`, `image` | `mmproj-BF16.gguf` | 24-layer hybrid `qwen35` + 24-layer 1024d `qwen3vl_merger` ViT (`proj=2048`) |
+| `qwen3.5-4b` | `qwen35` | `text`, `image` | `mmproj-BF16.gguf` | 32-layer hybrid `qwen35` + 24-layer 1024d `qwen3vl_merger` ViT (`proj=2560`) |
 | `qwen3.5-9b` | `qwen35` | `text`, `image` | `mmproj-BF16.gguf` | Same `qwen35` pipeline as `0.8b` |
 | `qwen4-35b-a3b` | `qwen4` | `text`, `image` | `mmproj-BF16.gguf` | End-to-end `NativeMetalVisionEncoder` + Stage-0 `prefill-hidden` wired in `qwen4_worker.c`, `qwen4_metal_stage.m`, `qwen4_vulkan_stage.c`, `qwen4_native_host.py`, and `qwen4_session.py` |
 | `qwen3-coder-30b` | `qwen3moe` | `text` | — | Prefill tile `512`, `gridXActiveTiles` clamping, single-tile attention merge fast path, hardware `sincos` |

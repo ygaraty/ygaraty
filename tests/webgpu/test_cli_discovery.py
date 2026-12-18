@@ -156,8 +156,8 @@ class DiscoveryTests(unittest.TestCase):
         with patch.object(daemon, "start_background", return_value=0) as start:
             self.invoke("run", "--bg", tty=True, answers=["2"])
         argv, args = start.call_args.args
-        self.assertEqual(args.model, "s5-nano")
-        self.assertEqual(argv[-2:], ["--model", "s5-nano"])
+        self.assertEqual(args.model, "qwen3.5-2b")
+        self.assertEqual(argv[-2:], ["--model", "qwen3.5-2b"])
 
     def test_cached_registered_and_custom_models(self):
         folder = self.cache / "maritaca-ai--S5-nano-GGUF"
