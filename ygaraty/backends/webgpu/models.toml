@@ -12,7 +12,7 @@ splits = [0, 12, 24]
 memory_gb = 1
 modalities = ["text", "image"]
 evidence = "docs/model-review.md"
-validation = "Native Metal Tape (165.9 tok/s decode, 4,277 tok/s prefill on M5; 32K retrieval) & 1–4 worker WebGPU"
+validation = "Native Metal Tape (165.9 tok/s decode, 4,277 tok/s prefill on M5; 32K retrieval), live Metal vision (cos 1.000000, up to 6.7× vs CPU) & 1–4 worker WebGPU"
 
 
 [models."qwen3.5-0.8b".hf]
@@ -47,7 +47,7 @@ splits = [0, 16, 32]
 memory_gb = 3
 modalities = ["text", "image"]
 evidence = "docs/multimodal.md"
-validation = "Qwen3.5 32-layer hybrid tape + NativeMetalVisionEncoder (24-layer 1024d qwen3vl_merger mmproj)"
+validation = "Native Metal Tape + live Metal vision (24-layer 1024d qwen3vl_merger mmproj, verified end-to-end at 8K context)"
 
 [models."qwen3.5-4b".hf]
 metadata_repo = "Qwen/Qwen3.5-4B"
