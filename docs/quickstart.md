@@ -104,6 +104,10 @@ ygaraty bench unsloth/Qwen4-35B-A3B-GGUF:IQ2_S  # run a quick local decode speed
 ygaraty rm unsloth/Qwen4-35B-A3B-GGUF           # delete a model from Ygaraty's cache
 ```
 
+To preview a broader cleanup on this computer, run `ygaraty cache clear --dry-run`.
+Run `ygaraty cache clear` to review the same categories and confirm deletion.
+See [Free disk space](daily-use.md#free-disk-space) for example output and SSH options.
+
 ## Update Ygaraty
 
 Stop any running sessions (`ygaraty stop --all`), then update without deleting cached models or workspaces:

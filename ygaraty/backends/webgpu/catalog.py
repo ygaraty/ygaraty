@@ -169,12 +169,25 @@ def add_parser(commands):
     info.add_argument("--context", type=int, help="Requested context tokens")
     info.add_argument("--slots", type=int, default=1, help="Chats at a time, 1–16")
     info.add_argument("--json", action="store_true", help="Machine-readable output")
+    info.add_argument("--remote", action="append", metavar="NAME",
+                      help="Inspect a worker. Repeat to compare split placement")
     for parser in (models, listing):
+        parser.add_argument("--available", action="store_true", help="List cached models (local unless --remote is given)")
+        parser.add_argument("--fits", metavar="NAME", help="List estimated fits for a worker or local")
+        parser.add_argument("--remote", action="append", metavar="NAME", help="Inspect worker caches and memory")
+        parser.add_argument("--context", type=int)
+        parser.add_argument("--slots", type=int, default=1)
         parser.add_argument("--all", action="store_true", help="Include experimental models")
         parser.add_argument("--json", action="store_true", help="Machine-readable output")
 
 
 def run(args):
+    if getattr(args, "remote", None) or getattr(args, "available", False) or getattr(args, "fits", None):
+        from .selection import show_selection
+
+        return show_selection(args)
+    if args.operation in (None, "list") and (args.context is not None or args.slots != 1):
+        raise ValueError("Use --fits local, --remote NAME or --available with context or slots")
     if getattr(args, "operation", None) == "info":
         return show_info(args)
     if args.operation == "fit":

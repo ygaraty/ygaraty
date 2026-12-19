@@ -120,7 +120,7 @@ def _suggest(prefix, words):
             parser = sub.choices[word]
         else:
             positional.append(word)
-    if (pending and pending.dest == "remote") or (
+    if (pending and pending.dest in {"remote", "fits"}) or (
         command == "remote"
         and args
         and args[0] in {"check", "remove", "update"}
@@ -137,8 +137,14 @@ def _suggest(prefix, words):
         used.update(
             a.split("=", 1)[1] for a in args if a.startswith("--remote=")
         )
-        return [name for name in profiles() if name not in used]
+        choices = [name for name in profiles() if name not in used]
+        return ["local", *choices] if pending and pending.dest == "fits" else choices
     if pending:
+        if command == "doctor" and pending.dest == "session":
+            return [*daemon.load_sessions(prune=False), *daemon.failed_sessions()]
+        if command == "profile" and pending.dest == "target":
+            return [sid for sid, row in daemon.load_sessions(prune=False).items()
+                    if daemon._is_alive(row.get("pid"))]
         if command == "open" and pending.dest == "peer":
             return [sid for sid, row in daemon.load_sessions(prune=False).items()
                     if sid not in positional and str(row.get("port")) not in positional
@@ -152,11 +158,18 @@ def _suggest(prefix, words):
     if prefix.startswith("-"):
         return list(options)
     items = list(nested)
+    if command == "history" and not positional:
+        items.extend(["list", "show", "rerun", "clear"])
     for action in parser._actions:
         if isinstance(action, argparse._SubParsersAction):
             items.extend(action.choices)
-    if not positional:
-        if command in {"run", "launch", "bench", "pull"} or (
+    if command in {"run", "switch"} and prefix.startswith("@"):
+        from .profiles import names
+        return ["@" + name for name in names()]
+    if command == "profile" and "save" in args and len(positional) == 1:
+        items.extend(_models())
+    if not positional or (command == "switch" and len(positional) == 1):
+        if command in {"switch", "run", "launch", "bench", "pull"} or (
             command == "models" and "info" in args
         ):
             items.extend(_models())
@@ -168,10 +181,12 @@ def _suggest(prefix, words):
                 for origin, _, name, _, _ in models_cache.cached_groups()
                 if origin != "hf-hub"
             )
-        if command in {
+        if not positional and command in {
             "open",
             "stop",
             "logs",
+            "api",
+            "switch",
             "connect",
             "status",
             "restart",
@@ -216,6 +231,6 @@ def candidates(argv):
             value
             for value in _suggest(prefix, words)
             if value.startswith(prefix)
-            and re.fullmatch(r"[a-zA-Z0-9_./+-]+", value)
+            and re.fullmatch(r"@?[a-zA-Z0-9_./+-]+", value)
         }
     )

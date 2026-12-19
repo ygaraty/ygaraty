@@ -59,6 +59,33 @@ class LaunchTests(unittest.TestCase):
             ]
         )
 
+    def test_foreground_generation_change_preserves_default_workspace(self):
+        model = "qwen3.5-0.8b"
+        original = self.root / model / "1-workers-gguf"
+        legacy = original.with_name("1-workers") / "remote-model"
+        legacy.mkdir(parents=True)
+        (legacy / "bundle.json").write_text("legacy")
+        original.mkdir()
+        receipt = original / "bootstrap.json"
+        saved = json.dumps({"recipe": {"context": 4096, "generate": 128}})
+        receipt.write_text(saved)
+        args = ["run", model, "--generate", "1024"]
+        with (
+            patch.dict("os.environ", {"YGARATY_WORKSPACE_ROOT": str(self.root)}),
+            patch("ygaraty.backends.webgpu.daemon.load_sessions", return_value={}),
+            patch("ygaraty.backends.webgpu.managed.choose_port", return_value=8765),
+            patch("ygaraty.backends.webgpu.launch.configure_prepared_memory"),
+        ):
+            main([*args, "--dry-run", "--json"])
+            expected = original.with_name(original.name + "-4096-1024")
+            self.assertEqual(json.loads(self.output.getvalue())["workspace"], str(expected))
+            self.assertFalse(expected.exists())
+            main([*args, "--checkpoint", str(self.root / "input")])
+            self.assertEqual(self.serve.call_args.args[0].workspace, expected)
+            main(["run", model, "--checkpoint", str(self.root / "input")])
+            self.assertEqual(self.serve.call_args.args[0].workspace, original)
+        self.assertEqual(receipt.read_text(), saved)
+
     def test_turn_configuration_selects_webrtc_with_the_same_command(self):
         with patch.dict(
             "os.environ",
@@ -475,11 +502,11 @@ class AnnouncementTests(unittest.IsolatedAsyncioTestCase):
             return 0
 
         for command, compact in (
-            (["run", "demo"], True),
-            (["run", "demo", "--workers", "2"], False),
-            (["run", "demo", "--lan"], False),
-            (["run", "demo", "--request-log"], False),
-            (["launch", "demo", "--workers", "1"], False),
+            (["run", "qwen3.5-0.8b"], True),
+            (["run", "qwen3.5-0.8b", "--workers", "2"], False),
+            (["run", "qwen3.5-0.8b", "--lan"], False),
+            (["run", "qwen3.5-0.8b", "--request-log"], False),
+            (["launch", "qwen3.5-0.8b", "--workers", "1"], False),
         ):
             with (
                 self.subTest(command=command),
@@ -488,7 +515,7 @@ class AnnouncementTests(unittest.IsolatedAsyncioTestCase):
             ):
                 self.assertEqual(main(command), 0)
                 text = output.getvalue()
-                self.assertEqual("Loading demo" in text, compact)
+                self.assertEqual("Loading qwen3.5-0.8b" in text, compact)
                 self.assertEqual("Checking bundle" in text, not compact)
                 self.assertIn("Downloading model", text)
 

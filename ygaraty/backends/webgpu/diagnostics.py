@@ -122,44 +122,11 @@ def collect_doctor_report() -> dict:
     )
 
 
-def remote_doctor(name, as_json):
-    from . import remotes
-
-    report = remotes.probe(remotes.lookup(name))
-    issues = []
-    for command in ("run", "join"):
-        try:
-            remotes.check_runtime(report, command)
-        except ValueError as error:
-            issues.append(f"{error} Try ygaraty remote update {name} --dry-run.")
-    if not report["native"] and not report.get("deno"):
-        issues.append("Check native GPU drivers and build tools on the remote host.")
-    if report["free_bytes"] < 128 << 20:
-        issues.append("Free space on the remote cache volume before starting a model.")
-    if as_json:
-        print(json.dumps(dict(report, remote=name, issues=issues), indent=2))
-    else:
-        print(f"Ygaraty Doctor · {name}")
-        print(f"  System   {report.get('system') or '?'} ({report.get('arch') or '?'})")
-        print(f"  Runtime  {report['version']} · Python {report['python']}")
-        print(f"  Native   {report['backend']} · {'ready' if report['native'] else 'unavailable'}")
-        print(f"  Deno     {report.get('deno') or 'not installed'}")
-        memory = report.get("available_gib")
-        suffix = f" · ~{memory:.1f} GiB available" if memory is not None else ""
-        print(f"  GPU RAM  {report.get('gpu_gib') or '?'} GiB{suffix}")
-        print(f"  Cache    {report['free_bytes'] / 2**30:.1f} GiB free · {len(report['cached'])} models")
-        if report.get("compact_qwen4"):
-            print("  Qwen4    Compatible IQ2_S weights cached")
-        for issue in issues:
-            print(f"  Action   {issue}")
-        if not issues and report["native"] and report.get("recommended_model"):
-            print(f"  By RAM   ygaraty run {report['recommended_model']} --remote {name}")
-    return int(bool(issues))
-
-
 def run_doctor(args) -> int:
-    if getattr(args, "remote", None):
-        return remote_doctor(args.remote, args.json)
+    if any(getattr(args, key, None) for key in ("remote", "all", "session")):
+        from .health import doctor
+
+        return doctor(args)
     report = collect_doctor_report()
     if getattr(args, "json", False):
         print(json.dumps(report, indent=2))
@@ -340,7 +307,7 @@ def run_connect(args) -> int:
         api_url = entry["api_url"]
         if not api_url:
             raise ValueError("Server still starting. Check ygaraty logs and retry.")
-        model = getattr(args, "model", None) or entry["model"]
+        model = getattr(args, "model", None) or daemon.api_model(entry)
         if not entry.get("no_auth") and not api_key:
             print(f"Use the owner key from {Path(entry['workspace']) / 'keys/owner.key'}")
             api_key = "YOUR_OWNER_KEY"
@@ -351,7 +318,14 @@ def run_connect(args) -> int:
 
 def add_parsers(commands):
     doc = commands.add_parser("doctor", help="Check GPU, toolchain, RAM, and recommended settings")
-    doc.add_argument("--remote", metavar="NAME", help="Check a configured SSH worker")
+    target = doc.add_mutually_exclusive_group()
+    target.add_argument("--all", action="store_true", help="Check all configured SSH workers")
+    target.add_argument("--session", metavar="TARGET", help="Check a managed or failed session")
+    export = commands.add_parser("diagnose", help="Export redacted diagnostic results")
+    export.add_argument("--export", nargs="?", const=Path("ygaraty-diagnostics.json"), type=Path,
+                        required=True, metavar="FILE", help="Write a new report (default ygaraty-diagnostics.json)")
+    export.add_argument("--all", action="store_true", help="Also probe configured SSH workers")
+    target.add_argument("--remote", metavar="NAME", help="Check a configured SSH worker")
     doc.add_argument("--json", action="store_true", help="Output diagnostics as JSON")
 
     bench = commands.add_parser("bench", help="Run a quick local decode benchmark on a model")
@@ -365,7 +339,7 @@ def add_parsers(commands):
     bench.add_argument("--json", action="store_true", help="Output benchmark results as JSON")
 
     conn = commands.add_parser("connect", help="Print ready-to-paste client snippets (curl, OpenAI SDK, Cursor, Continue)")
-    conn.add_argument("target", nargs="?", help="Background session ID, port, or PID")
+    conn.add_argument("target", nargs="?", help="Background session ID, unique model name, port, or PID")
     conn.add_argument("--client", choices=("all", "curl", "openai", "continue", "cursor"), default="all")
     conn.add_argument("--url", help="Explicit OpenAI API base URL (overrides background session lookup)")
     conn.add_argument("--model", help="Model ID (default: qwen4)")

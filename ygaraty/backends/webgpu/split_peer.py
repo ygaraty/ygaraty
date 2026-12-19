@@ -42,7 +42,7 @@ def find_model(job, download=False):
             return layout.gguf
     if download:
         layout = source.resolve_model_source(
-            job["model"], quant=quant, quiet=True
+            job["model"], quant=quant, quiet=False
         )
         if (
             layout is None
@@ -260,6 +260,8 @@ def candidate(job):
 def main():
     os.umask(0o077)
     job = json.loads(sys.stdin.buffer.readline())
+    if job.get("internal_cache"):
+        os.environ["YGARATY_HF_CACHE_DIR"] = str(Path.home() / ".cache/ygaraty/hf-internal")
     action = job["action"]
     if action == "describe":
         print(json.dumps(describe(job)))

@@ -109,6 +109,7 @@ ygaraty open
 ygaraty connect     # print copy-paste configs for curl, Python OpenAI SDK, Cursor, and Continue
 ygaraty ps          # see running sessions, URLs, and uptime
 ygaraty logs -f     # tail live logs
+ygaraty history     # find previous runs and their performance
 ygaraty stop        # cleanly stop the background server & worker
 ```
 
@@ -120,6 +121,9 @@ keep the web chat and API on this computer and the weights on the worker.
 ```sh
 ygaraty run qwen4-35b-a3b --remote studio --open-chat
 ```
+
+For a terminal prompt, replace `--open-chat` with `--terminal-chat`.
+This works with one or more SSH workers and needs no local model.
 
 To split a model across [two configured profiles](docs/ssh.md#split-a-model-across-ssh-workers),
 repeat `--remote` in layer order. The coordinator stays on your computer. The same command works with `qwen3-coder-30b`.
@@ -185,6 +189,7 @@ See [daily use and offline chat](docs/daily-use.md) or
 | `ygaraty models` | Compare default quantizations, download sizes and estimated RAM |
 | `ygaraty models info NAME` | Show the Hugging Face source and validation evidence |
 | `ygaraty pull / ls / rm` | Download, list, or remove locally cached GGUF models |
+| `ygaraty cache clear --dry-run` | [Preview local cleanup](docs/daily-use.md#free-disk-space) with file counts and estimated space savings |
 | `ygaraty cache` | Inspect disk usage, partial downloads and prepared bundles |
 | `ygaraty ps / status / open / logs / stop` | Manage background (`--bg`) sessions |
 | `ygaraty connect` | Print ready-to-paste client configs for `curl`, OpenAI SDK, Cursor, Continue |

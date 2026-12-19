@@ -203,6 +203,8 @@ def run(args, resolved=None):
     if "/" in raw_model and not Path(raw_model).expanduser().exists():
         args.hf_spec = raw_model
     args.context = context
+    args.planned_tokens = output_limit
+    args.planned_quant = getattr(layout, "quant", None) or getattr(args, "quant", None)
     args.model_id = "qwen4"
     args.share = args.public
     args.tls = None

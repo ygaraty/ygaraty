@@ -83,6 +83,7 @@ def create_app(
     *,
     transport_factory=None,
     launch_args=None,
+    launch_quantization=None,
     open_status=False,
 ):
     """open_status: serve /v1/status without a key (default: owner or
@@ -285,18 +286,16 @@ def create_app(
     async def models(request: Request):
         owner(request)
         modalities = list(getattr(app.state.session, "modalities", ("text",)))
-        return {
-            "object": "list",
-            "data": [
-                {
-                    "id": spec.model.model_id,
-                    "object": "model",
-                    "created": 0,
-                    "owned_by": "local",
-                    "modalities": modalities,
-                }
-            ],
+        model = {
+            "id": spec.model.model_id,
+            "object": "model",
+            "created": 0,
+            "owned_by": "local",
+            "modalities": modalities,
         }
+        if launch_quantization:
+            model.update(quantization=launch_quantization, quantization_source="launch")
+        return {"object": "list", "data": [model]}
 
     @app.post("/v1/chat/completions")
     async def chat(request: Request):

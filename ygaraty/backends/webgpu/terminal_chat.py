@@ -14,13 +14,30 @@ import sys
 import threading
 import time
 import uuid
+from dataclasses import dataclass, field
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from . import daemon
 from .session_view import worker_status, workers_text
+from .terminal_tools import (
+    CONTROL,
+    History,
+    Markdown,
+    context_text,
+    read_message,
+    save_markdown,
+)
 
 HELP = """Type a message and press Enter. Commands:
-  /new     start a new conversation (also /reset)
+  /multi   enter multiple lines, then /send or /cancel on its own line
+  /model   show the current model and context
+  /switch  list running sessions, /switch TARGET or /switch home starts fresh
+  /copy    copy the last reply
+  /save    export Markdown to a new file (optional path)
+  /history list saved chats, /history on or off toggles local autosave
+  /resume  restore the latest chat or /resume ID to choose one
+  /new     start a new conversation (also /reset or /clear)
   /undo    remove the last exchange from this conversation
   /retry   resend the last failed or interrupted message
   /last    show detailed timing and token counts for the last answer
@@ -28,7 +45,7 @@ HELP = """Type a message and press Enter. Commands:
   /links   show the private web chat link and API details
   /stats   show this session's tokens, speed and chats
   /net     show the links between workers (WebRTC or relay)
-  /quit    stop the server (also /exit)
+  /quit    stop the original server (also /exit)
   Ctrl-C   interrupt a reply, or stop the server at the prompt
   /help    show this list
   Ctrl-D   close only this prompt; the server keeps running"""
@@ -66,7 +83,15 @@ def own_server_opener():
 
 
 def stream_reply(
-    base, key, messages, conversation, on_text, opener=urlopen, clock=None
+    base,
+    key,
+    messages,
+    conversation,
+    on_text,
+    opener=urlopen,
+    clock=None,
+    *,
+    include_usage=False,
 ):
     """Send one chat request, pass streamed text to on_text, time it.
 
@@ -82,6 +107,11 @@ def stream_reply(
                 "messages": messages,
                 "conversation_id": conversation,
                 "stream": True,
+                **(
+                    {"stream_options": {"include_usage": True}}
+                    if include_usage
+                    else {}
+                ),
             }
         ).encode(),
         headers={
@@ -291,7 +321,8 @@ def bar_text(details):
         f"{_number(stats.get('active_requests'))}/"
         f"{_number(details.get('slots'))} chats",
     ]
-    workers = workers_text(details.get("workers"))
+    rows = details.get("workers")
+    workers = str(rows) if isinstance(rows, int) else workers_text(rows)
     if workers:
         parts.append(f"workers {workers}")
     parts.append(_connectivity(details))
@@ -327,8 +358,9 @@ def stats_text(details):
         f"{requests.get('cancelled', 0)} cancelled; "
         f"most chats at once {stats.get('peak_active_requests', 0)}",
     ]
-    for worker in details.get("workers") or []:
-        lines.append("  " + worker_line(worker))
+    if isinstance(details.get("workers"), list):
+        for worker in details["workers"]:
+            lines.append("  " + worker_line(worker))
     return "\n".join(lines)
 
 
@@ -345,7 +377,9 @@ def worker_line(worker):
     if peak:
         text += f" · {peak / 2**30:.2f} GiB peak GPU allocation"
     elif worker.get("allocated_bytes"):
-        text += f" · {worker['allocated_bytes'] / 2**30:.2f} GiB allocated at load"
+        text += (
+            f" · {worker['allocated_bytes'] / 2**30:.2f} GiB allocated at load"
+        )
     elif budget:
         text += f" · {budget / 2**30:.2f} GiB worker budget"
     if worker.get("coordinator") == "late":
@@ -428,8 +462,10 @@ class StatusBar:
 
 def wants_status_bar(out=None):
     out = out or sys.stdout
-    if os.environ.get("TERM") == "dumb" or os.environ.get(
-        "YGARATY_NO_STATUS_BAR"
+    if (
+        os.environ.get("TERM") == "dumb"
+        or os.environ.get("NO_COLOR")
+        or os.environ.get("YGARATY_NO_STATUS_BAR")
     ):
         return False
     try:
@@ -478,6 +514,64 @@ def error_text(error):
     return str(error)
 
 
+@dataclass
+class Target:
+    base: str
+    key: str = field(repr=False)
+    opener: object = field(repr=False)
+    status: object = None
+    links: str | None = field(default=None, repr=False)
+    model: str | None = None
+    context: int | None = None
+
+    def details(self):
+        return session_details(self.base, self.key, self.opener)
+
+    @classmethod
+    def managed(cls, name):
+        return cls.from_entry(daemon._resolve_target(daemon.load_sessions(), name))
+
+    @classmethod
+    def from_entry(cls, entry):
+        from urllib.parse import parse_qs, urlsplit
+        from urllib.request import (
+            HTTPRedirectHandler,
+            ProxyHandler,
+            build_opener,
+        )
+
+        class NoRedirect(HTTPRedirectHandler):
+            def redirect_request(self, *args):
+                return None
+
+        row = daemon.current_session(entry)
+        if not daemon.local_chat(row):
+            raise ValueError("Choose a ready, authenticated loopback session.")
+        link = daemon.chat_link(row)
+        url = urlsplit(link)
+        key = parse_qs(url.fragment).get("key", [""])[0]
+        if not key:
+            raise ValueError("Session key unavailable.")
+        base = "http://" + url.netloc
+        target = cls(
+            base,
+            key,
+            build_opener(ProxyHandler({}), NoRedirect()).open,
+            links=f"Private chat  {link}\nAPI  {base}/v1",
+        )
+        details = target.details()
+        if not details:
+            raise ValueError("Session unavailable. Check ygaraty status.")
+        target.model = details.get("model") or row["model"]
+        target.context = details.get("context_tokens")
+        return target
+
+
+@dataclass
+class ChatSession:
+    active: Target
+
+
 async def terminal_chat(
     base,
     key,
@@ -488,6 +582,8 @@ async def terminal_chat(
     status=None,
     status_bar=None,
     links=None,
+    model=None,
+    context=None,
 ):
     """Prompt, send each line, stream the answer; keep one conversation.
 
@@ -498,8 +594,10 @@ async def terminal_chat(
     decode rate, and the route with any WebRTC links (status: a callable
     returning the session status, or None).
     """
-    dim = write is print and sys.stdout.isatty()
-    messages, conversation = [], str(uuid.uuid4())
+    interactive = write is print and sys.stdout.isatty()
+    session = ChatSession(
+        Target(base, key, opener, status, links, model, context)
+    )
     if status_bar is None:
         status_bar = write is print and wants_status_bar()
     bar = keeper = None
@@ -507,14 +605,10 @@ async def terminal_chat(
         bar = StatusBar()
         if bar.start():
             keeper = asyncio.create_task(
-                keep_status_bar(
-                    bar, lambda: session_details(base, key, opener)
-                )
+                keep_status_bar(bar, lambda: session.active.details())
             )
     try:
-        return await _chat_loop(
-            base, key, read, write, opener, status, dim, messages, conversation, links
-        )
+        return await _chat_loop(session, read, write, interactive)
     finally:
         if keeper is not None:
             keeper.cancel()
@@ -523,11 +617,36 @@ async def terminal_chat(
             bar.stop()
 
 
-async def _reply(base, key, pending, conversation, write, opener, interactive):
+async def _reply(
+    base,
+    key,
+    pending,
+    conversation,
+    write,
+    opener,
+    interactive,
+    *,
+    include_usage=False,
+):
     """Own SIGINT only during an interactive turn. Never print late chunks."""
     loop = asyncio.get_running_loop()
     stopped = threading.Event()
     waiting = interactive and os.environ.get("TERM") != "dumb"
+
+    renderer = Markdown() if waiting and not os.getenv("NO_COLOR") else None
+    timer = None
+
+    def thinking(index=0):
+        nonlocal timer
+        if not waiting or stopped.is_set():
+            return
+        frame = "✳✴✷✴"[index % 4]
+        write(
+            f"\r{frame} Ygaraty · Thinking…  Ctrl-C to interrupt",
+            end="",
+            flush=True,
+        )
+        timer = loop.call_later(0.16, thinking, index + 1)
 
     def display(part):
         nonlocal waiting
@@ -536,7 +655,9 @@ async def _reply(base, key, pending, conversation, write, opener, interactive):
         if waiting:
             write("\r\033[2K", end="", flush=True)
             waiting = False
-        write(part, end="", flush=True)
+        part = renderer.feed(part) if renderer else CONTROL.sub("", part)
+        if part:
+            write(part, end="", flush=True)
 
     def receive(part):
         if stopped.is_set():
@@ -544,7 +665,7 @@ async def _reply(base, key, pending, conversation, write, opener, interactive):
         loop.call_soon_threadsafe(display, part)
 
     if waiting:
-        write("Thinking…  Ctrl-C to interrupt", end="", flush=True)
+        thinking()
     request_id = None
 
     def track_request(request, timeout):
@@ -568,10 +689,19 @@ async def _reply(base, key, pending, conversation, write, opener, interactive):
             pass  # The request may already have finished.
 
     job = in_daemon_thread(
-        stream_reply, base, key, pending, conversation, receive, track_request
+        lambda: stream_reply(
+            base,
+            key,
+            pending,
+            conversation,
+            receive,
+            track_request,
+            include_usage=include_usage,
+        )
     )
     previous = None
     if interactive and threading.current_thread() is threading.main_thread():
+
         def interrupt(signum, frame):
             loop.call_soon_threadsafe(job.cancel)
 
@@ -581,7 +711,9 @@ async def _reply(base, key, pending, conversation, write, opener, interactive):
     except asyncio.CancelledError:
         stopped.set()
         if request_id:
-            threading.Thread(target=cancel_request, args=(request_id,), daemon=True).start()
+            threading.Thread(
+                target=cancel_request, args=(request_id,), daemon=True
+            ).start()
         if asyncio.current_task().cancelling():
             raise
         return None
@@ -589,82 +721,177 @@ async def _reply(base, key, pending, conversation, write, opener, interactive):
         if previous is not None:
             signal.signal(signal.SIGINT, previous)
         stopped.set()
+        if timer:
+            timer.cancel()
+        if renderer:
+            tail = renderer.feed("", final=True)
+            if tail:
+                write(tail, end="", flush=True)
         if waiting:
             write("\r\033[2K", end="", flush=True)
 
 
-async def _chat_loop(
-    base, key, read, write, opener, status, dim, messages, conversation, links
-):
+async def _chat_loop(session, read, write, interactive):
+    home = active = session.active
+    history = History()
+    dim = (
+        interactive
+        and os.getenv("TERM") != "dumb"
+        and not os.getenv("NO_COLOR")
+    )
+    messages, conversation = [], str(uuid.uuid4())
     started = time.monotonic()
     replies = generated = 0
 
     def exit_summary():
         elapsed = int(time.monotonic() - started)
         noun = "reply" if replies == 1 else "replies"
-        return f"{replies} {noun} · {generated:,} tokens · {elapsed // 60}m {elapsed % 60}s"
+        return (
+            f"{replies} {noun} · {generated:,} tokens · "
+            f"{elapsed // 60}m {elapsed % 60}s"
+        )
 
     retry = last = None
     metrics = True
     while True:
         try:
-            line = await in_daemon_thread(read, "\n› " if dim else "> ")
+            line, literal = await in_daemon_thread(
+                read_message, read, "\n› " if dim else "> "
+            )
         except EOFError:
-            write("\n" + exit_summary() + " · Terminal chat closed; the server keeps running.")
+            write(
+                "\n"
+                + exit_summary()
+                + " · Terminal chat closed; the server keeps running."
+            )
             return
-        text = line.strip()
-        if not text:
+        text = line if literal else line.strip()
+        command = "" if literal else text
+        if not text.strip():
             continue
-        if text in ("/help", "/?"):
+        verb, _, argument = command.partition(" ")
+        argument = argument.strip()
+        try:
+            if command == "/model":
+                write(
+                    f"{active.model or active.base} · "
+                    f"context {_number(active.context)}"
+                )
+                continue
+            if verb == "/switch":
+                if not argument:
+                    write("home · original server")
+                    for sid, row in daemon.load_sessions().items():
+                        current = daemon.current_session(row)
+                        if daemon.local_chat(current):
+                            write(
+                                f"{sid} · {current['model']} · "
+                                f"{current['port']}"
+                            )
+                    continue
+                target = (
+                    home
+                    if argument == "home"
+                    else await in_daemon_thread(Target.managed, argument)
+                )
+                active = session.active = target
+                command = "/new"
+                write(
+                    f"Using {active.model or active.base}. "
+                    "/quit stops the original server."
+                )
+            if command == "/copy":
+                if not messages:
+                    raise ValueError("No reply to copy.")
+                await in_daemon_thread(
+                    daemon.copy_to_clipboard,
+                    messages[-1]["content"],
+                    "Use /save to export instead.",
+                )
+                write("Reply copied.")
+                continue
+            if verb == "/save":
+                write(f"Saved {save_markdown(messages, argument)}")
+                continue
+            if verb == "/history":
+                if argument in ("on", "off"):
+                    history.enabled = argument == "on"
+                    if not history.enabled:
+                        history.thread = None
+                    history.sync(messages, write)
+                write(history.listing())
+                continue
+            if verb == "/resume":
+                messages = history.resume(argument)
+                conversation = str(uuid.uuid4())
+                retry = last = None
+                write(
+                    f"Resumed {len(messages) // 2} exchanges. "
+                    "Next prompt sends this chat to "
+                    f"{active.model or active.base}."
+                )
+                write(CONTROL.sub("", messages[-1]["content"]))
+                continue
+        except (ValueError, OSError, KeyError) as error:
+            write(f"[error] {error}")
+            continue
+        if command in ("/help", "/?"):
             write(HELP)
             continue
-        if text == "/links":
-            write(links or "Session links unavailable.")
+        if command == "/links":
+            write(active.links or "Session links unavailable.")
             continue
-        if text == "/metrics":
+        if command == "/metrics":
             metrics = not metrics
             write("Reply summaries " + ("on." if metrics else "off."))
             continue
-        if text == "/last":
+        if command == "/last":
             if last is None:
                 write("No completed reply yet.")
             else:
-                details = [format_stats(last), f"{last['seconds']:.2f} s total"]
+                details = [
+                    format_stats(last),
+                    f"{last['seconds']:.2f} s total",
+                ]
                 if last.get("prompt_tokens") is not None:
                     details.append(f"{last['prompt_tokens']} prompt tokens")
+                if usage := context_text(last, active.context):
+                    details.append(usage)
                 write(" · ".join(details))
             continue
-        if text == "/undo":
+        if command == "/undo":
             if not messages:
                 write("No exchange to undo.")
                 continue
             messages = messages[:-2]
             conversation = str(uuid.uuid4())
             retry = last = None
+            history.sync(messages, write)
             write("Removed the last exchange.")
             continue
-        if text in ("/reset", "/new"):
+        if command in ("/reset", "/new", "/clear"):
             retry = last = None
             messages, conversation = [], str(uuid.uuid4())
+            history.thread = None
             write("New conversation.")
             continue
-        if text in ("/quit", "/exit"):
+        if command in ("/quit", "/exit"):
             write(exit_summary() + " · Stopping the server…")
             return "quit"
-        if text == "/stats":
-            write(
-                stats_text(
-                    await in_daemon_thread(session_details, base, key, opener)
-                )
-            )
+        if command == "/stats":
+            write(stats_text(await in_daemon_thread(active.details)))
+            if usage := context_text(last, active.context):
+                write(usage)
             continue
-        if text == "/net":
+        if command == "/net":
             write(
-                network_summary(status() if status else None, detail=True)
+                network_summary(
+                    active.status() if active.status else None, detail=True
+                )
                 or "Network status unavailable."
             )
             continue
-        if text == "/retry":
+        if command == "/retry":
             if retry is None:
                 write("No failed message to retry.")
                 continue
@@ -672,7 +899,16 @@ async def _chat_loop(
         pending = [*messages, {"role": "user", "content": text}]
         retry = text
         try:
-            result = await _reply(base, key, pending, conversation, write, opener, dim)
+            result = await _reply(
+                active.base,
+                active.key,
+                pending,
+                conversation,
+                write,
+                active.opener,
+                interactive,
+                include_usage=active.model in ("qwen4", "qwen4-35b-a3b"),
+            )
         except (HTTPError, URLError, ValueError, OSError) as error:
             write(f"\n[error] {error_text(error)}\nUse /retry to try again.")
             continue
@@ -685,12 +921,15 @@ async def _chat_loop(
         generated += stats.get("tokens") or 0
         last, retry = stats, None
         messages = [*pending, {"role": "assistant", "content": answer}]
+        history.sync(messages, write)
         if not metrics:
             if not answer.endswith("\n"):
                 write("")
             continue
         line = format_stats(stats)
-        network = network_summary(status() if status else None)
+        if usage := context_text(stats, active.context):
+            line += f" · {usage}"
+        network = network_summary(active.status() if active.status else None)
         if network:
             line += f" · {network}"
         prefix = "" if answer.endswith("\n") else "\n"

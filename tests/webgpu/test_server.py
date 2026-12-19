@@ -143,7 +143,26 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             response.json()["data"][0]["id"], self.f.spec.model.model_id
         )
+        model = response.json()["data"][0]
+        self.assertNotIn("quantization", model)
+        self.assertNotIn("quantization_source", model)
         self.assertFalse(self.f.engine.calls)
+
+    async def test_model_discovery_reports_launch_quantization(self):
+        app = create_app(
+            self.factory, self.f.spec, self.f.services, self.f.access,
+            launch_quantization="Q4_K_M",
+        )
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.get(
+                "/v1/models", headers={"Authorization": f"Bearer {OWNER}"}
+            )
+        self.assertEqual(response.status_code, 200)
+        model = response.json()["data"][0]
+        self.assertEqual(model["quantization"], "Q4_K_M")
+        self.assertEqual(model["quantization_source"], "launch")
 
     async def test_session_reports_route_for_chat_stats(self):
         # The chat page appends this to each answer's stats line.

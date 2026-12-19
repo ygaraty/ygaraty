@@ -17,6 +17,44 @@ ygaraty status 8765
 ygaraty stop 8765
 ```
 
+To inspect what can be removed from an idle worker, run
+`ygaraty cache clear --remote studio --dry-run`. Review the
+[cache cleanup scope](commands.md#clear-model-caches) before confirming.
+
+## Terminal chat over SSH
+
+To chat here without starting a local model, use a configured worker.
+
+```sh
+ygaraty run qwen3.5-0.8b --remote studio --name coding --terminal-chat --generate 1024
+```
+
+The command waits for startup and warmup, then opens the
+[terminal prompt](commands.md#startup-and-terminal-chat) through the authenticated
+loopback endpoint. It also works with repeated `--remote` flags for a split.
+The coordinator location follows the usual model defaults.
+
+- Use `/quit` or Ctrl-C at the prompt to stop the session this command started.
+  Ctrl-C during generation interrupts only the reply.
+- Press Ctrl-D to detach and keep the API running. Stop it later with
+  `ygaraty stop coding`. Restarting the session does not reopen the prompt.
+- Use `--timeout` to change the startup wait. A timeout or Ctrl-C while
+  waiting leaves the managed session running.
+- Choose one of `--terminal-chat`, `--open-chat` and `--bg`.
+
+## Startup and worker status
+
+When run from an interactive terminal, `ygaraty run MODEL --remote NAME`
+follows startup until ready. For a worker download, it shows the worker
+name, bytes transferred, speed and, when the file size is known, percentage
+per file. Cached weights skip the download. Press Ctrl-C to leave the
+progress display while the session continues.
+
+Use `--bg` for an immediate return, then `ygaraty ps --watch` or
+`ygaraty status TARGET` for progress. Use `--wait` to follow startup in
+a script. The default readiness timeout is 600 seconds. For a large
+download, increase it with `--timeout 3600`.
+
 `ygaraty remote list` checks up to eight profiles in parallel over SSH.
 It shows the processor and estimated available RAM and VRAM in GiB.
 Apple Silicon shares RAM with the GPU, so the VRAM column says `unified`.
@@ -30,14 +68,43 @@ respond. For `error`, use `ygaraty remote check NAME` to diagnose SSH
 authentication, host trust or probe failures. Listing does not start a model.
 
 - `ygaraty remote list --json` includes live readings by profile name.
+- `ygaraty remote list --watch` refreshes three seconds after each poll.
+  Add `--json` for one JSON object per poll. Ctrl-C leaves the sessions running.
 - `ygaraty remote list --offline` skips SSH. Add `--json` for the original
   saved profiles without live fields.
+
+The live view includes SSH probe time, cache volume and free space,
+and assignments from this machine's managed sessions. GPU figures show
+peak allocation or allocation at load, when reported. Estimated RAM
+pressure is high below 10% available and moderate below 25%. A possible
+orphan means the host reports more worker processes than this coordinator
+can account for. Another coordinator may own them. Monitoring never stops them.
+
+Runtime and chat comparisons use fingerprints of installed files. A separate
+runtime can provide vision for a running session even if the default
+installation lacks it. On a new SSH launch with a remote coordinator, a
+chat mismatch triggers a temporary copy of the local chat files for that
+session. The worker installation stays unchanged. For runtime mismatches,
+check `ygaraty remote update NAME --dry-run` before updating. An explicit
+`--mode vision` requires image support and a compatible projector.
 
 Add `--port 2222` to **remote add** for a custom SSH port. Replacing a
 name requires `--replace`. Profiles store destinations and ports in
 `$XDG_CONFIG_HOME/ygaraty/remotes.json` (default `~/.config/ygaraty`).
 SSH handles authentication. The check reports runtime, backend, memory,
 free space and cached models. A dry run shows roles without contacting SSH.
+
+Ygaraty checks model aliases before contacting a worker. For example,
+`qwen3.5-0.8B` resolves to `qwen3.5-0.8b`. Explicit Hugging Face repository
+names and paths keep their original spelling.
+
+If the worker’s Hugging Face cache points to a disconnected drive,
+`remote check` reports it offline. In a terminal, `run` asks before fetching
+missing weights and metadata for the selected model into the worker’s
+`~/.cache/ygaraty/hf-internal`. Press Enter to cancel. To allow this in a script,
+use `ygaraty run qwen3.5-0.8b --remote studio --download-to-internal`.
+The original links stay intact. New runs use the configured cache again
+when the drive is connected.
 
 Managed SSH sessions use Python and Ygaraty on each worker, even when
 inference uses a native binary. Inkling-2-Mini uses native workers for
@@ -179,7 +246,11 @@ options before upgrading a host.
 
 For a single remote Metal Mac with up to 24 GiB of unified memory,
 `ygaraty run qwen4-35b-a3b --remote studio` prefers a cached IQ2_S trunk
-with a matching n-gram table. If unavailable, supply a compatible
+with a matching n-gram table. When the external cache is offline, the CLI
+selects IQ2_S and asks before downloading missing files to internal storage.
+During startup, `--wait` shows Hugging Face lookup, connection retries and
+per-file transfer progress once bytes arrive. If the cache is online but
+lacks the compact model, supply a compatible
 `--remote-model` checkpoint or choose an explicit `--quant`. The larger
 Q4_K_M can fail during the first Metal forward pass on this hardware.
 
