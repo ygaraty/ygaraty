@@ -58,6 +58,17 @@ curl "$OPENAI_BASE_URL/models" -H "Authorization: Bearer $OPENAI_API_KEY"
 `GET /v1/models` returns the one configured model, even while it waits for
 contributors. It requires the owner key.
 
+```sh
+curl "$OPENAI_BASE_URL/models" -H "Authorization: Bearer $OPENAI_API_KEY"
+```
+
+When the launch specifies a quantization, `data[0]` includes two optional
+fields, for example `"quantization": "Q4_K_M"` and
+`"quantization_source": "launch"`. The planned setting takes precedence over
+the requested `--quant` value. These fields describe the launch configuration.
+The server does not inspect the weights to verify it. If neither value is
+available, the server omits both fields.
+
 ## Send a message
 
 ```sh

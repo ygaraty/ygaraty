@@ -32,7 +32,8 @@ class ManagedRunTests(unittest.TestCase):
             patch.object(daemon, "_identity", return_value="verified")
         )
         self.enterContext(patch.object(daemon, "_is_alive", return_value=True))
-        self.enterContext(patch("socket.socket"))
+        # Leave asyncio's socket pair intact when terminal chat starts its loop.
+        self.sockets = self.enterContext(patch.object(managed, "socket"))
         self.enterContext(
             patch.object(
                 managed.diagnostics, "_available_ram_gib", return_value=8
@@ -205,12 +206,10 @@ class ManagedRunTests(unittest.TestCase):
     def test_port_in_use_by_external_listener(self):
         import errno
 
-        with patch("socket.socket") as socket:
-            bind = socket.return_value.__enter__.return_value.bind
-            bind.side_effect = [OSError(errno.EADDRINUSE, "busy"), None]
-            self.assertEqual(
-                managed.choose_port("localhost", 8765, {}, False), 8766
-            )
+        bind = self.sockets.socket.return_value.__enter__.return_value.bind
+        bind.side_effect = [OSError(errno.EADDRINUSE, "busy"), None]
+        self.assertEqual(managed.choose_port("localhost", 8765, {}, False), 8766)
+        self.assertEqual(bind.call_count, 2)
 
     def test_capacity_checked_before_start(self):
         with patch.object(

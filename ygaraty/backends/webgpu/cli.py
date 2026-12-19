@@ -272,6 +272,8 @@ def serve(args):
         services,
         access,
         open_status=getattr(args, "open_status", False),
+        launch_quantization=getattr(args, "planned_quant", None)
+        or getattr(args, "quant", None),
     )
     if not getattr(args, "announce", False):
         print_links(args)
