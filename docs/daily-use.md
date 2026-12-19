@@ -243,6 +243,34 @@ suggests models, configured SSH profiles, live session IDs and ports.
 
 Public tunnels and fetching new models still require a network connection.
 
+## Free disk space
+
+Run `ygaraty cache clear --dry-run` to preview local cleanup. If you only
+want to remove one model, use `ygaraty ls` and `ygaraty rm TARGET --dry-run`
+instead. Clearing partial downloads means starting those transfers over.
+
+To clean one SSH worker, replace `studio` with its name from `ygaraty remote list`.
+The interactive command shows the plan before asking for confirmation.
+Press Enter to cancel or type `y` to proceed, as in this example.
+
+```console
+$ ygaraty cache clear --remote studio
+Cache cleanup · preview
+Remote studio · 1.25 GiB · 2 files
+      1.00 GiB  hf/org--demo · 1 file
+    256.00 MiB  hf/org--demo (partial) · 1 file
+Estimated space · 1.25 GiB across 2 files
+Kept · workspaces, keys, profiles, history and shared Hugging Face cache
+Remove 2 files from the listed caches? [y/N] y
+Remote studio · removed 2 files · 1.25 GiB
+Removed 2 files · 1.25 GiB estimated space reclaimed
+```
+
+**`--all` includes this computer and every configured SSH worker.**
+Preview with `ygaraty cache clear --all --dry-run` and check for skipped
+hosts. See [Clear model caches](commands.md#clear-model-caches) for the
+files covered, exit codes and scripting options.
+
 ## Switch models and reconnect
 
 Click the model name in the header to switch between connected sessions.

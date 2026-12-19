@@ -119,6 +119,9 @@ printing chat links and credentials.
 | `ygaraty remote list --watch` | Refresh worker resources and session assignments. |
 | `ygaraty models fit` | Estimate RAM and cold-cache disk requirements. |
 | `ygaraty cache [--resume PART] [--json]` | Inspect cache and workspace sizes, partial transfers and prepared bundles. |
+| `ygaraty cache clear [--dry-run]` | [Preview or clear eligible cache files](#clear-model-caches) on this computer. |
+| `ygaraty cache clear --remote NAME` | Clear one configured SSH worker after confirmation. |
+| `ygaraty cache clear --all` | Include this computer and all configured SSH workers. |
 | `ygaraty ls` | List cached models. |
 | `ygaraty rm TARGET [--dry-run]` | Remove a model from Ygaraty’s cache. |
 | `ygaraty ps` | List background sessions, state and IDs. A starting session may still be downloading weights. |
@@ -417,3 +420,35 @@ Retry a pull to resume transfers or use `ygaraty cache --resume PATH` for
 a .gguf.part file in the Ygaraty Hugging Face cache on the main revision.
 Use the exact path from the cache listing. Preview removal with the name
 or path from `ygaraty ls`. Omitting `--dry-run` deletes matching entries.
+
+## Clear model caches
+
+Start with a preview. The default scope is this computer. Replace `studio`
+with a configured SSH worker name for a remote preview.
+
+```sh
+ygaraty cache clear --dry-run
+ygaraty cache clear --remote studio --dry-run
+ygaraty cache clear --all --dry-run
+```
+
+The preview shows a file count and estimated size for each host and cache
+group. Partial downloads are labeled separately. Disk space recovered can
+differ from the estimate on compressed or copy-on-write filesystems.
+
+Remove `--dry-run` to review the plan and confirm deletion. Press Enter to
+cancel. **`--all` includes this computer and every configured SSH worker.**
+The command skips a busy or unreachable host and checks again for activity
+and changed files before deleting. Other eligible hosts can still be cleaned.
+A skipped host or incomplete deletion returns exit code 1. Run the preview
+again before retrying.
+
+Cleanup covers recognized GGUF weights, projectors, download metadata,
+partial downloads, cached split stages and native builds. It includes a
+configured external cache and the internal fallback cache. Later launches
+may need to download weights or rebuild binaries. Workspaces, credentials,
+profiles, history, shared Hugging Face Hub files and unrecognized files
+remain intact. Files linked into cache folders are skipped.
+
+For scripts, `--dry-run --json` returns the plan. `--yes` confirms deletion
+without a prompt. Add `--json` for per-host results and total removed bytes.

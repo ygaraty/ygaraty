@@ -17,6 +17,10 @@ ygaraty status 8765
 ygaraty stop 8765
 ```
 
+To inspect what can be removed from an idle worker, run
+`ygaraty cache clear --remote studio --dry-run`. Review the
+[cache cleanup scope](commands.md#clear-model-caches) before confirming.
+
 ## Terminal chat over SSH
 
 To chat here without starting a local model, use a configured worker.

@@ -24,7 +24,7 @@ HELP = """Manage models
   models info NAME     Show the source, quantization and validation
   pull MODEL           Download GGUF weights
   ls                   List cached models
-  cache                Inspect disk usage and incomplete downloads
+  cache                Inspect disk usage or use cache clear --dry-run
   rm TARGET            Remove a model from Ygaraty's cache
 
 Manage sessions

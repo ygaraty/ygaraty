@@ -87,7 +87,7 @@ def lookup(name):
     return profile
 
 
-def ssh(profile, *forward, split=False, downloads=False):
+def ssh(profile, *forward, split=False, downloads=False, cleanup=False):
     validate(profile)
     options = [
         "ssh",
@@ -112,11 +112,8 @@ def ssh(profile, *forward, split=False, downloads=False):
     if profile.get("port"):
         options += ["-p", str(profile["port"])]
     # Only static program text goes through a shell. All data travels on stdin.
-    peer = (
-        Path(__file__)
-        .with_name("split_peer.py" if split else "remote_peer.py")
-        .read_text()
-    )
+    script = "split_peer.py" if split else "remote_peer.py"
+    peer = Path(__file__).with_name("cache_peer.py" if cleanup else script).read_text()
     if downloads:
         from .remote_peer import DOWNLOAD_HOOK
 

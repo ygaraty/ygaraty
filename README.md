@@ -189,6 +189,7 @@ See [daily use and offline chat](docs/daily-use.md) or
 | `ygaraty models` | Compare default quantizations, download sizes and estimated RAM |
 | `ygaraty models info NAME` | Show the Hugging Face source and validation evidence |
 | `ygaraty pull / ls / rm` | Download, list, or remove locally cached GGUF models |
+| `ygaraty cache clear --dry-run` | [Preview local cleanup](docs/daily-use.md#free-disk-space) with file counts and estimated space savings |
 | `ygaraty cache` | Inspect disk usage, partial downloads and prepared bundles |
 | `ygaraty ps / status / open / logs / stop` | Manage background (`--bg`) sessions |
 | `ygaraty connect` | Print ready-to-paste client configs for `curl`, OpenAI SDK, Cursor, Continue |
