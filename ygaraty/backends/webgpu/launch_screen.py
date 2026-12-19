@@ -45,6 +45,53 @@ class Style:
         return self(text, "33")
 
 
+def run_details(args, worker, ready=None):
+    from pathlib import Path
+
+    model = Path(getattr(args, "model", None) or getattr(args, "model_id", "model")).name
+    quant = getattr(args, "planned_quant", None) or getattr(args, "quant", None)
+    context = getattr(args, "planned_context", None) or getattr(args, "context", None)
+    tokens = getattr(args, "planned_tokens", None) or getattr(args, "generate", None)
+    estimate = getattr(args, "estimate", None)
+    fields = [model, worker]
+    if quant:
+        fields.append(quant)
+    if estimate:
+        fields.append(f"~{estimate / 2**30:.2f} GiB")
+    if context:
+        fields.append(f"{context:,}-token context")
+    if tokens:
+        fields.append(f"{tokens:,} max output")
+    if ready:
+        fields.append(ready.strip())
+    import shutil
+    import textwrap
+
+    text = " · ".join(fields)
+    if getattr(sys.stdout, "isatty", lambda: False)():
+        return textwrap.fill(text, max(20, shutil.get_terminal_size().columns - 1),
+                             initial_indent="  ", subsequent_indent="  ")
+    return "  " + text
+
+
+def background_summary(entry, *, open_chat, args=None):
+    """Report supervisor startup separately from model readiness."""
+    style = Style(sys.stdout)
+    sid = entry["id"]
+    print(f"{style.bold('Started background session')} {sid} (pid {entry['pid']})")
+    if args is not None:
+        print(run_details(args, entry.get("remote") or "local"))
+        print(f"  Port      {entry['port']} · starting")
+    if getattr(args, "terminal_chat", False):
+        print("  Chat      Terminal prompt when ready")
+    elif open_chat:
+        print("  Chat      Opens automatically when available")
+    else:
+        print(f"  Chat      ygaraty open {sid}")
+    for label, command in (("Status", "status"), ("API", "api"), ("Logs", "logs"), ("Stop", "stop")):
+        print(f"  {label:<8}  ygaraty {command} {sid}", flush=True)
+
+
 def gigabytes(value):
     return (
         f"{value / 1e9:.1f} GB" if value >= 10e9 else f"{value / 1e9:.2f} GB"
@@ -134,8 +181,7 @@ def run_links(args, links):
 
 def run_ready(args, elapsed, terminal, style):
     parts = [style.good(f"✓ Ready in {elapsed:.1f}s")]
-    if getattr(args, "context", None):
-        parts.append(f"{args.context:,}-token context")
+
     if terminal:
         parts.append(style.dim("/help  /links  /exit"))
     return "  " + " · ".join(parts)

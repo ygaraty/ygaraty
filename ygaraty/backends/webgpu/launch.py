@@ -101,11 +101,11 @@ def connection_details(args):
 async def announce(session, args):
     """Run after ASGI startup: the link to share, live workers, then chat."""
     from .launch_screen import (
-        Style, Workers, header, ready_lines, run_links, run_ready,
+        Style, Workers, header, ready_lines, run_details, run_links, run_ready,
     )
 
     await asyncio.sleep(0.5)
-    from ..progress import finish_progress
+    from ..progress import finish_progress, stage
     from .daemon import publish_state
 
     links = connection_details(args)
@@ -175,6 +175,25 @@ async def announce(session, args):
     if not live:
         workers.style.tty = False
     started = getattr(args, "startup_started", time.monotonic())
+    from .history import Monitor
+    from .session_view import workers_view
+
+    monitor = Monitor(args)
+
+    def sample():
+        if not monitor.id:
+            return
+        try:
+            if getattr(args, "native_qwen4", False):
+                monitor.update(session.session.chat_status())
+            else:
+                details = session.details()
+                details["workers"] = workers_view(engine_status(session) or {})
+                monitor.update(dict(state=previous, details=details))
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            # Statistics may no longer be available during teardown.
+            return
+
     previous, chat, quitting = None, None, False
     try:
         while True:
@@ -197,7 +216,7 @@ async def announce(session, args):
                     elapsed = time.monotonic() - started
                     if compact:
                         finish_progress()
-                        print(f"  {args.model_id} · " + run_ready(args, elapsed, terminal, style).strip(), flush=True)
+                        print(run_details(args, "local", run_ready(args, elapsed, terminal, style)), flush=True)
                     else:
                         summary = ready_lines(
                             args, display, elapsed, terminal or chat is not None, style
@@ -218,6 +237,10 @@ async def announce(session, args):
                                 base,
                                 owner,
                                 status=lambda: engine_status(session),
+                                model=getattr(args, "model_id", None),
+                                context=getattr(getattr(session, "engine", None), "capacity", None)
+                                or getattr(args, "planned_context", None)
+                                or getattr(args, "context", None),
                                 links=run_links(args, links),
                                 status_bar=False
                                 if compact or getattr(args, "no_status_bar", False)
@@ -252,7 +275,10 @@ async def announce(session, args):
                         workers.style.tty = False
                 else:
                     print(f"  Session {state}.", flush=True)
+                if compact and state == "unavailable":
+                    stage("Worker", "Waiting for worker and warmup")
                 previous = state
+            sample()
             if not compact and state == "unavailable":
                 workers.draw(engine_status(session))
             if (
@@ -267,6 +293,7 @@ async def announce(session, args):
                 os.kill(os.getpid(), signal.SIGINT)
             await asyncio.sleep(1)
     finally:
+        sample()
         if chat is not None:
             chat.cancel()
 
@@ -521,7 +548,7 @@ def _add_launch_arguments(parser):
         default="127.0.0.1",
         help="Local bind address (public sharing works on loopback)",
     )
-    network.add_argument("--port", type=int, default=8765)
+    network.add_argument("--port", type=int, default=8765, help="Local port (run defaults to the first free port from 8765)")
     # Local by default; --lan for this network, --public for the internet.
     sharing = network.add_mutually_exclusive_group()
     sharing.add_argument(
@@ -551,7 +578,7 @@ def _add_launch_arguments(parser):
     session.add_argument(
         "--open-chat",
         action="store_true",
-        help="Open private chat in this machine's browser",
+        help="Open private chat in this machine's browser. SSH runs continue in the background",
     )
     session.add_argument(
         "--prepare-only",
@@ -612,26 +639,44 @@ def add_parser(commands):
     return parser
 
 
-def add_run_parser(commands):
+def add_run_parser(commands, *, switch=False):
     """Single-command local run: 1 worker + auto-spawned native GPU worker."""
     sub = commands.add_parser(
-        "run",
-        usage="%(prog)s [MODEL] [options]",
+        "switch" if switch else "run",
+        usage="%(prog)s [TARGET] MODEL [options]" if switch else "%(prog)s [MODEL] [options]",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Omit MODEL to choose interactively. Use --dry-run to preview resources.\n\n"
+        description=("Replace a background session on its port and wait for readiness. "
+                     "Put the optional session target before the model. "
+                     "Specify --remote for SSH workers, otherwise the replacement runs locally.")
+                    if switch else "Omit MODEL to choose interactively. Use --dry-run to preview resources.\n\n"
                     "Examples\n  ygaraty run s5-nano\n"
                     "  ygaraty run s5-nano --open-chat\n"
+                    "  ygaraty run qwen3.5-0.8b --remote studio --terminal-chat\n"
+                    "  ygaraty run @coding --wait  # saved profile\n"
                     "  ygaraty run ./model.gguf --bg\n"
                     "  ygaraty run qwen3.8-27b --remote first --remote second --open-chat",
         help="Run a model locally in one command (HF repo, local folder, or alias)",
     )
+    if switch:
+        sub.add_argument("replace_target", metavar="TARGET_OR_MODEL",
+                         help="Replacement model or session target followed by MODEL")
     _add_launch_arguments(sub)
+    if not switch:
+        sub.add_argument("--terminal-chat", action="store_true",
+                         help="Wait for SSH workers and chat here. /quit stops this session, Ctrl-D detaches.")
+    sub.add_argument("--name", help="Unique background session name (implies --bg)")
+    sub.add_argument("--wait", action="store_true",
+                     help="Start in the background and wait for worker readiness and warmup")
+    sub.add_argument("--timeout", type=int, default=600, metavar="SECONDS",
+                     help="Readiness timeout for --wait, --terminal-chat or switch (default 600 seconds)")
     sub.add_argument("--live", action="store_true",
                      help="With --dry-run and multiple --remote workers, inspect cached weights and plan the split over SSH")
     sub.add_argument("--remote", metavar="NAME", action="append",
-                     help="SSH worker profile. Repeat in layer order for a split run with a local coordinator.")
+                     help="SSH worker profile. Repeat in layer order for a split. In a terminal, follow startup until ready unless --bg is set.")
     sub.add_argument("--coordinator", choices=("local", "remote"),
                      help="Qwen4 uses a local coordinator with weights on the SSH worker. Other single-worker runs by name default to remote coordination.")
+    sub.add_argument("--download-to-internal", action="store_true",
+                     help="Allow downloads to the SSH worker's internal cache if its model cache is offline")
     sub.add_argument("--remote-model", help="Model path on the remote (a GGUF file for a local coordinator)")
     sub.set_defaults(contributors=1, local_worker=True, warmup=True)
     return sub
@@ -687,6 +732,13 @@ def run(args):
             prepared = _run(args, quiet_json=True)
         print(prepared)
         return 0
+    from .history import foreground
+
+    with foreground(args):
+        return _start(args)
+
+
+def _start(args):
     if (
         getattr(args, "command", None) == "run"
         and args.contributors == 1
@@ -733,6 +785,7 @@ def _run(args, quiet_json=False):
         os.environ.pop("YGARATY_VISION_PLACEMENT", None)
 
     metadata_repo = None
+    layout = None
     if not (args.bundle or args.bundle_url) and args.checkpoint is None:
         from .checkpoints.source import find_mmproj_gguf, parse_model_ref, resolve_model_source
         ref = parse_model_ref(args.model, quant=getattr(args, "quant", None))
@@ -792,12 +845,12 @@ def _run(args, quiet_json=False):
     contributors = args.contributors
     memory_reports = []  # the estimate per worker, for the launch screen
     if args.workspace is None:
-        args.workspace = default_workspace(
-            args.model,
-            contributors,
-            prepare=not (args.bundle or args.bundle_url),
-        )
-        if args.workspace.name.endswith("-workers-gguf"):
+        from .managed import generation_workspace
+
+        prepare = not (args.bundle or args.bundle_url)
+        path = default_workspace(args.model, contributors, prepare=prepare)
+        args.workspace = generation_workspace(args, path) if prepare else path
+        if path.name.endswith("-workers-gguf"):
             stage(
                 "Workspace",
                 f"Keeping the older remote session. Using {args.workspace}",
@@ -992,7 +1045,11 @@ def _run(args, quiet_json=False):
         raise ValueError(
             "--no-auth is only allowed on loopback (127.0.0.1 / localhost)"
         )
+    launch.history_id = getattr(args, "history_id", None)
     launch.workspace = args.workspace
+    launch.planned_quant = getattr(layout, "quant", None) or getattr(args, "quant", None)
+    launch.planned_tokens = args.generate if args.bundle else setup.generate
+    launch.estimate = sum(row.get("recommended", 0) for row in memory_reports or [])
     launch.model_family = getattr(profile, "family", None) if "profile" in locals() else None
     launch.no_auth = no_auth
     launch.toba = getattr(args, "toba", False)

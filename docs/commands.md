@@ -92,16 +92,36 @@ printing chat links and credentials.
 
 | Command | What it does |
 | --- | --- |
-| `ygaraty doctor [--remote NAME]` | Check local or remote hardware and recommended settings. |
+| `ygaraty doctor [--remote NAME]` | Check local hardware or inspect a worker’s runtime, chat, memory and storage. |
+| `ygaraty doctor --all` | Check every configured SSH worker, including when one fails. |
+| `ygaraty doctor --session TARGET` | Check a managed launch, its recent log and its SSH workers. |
+| `ygaraty diagnose --export [FILE]` | Save an anonymous JSON report locally. Add `--all` to probe SSH workers. |
 | `ygaraty completion SHELL` | Generate a Bash, Zsh or Fish completion script. |
-| `ygaraty run [MODEL]` | Start local chat and the API. Add `--bg` for a background session. |
+| `ygaraty run [MODEL]` | Start local terminal chat and the API. Use `--bg` to detach or `--wait` to detach and wait for readiness. |
+| `ygaraty run MODEL --name NAME` | Give a background session a unique name. Omit `--port` to select an available port. |
+| `ygaraty history [--model MODEL] [--remote NAME]` | List [local run records](daily-use.md#review-and-repeat-runs) newest first. Add `--json` for scripts. |
+| `ygaraty history show RUN_ID` | Show launch settings, duration, exit state and available metrics. Supports `--json`. |
+| `ygaraty history rerun RUN_ID` | Start a new run with saved model settings. Add `--terminal-chat` for an SSH run. |
+| `ygaraty history clear` | Remove finished records after confirmation. Use `--yes` for non-interactive confirmation. |
+| `ygaraty profile save NAME [MODEL]` | Save run settings from a session or define them directly. Use `--from TARGET` to choose a session and `--replace` to overwrite. |
+| `ygaraty profile list [--json]` | Show saved run profiles offline. |
+| `ygaraty run @NAME` | [Reuse a profile](daily-use.md#save-run-profiles) with optional flag overrides. |
+| `ygaraty switch [TARGET] MODEL` | Check a replacement and wait for it on the existing port. Specify `--remote NAME` for SSH. |
 | `ygaraty pull MODEL` | Download GGUF weights to the cache. |
+| `ygaraty run MODEL --remote NAME --terminal-chat` | [Chat in this terminal](ssh.md#terminal-chat-over-ssh) after the SSH workers are ready. Ctrl-D detaches and `/quit` stops the session. |
 | `ygaraty run qwen4-35b-a3b --remote NAME` | [Serve chat locally with Qwen4 weights on the worker](ssh.md#lightweight-qwen4-coordinator). |
 | `ygaraty run MODEL --remote FIRST --remote SECOND` | [Split a model across SSH workers](ssh.md#split-a-model-across-ssh-workers) with a local coordinator. |
 | `ygaraty remote update NAME [--ref REF] [--dry-run]` | Update an installer-managed SSH worker from the public repository. |
 | `ygaraty remote add/list/check/remove` | [Manage SSH profiles](ssh.md) for one or more remote workers. |
+| `ygaraty models --available [--remote NAME]` | List cached registry models and quantizations. |
+| `ygaraty models --fits NAME` | Estimate which default models fit a worker or `local` now. |
+| `ygaraty models info MODEL --remote NAME` | Inspect cache and memory. Repeat `--remote` to compare a split. |
+| `ygaraty remote list --watch` | Refresh worker resources and session assignments. |
 | `ygaraty models fit` | Estimate RAM and cold-cache disk requirements. |
 | `ygaraty cache [--resume PART] [--json]` | Inspect cache and workspace sizes, partial transfers and prepared bundles. |
+| `ygaraty cache clear [--dry-run]` | [Preview or clear eligible cache files](#clear-model-caches) on this computer. |
+| `ygaraty cache clear --remote NAME` | Clear one configured SSH worker after confirmation. |
+| `ygaraty cache clear --all` | Include this computer and all configured SSH workers. |
 | `ygaraty ls` | List cached models. |
 | `ygaraty rm TARGET [--dry-run]` | Remove a model from Ygaraty’s cache. |
 | `ygaraty ps` | List background sessions, state and IDs. A starting session may still be downloading weights. |
@@ -110,8 +130,9 @@ printing chat links and credentials.
 | `ygaraty restart TARGET` | Repeat a managed launch by ID or port. Use `--all` for running sessions only. |
 | `ygaraty reconnect TARGET` | Ask a managed SSH session to rebuild its connections. A failed session relaunches. |
 | `ygaraty open [TARGET] [--copy \| --with TARGET]` | Open web chat, copy its private link or authorize a second trusted loopback session in the same tab. Authenticated links include the owner key. |
-| `ygaraty logs [TARGET]` | Read background logs. Add `--follow` to stream them. |
-| `ygaraty stop [TARGET]` | Stop a background session by ID, port or PID. |
+| `ygaraty logs [TARGET]` | Read background logs. Combine `--errors`, `--follow` and `-n 20` to stream errors after the latest 20 matches. |
+| `ygaraty stop [TARGET]` | Stop a background session by name, ID, unique model, port or PID. |
+| `ygaraty api [TARGET]` | Show the API URL, model ID and state. Use `--copy-url`, `--copy-key` or `--show-key`. |
 | `ygaraty connect [TARGET]` | Print API client examples for a session. |
 | `ygaraty bench MODEL` | Benchmark local decoding. |
 | `ygaraty join [URL]` | Alias for `ygaraty contribute`. |
@@ -182,7 +203,30 @@ ygaraty models info qwen3.5-9b --context 8192 --slots 2
 ygaraty models info qwen3.5-9b --json
 ```
 
-The catalog works offline. Download size is the full default GGUF shard
+Inspect the live inventory without downloading weights or starting workers.
+
+```sh
+ygaraty models --available
+ygaraty models --available --remote studio
+ygaraty models --fits studio --context 8192 --slots 2
+ygaraty models info qwen3-coder-30b --remote studio --remote linux-box --context 4096
+```
+
+These commands cover registry models. Use `ygaraty ls` for arbitrary local
+folders. Add `--json` for the same readings in bytes. Remaining download
+estimates cover default weights, including resumable partial files in the
+Ygaraty download cache. Projectors are reported separately. A cached
+quantization may differ from the default. Memory estimates include text
+state, exclude vision overhead and assume Qwen4's n-gram table stays on disk.
+The disk check conservatively budgets fresh preparation space.
+
+Repeat `--remote` in layer order for a comparison. The recommendation favors
+a single worker with the least to download, then the most memory left.
+For supported one-slot splits, Ygaraty uses the placement planner with a
+cached default GGUF header. Use `run --dry-run --live` for transfer details.
+Prior validation describes earlier measurements on specific hardware.
+
+The basic catalog works offline. Download size is the full default GGUF shard
 total in decimal GB, excluding metadata and optional draft models. The
 single-worker RAM estimate uses GiB. It takes the larger of the registry
 memory floor and the weights plus a runtime allowance (10% or 512 MiB,
@@ -209,6 +253,11 @@ name apps use in API requests.
 
 ## Startup and terminal chat
 
+When a prepared workspace uses a different context or output limit, a local
+GGUF run automatically selects a separate workspace for the new settings.
+The original bundle and keys remain intact. Use `--dry-run` to check the
+selected path. An explicit `--workspace` must match its saved recipe.
+
 A local `ygaraty run` shows the model name, readiness time and context
 size before the chat prompt. Use `/links` for connection details or
 `--request-log` for detailed startup and request logs. With terminal chat
@@ -223,7 +272,14 @@ plain lines. The first ready time includes preparation and worker startup.
 | --- | --- |
 | `/help` | List commands. |
 | `/links` | Show the private web chat link and API connection details. |
-| `/new` or `/reset` | Start a new conversation. |
+| `/multi` | Enter a multiline prompt. Type `/send` or `/cancel` on its own line. |
+| `/model` | Show the active model and context window. |
+| `/switch` | List ready authenticated loopback sessions. Use `/switch TARGET` for an ID, model or port, and `/switch home` to return. Each switch starts a new conversation. |
+| `/copy` | Copy the last answer with its original Markdown. |
+| `/save [FILE]` | Export completed exchanges to a new Markdown file in the specified location or the current directory. |
+| `/history` | List saved chat IDs. Use `/history on` to save this conversation and autosave future exchanges, or `/history off` to stop. |
+| `/resume [ID]` | Restore a conversation by ID or open the most recently saved chat. The next message sends its history to the active model. |
+| `/new`, `/reset` or `/clear` | Start a new conversation. Saved files remain on disk. |
 | `/undo` | Remove the last exchange from the history sent with the next message. |
 | `/retry` | Resend a failed or interrupted message. |
 | `/metrics` | Toggle the summary after each reply. |
@@ -231,7 +287,16 @@ plain lines. The first ready time includes preparation and worker startup.
 | `/stats` or `/net` | Inspect session statistics or worker connections. |
 | Ctrl-C during a reply | Stop displaying the reply and keep the prompt open. The client also requests cancellation when the server supplies a request ID. |
 | Ctrl-D at the prompt | Leave terminal chat and keep the server running. |
-| `/exit`, `/quit` or Ctrl-C at the prompt | Stop the server. |
+| `/exit`, `/quit` or Ctrl-C at the prompt | Stop the original foreground server. Other managed sessions keep running. |
+
+The terminal shows a thinking indicator until the first text arrives. It styles
+headings, bullets, bold text and inline code as text streams in. Fenced code
+uses simple line-by-line syntax highlighting. Set `NO_COLOR=1` for plain
+Markdown. Redirected output also preserves Markdown.
+
+When the server reports usage, the reply summary shows prompt plus output
+tokens against the context limit. Remaining space is approximate because the
+next turn adds message formatting. Use `/last` or `/stats` to check it again.
 
 ## Session page and status
 
@@ -324,7 +389,7 @@ For `ygaraty model prepare`, the equivalent reply option is `--generate`.
 | 3 | `status` only: the server answers but the session is not ready |
 
 `models`, `models list`, `models info`, `status`, `doctor`, `bench`, `cache`, `ls`,
-`ps`, `launch --prepare-only` and previews with `--dry-run` accept `--json`. The `model` subcommands
+`ps`, `profile list`, `launch --prepare-only` and previews with `--dry-run` accept `--json`. The `model` subcommands
 always print JSON results. With `--json`, runtime errors are printed as `{"error": "..."}` on standard output
 as well as on standard error, and progress lines go to standard error.
 `contribute` exits with its contributor process's code.
@@ -355,3 +420,35 @@ Retry a pull to resume transfers or use `ygaraty cache --resume PATH` for
 a .gguf.part file in the Ygaraty Hugging Face cache on the main revision.
 Use the exact path from the cache listing. Preview removal with the name
 or path from `ygaraty ls`. Omitting `--dry-run` deletes matching entries.
+
+## Clear model caches
+
+Start with a preview. The default scope is this computer. Replace `studio`
+with a configured SSH worker name for a remote preview.
+
+```sh
+ygaraty cache clear --dry-run
+ygaraty cache clear --remote studio --dry-run
+ygaraty cache clear --all --dry-run
+```
+
+The preview shows a file count and estimated size for each host and cache
+group. Partial downloads are labeled separately. Disk space recovered can
+differ from the estimate on compressed or copy-on-write filesystems.
+
+Remove `--dry-run` to review the plan and confirm deletion. Press Enter to
+cancel. **`--all` includes this computer and every configured SSH worker.**
+The command skips a busy or unreachable host and checks again for activity
+and changed files before deleting. Other eligible hosts can still be cleaned.
+A skipped host or incomplete deletion returns exit code 1. Run the preview
+again before retrying.
+
+Cleanup covers recognized GGUF weights, projectors, download metadata,
+partial downloads, cached split stages and native builds. It includes a
+configured external cache and the internal fallback cache. Later launches
+may need to download weights or rebuild binaries. Workspaces, credentials,
+profiles, history, shared Hugging Face Hub files and unrecognized files
+remain intact. Files linked into cache folders are skipped.
+
+For scripts, `--dry-run --json` returns the plan. `--yes` confirms deletion
+without a prompt. Add `--json` for per-host results and total removed bytes.

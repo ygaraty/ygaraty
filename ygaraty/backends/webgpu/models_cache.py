@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import shutil
@@ -202,6 +203,10 @@ def cache_inventory():
 
 
 def run_cache(args):
+    if getattr(args, "action", None) == "clear":
+        from .cache_clear import run
+
+        return run(args)
     if getattr(args, "resume", None):
         part = args.resume.expanduser().resolve()
         root = source.hf_cache_root().resolve()
@@ -244,6 +249,15 @@ def add_parsers(commands):
     cache = commands.add_parser("cache", help="Inspect cache and workspace disk usage")
     cache.add_argument("--resume", metavar="PART", type=Path, help="Resume a Ygaraty GGUF .part download")
     cache.add_argument("--json", action="store_true", help="Print the inventory as JSON")
+    actions = cache.add_subparsers(dest="action")
+    clear = actions.add_parser("clear", help="Preview and remove idle Ygaraty model caches",
+                               description="Clear this computer's model downloads, partial files, split stages and native builds. Keeps workspaces, credentials and history.")
+    target = clear.add_mutually_exclusive_group()
+    target.add_argument("--remote", metavar="NAME", help="Only clear a configured SSH worker")
+    target.add_argument("--all", action="store_true", help="Include this computer and every configured SSH worker")
+    clear.add_argument("--dry-run", action="store_true", help="Show eligible files and estimated space without deleting")
+    clear.add_argument("--yes", action="store_true", help="Confirm deletion without a prompt")
+    clear.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Machine-readable results. Requires --dry-run or --yes")
     pull = commands.add_parser("pull", help="Download a Hugging Face GGUF model into the local cache")
     pull.add_argument("model", help="HF repo (org/repo[:QUANT]) or registry alias")
     pull.add_argument("--quant", help="Quantization selector (e.g. IQ2_S, Q4_K_M)")

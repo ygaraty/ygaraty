@@ -272,6 +272,8 @@ def serve(args):
         services,
         access,
         open_status=getattr(args, "open_status", False),
+        launch_quantization=getattr(args, "planned_quant", None)
+        or getattr(args, "quant", None),
     )
     if not getattr(args, "announce", False):
         print_links(args)
@@ -434,6 +436,7 @@ def build_parser():
         diagnostics,
         launch,
         models_cache,
+        profiles,
         remotes,
         status_command,
     )
@@ -442,11 +445,16 @@ def build_parser():
     bootstrap.add_parser(commands)
     launch.add_parser(commands)
     launch.add_run_parser(commands)
+    launch.add_run_parser(commands, switch=True)
     contributors.add_parser(commands)
     daemon.add_parsers(commands)
     diagnostics.add_parsers(commands)
     models_cache.add_parsers(commands)
     remotes.add_parser(commands)
+    from . import history
+
+    profiles.add_parser(commands)
+    history.add_parser(commands)
     init = commands.add_parser(
         "init", help="Create separate owner and contributor credentials"
     )
@@ -537,7 +545,7 @@ def main(argv=None):
 
     from . import (
         bootstrap, catalog, contributors, daemon, diagnostics, launch,
-        models_cache, status_command,
+        models_cache, profiles, status_command,
     )
 
     parser, commands = build_parser()
@@ -557,6 +565,27 @@ def main(argv=None):
             f"unrecognized arguments: {' '.join(extra)}.{hint} "
             f"Run 'ygaraty {args.command} --help'."
         )
+    switching = args.command == "switch"
+    if switching:
+        if len(argv) < 2 or argv[1].startswith("-") or args.model:
+            parser.error("Use ygaraty switch [TARGET] MODEL [options]")
+        if args.model_pos:
+            if len(argv) < 3 or argv[2] != args.model_pos:
+                parser.error("Put TARGET and MODEL before switch options")
+            target = args.replace_target
+            argv = ["run", *argv[2:]]
+        else:
+            target = None
+            argv = ["run", *argv[1:]]
+        args = parser.parse_args(argv)
+    using_profile = args.command == "run" and (args.model_pos or "").startswith("@")
+    if using_profile:
+        try:
+            argv = profiles.expand(argv, args, commands.choices["run"])
+            args = parser.parse_args(argv)
+        except ValueError as error:
+            fail(args, error)
+    defaults = {}
     if args.command in {"launch", "run", "serve"}:
         from .config import config_defaults, find_config
 
@@ -564,11 +593,20 @@ def main(argv=None):
             path = find_config(args)
             if path is not None:
                 sub = commands.choices[args.command]
-                sub.set_defaults(**config_defaults(path, sub))
+                defaults = config_defaults(path, sub)
+                if using_profile and args.remote:
+                    defaults.pop("remote", None)
+                sub.set_defaults(**defaults)
                 args = parser.parse_args(argv)
         except ValueError as error:
             fail(args, error)
     try:
+        if args.command == "history":
+            from . import history
+
+            return history.run(args, commands.choices["run"])
+        if args.command == "profile":
+            return profiles.run(args, commands.choices["run"])
         if args.command == "remote":
             from . import remotes
 
@@ -610,18 +648,38 @@ def main(argv=None):
                 if not args.model:
                     return 0
                 argv = [*argv, "--model", args.model]
+            if args.command == "run":
+                if args.download_to_internal and not args.remote:
+                    raise ValueError("--download-to-internal requires --remote NAME")
+                if not using_profile and args.model and not (
+                    args.bundle or args.bundle_url or args.checkpoint
+                    or args.remote_model or args.gguf != "model.gguf"
+                ):
+                    from .checkpoints.source import parse_model_ref
+                    from .preview import _identity
+
+                    if parse_model_ref(args.model).kind == "registry":
+                        _identity(args.model, args.quant)
+                        args.model = args.model.lower()
+            if using_profile:
+                profiles.validate(args)
             if args.quant == "auto" and not getattr(args, "remote", None):
                 args.quant = catalog.auto_quant(
                     args.model, args.memory_gb, offline=args.dry_run,
                     folder=args.checkpoint, context=args.context, slots=args.slots,
                 )
+            if args.command == "run" and not os.getenv("YGARATY_BACKGROUND_STATE"):
+                from .managed import run
+
+                explicit = "port" in defaults or any(a.split("=")[0] == "--port" for a in argv)
+                return run(argv, args, explicit, switching, target if switching else None)
             if getattr(args, "remote", None):
                 from . import remotes
 
                 return remotes.start(argv, args)
             if getattr(args, "remote_model", None) or getattr(args, "coordinator", "local") == "remote":
                 raise ValueError("Select an SSH worker with --remote NAME")
-            if args.bg and not args.dry_run:
+            if args.bg and not args.dry_run and not os.getenv("YGARATY_BACKGROUND_STATE"):
                 if not args.model:
                     launch.require_model_and_workers(args, "contributors")
                 return daemon.start_background(argv, args)
@@ -638,10 +696,16 @@ def main(argv=None):
             return daemon.run_logs(args)
         if args.command == "open":
             return daemon.run_open(args)
+        if args.command == "diagnose":
+            from .health import export_report
+
+            return export_report(args)
         if args.command == "doctor":
             return diagnostics.run_doctor(args)
         if args.command == "bench":
             return diagnostics.run_bench(args)
+        if args.command == "api":
+            return daemon.run_api(args)
         if args.command == "connect":
             return diagnostics.run_connect(args)
         if args.command == "pull":
@@ -671,6 +735,8 @@ def main(argv=None):
             raise
         fail(args, cause)
     except (ValueError, OSError, KeyError) as error:
+        if switching:
+            args.command = "switch"
         fail(args, error)
     return 0
 

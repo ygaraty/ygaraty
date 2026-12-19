@@ -8,7 +8,164 @@ inspect a reply. After a failed request, `/retry` sends the failed message
 again. Type `/exit` to see the reply count, generated tokens and elapsed
 time and stop the server. Ctrl+D leaves the server running.
 
+For longer prompts, enter `/multi`, paste the text, then type `/send` on
+a separate line. Use `/copy` for the latest answer or `/save notes.md` for the
+conversation. Use `/switch` to see which running sessions you can chat with.
+
+Terminal history starts **off** each time. Use `/history on` to store completed
+exchanges in owner-only plaintext files under `~/.local/state/ygaraty/chats`
+or `$XDG_STATE_HOME/ygaraty/chats`. Messages can contain sensitive data.
+`/history off` stops autosaving and leaves existing files intact.
+
+In a later terminal chat, use `/history` to list IDs and `/resume` to load the
+latest chat. Check `/model` before sending another prompt. Resuming leaves the
+original file intact. With history enabled, the next exchange starts a new file.
+
 ![A complete terminal conversation](assets/terminal.png)
+
+## Review and repeat runs
+
+Use `ygaraty history` to find the ID of an earlier launch. Each attempt gets
+a separate ID, even when you reuse a session name, switch models or restart.
+Replace `RUN_ID` with the first column in the list.
+
+```sh
+ygaraty history
+ygaraty history --model qwen3.5-0.8b
+ygaraty history --remote studio
+ygaraty history show RUN_ID
+ygaraty history rerun RUN_ID
+```
+
+For a remote run, add `--terminal-chat` to the rerun command for a prompt.
+Rerunning uses the stored model settings and the current SSH profiles.
+Normal resource checks, configuration defaults and port selection apply.
+Supply an explicit command for custom checkpoints, bundles or `launch`
+sessions. Use `ygaraty restart TARGET` to restart a managed session on its
+own port.
+
+The CLI records foreground and managed `run` and `launch` attempts on this
+computer. Dry runs, preparation alone and errors before launch are excluded.
+Earlier runs are not imported. Duration includes startup. If a process
+disappears unexpectedly, the recorded end time is when the CLI detects it.
+Status samples provide token totals, average time to first token and decode
+speed when available. Worker allocation at load and the highest reported
+single-worker GPU peak are separate measurements. Some backends omit these
+fields. A crash can lose the latest sample.
+
+The owner-only database is `$XDG_STATE_HOME/ygaraty/runs.sqlite3`, defaulting
+to `~/.local/state/ygaraty/runs.sqlite3`. It includes model and SSH profile
+names. Review those names before sharing output. The database excludes raw
+commands, credentials, private URLs, prompts and answers. Set
+`YGARATY_NO_HISTORY=1` before launch to skip recording new runs.
+`ygaraty history clear` removes finished records. Active sessions, chat files,
+launch profiles, logs, weights and keys remain intact.
+
+## Run several models
+
+```sh
+ygaraty run qwen3.5-0.8b --name quick --wait
+ygaraty run s5-nano --name coding --wait --timeout 300
+ygaraty ps
+ygaraty api coding
+ygaraty open quick --with coding
+```
+
+`--name` and `--wait` each imply a background session. Use a name of
+up to 63 letters, digits, hyphens or underscores, starting with a letter.
+With no explicit port, `run` looks for a free port starting at 8765.
+Concurrent managed sessions have separate workspaces, keys and logs.
+Choose distinct paths if you set `--workspace` yourself.
+
+Check the memory available for both models. Ygaraty compares estimates
+with live memory when another managed session shares the worker. Some
+checkpoints and devices lack estimates. Use `--slots` to set the number
+of simultaneous chats within a single session.
+
+`--wait` waits for readiness including worker warmup. It exits with an
+error on failure or after the readiness timeout (600 seconds by default).
+A timeout leaves the session running. Check `ygaraty status coding` or stop
+it with `ygaraty stop coding`. For an immediate return use `--bg` alone.
+
+## Save run profiles
+
+A profile is a reusable set of model settings. A session is a running process
+with its own port, keys and workspace. Saving or editing a profile leaves
+running sessions alone.
+
+```sh
+# Capture the managed session named coding, or copy it under another name
+ygaraty profile save coding
+ygaraty profile save work --from coding --generate 1024
+ygaraty profile list
+
+# Define a profile directly, without starting inference
+ygaraty profile save photos qwen3.5-0.8b --remote studio --mode vision --backend metal --context 8192 --generate 1024 --slots 2
+ygaraty run @photos --dry-run
+ygaraty run @photos --name review --wait
+ygaraty switch review @work
+```
+
+With no model or `--from`, `profile save NAME` first looks for a session
+with that name. Otherwise it uses the usual session picker. Use `--from`
+with a session name, port, PID or unique model to select explicitly.
+To replace an existing profile, repeat the save command with `--replace`.
+
+Explicit command-line flags override profile settings. A profile overrides
+matching defaults in `ygaraty.toml`. For example, `run @photos --generate 512`
+changes one launch only. Repeating `--remote` replaces the entire saved
+worker list in the supplied order. A background launch records the expanded
+settings so editing a profile later leaves its restart command intact.
+
+Profiles store model names or local paths, quantization, SSH profile names,
+coordinator, split boundaries, backend, vision mode and placement, context,
+reply limit and slots. SSH destinations and credentials stay separate.
+Each launch chooses a free port by default. Supply `--name`, `--wait`,
+`--open-chat` and download permissions at launch as needed.
+
+Profiles are private JSON files in `$XDG_CONFIG_HOME/ygaraty/profiles`
+(default `~/.config/ygaraty/profiles`). `ygaraty profile list --json`
+reads them offline. The CLI checks saved worker names and model settings
+before launch. Worker availability and runtime support are checked on
+connection.
+
+## Replace one model
+
+```sh
+ygaraty switch coding bienenelfe-mini --remote studio --generate 1024
+ygaraty api coding
+```
+
+This checks the replacement before stopping `coding`, keeps its port and
+name, and waits for the replacement. Specify the new worker and settings
+each time. Omitting `--remote` selects this computer. The API key can
+change, so refresh the client credentials. Other sessions keep running.
+
+With one active session you can omit the target. With several, use
+`ygaraty ps` to identify the target or select it interactively. Worker
+memory may take time to return. If a replacement fails after shutdown,
+follow the printed `ygaraty restart` command to restore the previous
+launch. Stop any replacement still occupying the port first.
+
+## Connect an API client
+
+For a background session, run `ygaraty api` to see the OpenAI-compatible
+base URL, model ID and state. Wait for `ready` before sending requests.
+The key is hidden by default. To paste these values into a client, copy
+one at a time.
+
+```sh
+ygaraty api 8765 --copy-url
+ygaraty api 8765 --copy-key
+```
+
+`ygaraty api 8765 --show-key` prints only the private owner key. Keep it
+out of shared logs. For client examples use `ygaraty connect 8765`.
+An unauthenticated session needs no key.
+
+You can also select a running session by its unique model name, for
+example `ygaraty api qwen4` or `ygaraty stop qwen4`. When several
+sessions use that model, choose a port or session ID from `ygaraty ps`.
 
 ## Chat in a browser
 
@@ -85,6 +242,34 @@ suggests models, configured SSH profiles, live session IDs and ports.
    fonts, syntax coloring and math rendering locally.
 
 Public tunnels and fetching new models still require a network connection.
+
+## Free disk space
+
+Run `ygaraty cache clear --dry-run` to preview local cleanup. If you only
+want to remove one model, use `ygaraty ls` and `ygaraty rm TARGET --dry-run`
+instead. Clearing partial downloads means starting those transfers over.
+
+To clean one SSH worker, replace `studio` with its name from `ygaraty remote list`.
+The interactive command shows the plan before asking for confirmation.
+Press Enter to cancel or type `y` to proceed, as in this example.
+
+```console
+$ ygaraty cache clear --remote studio
+Cache cleanup · preview
+Remote studio · 1.25 GiB · 2 files
+      1.00 GiB  hf/org--demo · 1 file
+    256.00 MiB  hf/org--demo (partial) · 1 file
+Estimated space · 1.25 GiB across 2 files
+Kept · workspaces, keys, profiles, history and shared Hugging Face cache
+Remove 2 files from the listed caches? [y/N] y
+Remote studio · removed 2 files · 1.25 GiB
+Removed 2 files · 1.25 GiB estimated space reclaimed
+```
+
+**`--all` includes this computer and every configured SSH worker.**
+Preview with `ygaraty cache clear --all --dry-run` and check for skipped
+hosts. See [Clear model caches](commands.md#clear-model-caches) for the
+files covered, exit codes and scripting options.
 
 ## Switch models and reconnect
 

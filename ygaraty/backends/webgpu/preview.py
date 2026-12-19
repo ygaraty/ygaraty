@@ -243,6 +243,10 @@ def plan(args):
             args.bundle or args.bundle_url or name_for_workspace == "qwen4"
         ),
     )
+    if not (serve or args.workspace or args.bundle or args.bundle_url or qwen4):
+        from .managed import generation_workspace
+
+        workspace = generation_workspace(args, workspace)
     free = _available(source.hf_cache_root() if download != 0 else workspace)
     from .storage import preparation_bytes, check_space
 

@@ -14,7 +14,7 @@ import time
 import uuid
 import webbrowser
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 
 def sessions_file() -> Path:
@@ -88,6 +88,9 @@ def load_sessions(prune: bool = True) -> dict[str, dict]:
              and ("identity" not in v or v["identity"] == _identity(v["pid"]))}
     if len(alive) != len(data):
         for sid in data.keys() - alive.keys():
+            from .history import finish
+
+            finish(data[sid].get("history_id"), "unexpected_exit")
             record_failure(data[sid])
             _forget_state(data[sid])
         save_sessions(alive)
@@ -121,11 +124,15 @@ def _forget_state(entry):
     if path.parent == sessions_file().parent and re.fullmatch(r"startup-[0-9a-f]{32}\.json", path.name):
         path.unlink(missing_ok=True)
         path.with_suffix('.reconnect').unlink(missing_ok=True)
+        path.with_suffix('.progress').unlink(missing_ok=True)
 
 
-def unregister_session(sid: str) -> None:
+def unregister_session(sid: str, reason="stopped") -> None:
     data = load_sessions(prune=False)
     if sid in data:
+        from .history import finish
+
+        finish(data[sid].get("history_id"), reason)
         _forget_state(data.pop(sid))
         save_sessions(data)
 
@@ -204,34 +211,56 @@ def start_background(argv: list[str], args, *, remote_job=None) -> int:
             slug, workers, prepare=not (args.bundle or args.bundle_url)
         )
     workspace = Path(workspace).expanduser().resolve()
+    if any(Path(row["workspace"]).resolve() == workspace
+           for row in load_sessions().values() if row.get("workspace")):
+        raise ValueError("Workspace already in use. Choose another --workspace.")
     workspace.mkdir(parents=True, exist_ok=True)
     log_path = workspace / "ygaraty.log"
 
     from .recovery import recipe
 
-    restart = recipe(argv, remote_job)
     remote = getattr(args, "remote", None)
-    sid = f"{slug}-{port}"
+    name = getattr(args, "name", None)
+    sid = name or f"{slug}-{port}"
+    # Pin automatic choices for the child process and for restart.
+    if not any(a.split("=")[0] == "--port" for a in argv):
+        argv = [*argv, "--port", str(port)]
+    if not remote_job and not any(a.split("=")[0] == "--workspace" for a in argv):
+        argv = [*argv, "--workspace", str(workspace)]
+    restart = recipe(argv, remote_job)
+    if restart and argv[0] == "run":
+        from .profiles import settings
+
+        restart["settings"] = settings(args)
     metadata = dict(
-        id=sid, model=model, host=host, port=port, restart=restart,
+        id=sid, name=name, model=model, host=host, port=port, restart=restart,
+        estimated_bytes=getattr(args, "estimate", None),
         remote=",".join(remote) if isinstance(remote, list) else remote,
         coordinator=getattr(args, "coordinator", None) or "local",
         workspace=str(workspace), log_file=str(log_path), started_at=int(time.time()),
     )
+    if sid in load_sessions():
+        raise ValueError(f"Session {sid} already exists. Choose another name.")
     cmd = build_background_command(argv)
     state_file = sessions_file().parent / f"startup-{uuid.uuid4().hex}.json"
     state_file.parent.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, YGARATY_BACKGROUND_STATE=str(state_file))
+    from . import history
+
+    run_id = uuid.uuid4().hex[:12]
+    env["YGARATY_RUN_ID"] = run_id
     if remote_job:
         env["YGARATY_REMOTE_JOB"] = json.dumps(remote_job)
     with open(log_path, "ab") as log_out:
         offset = log_out.tell()
+        metadata["log_offset"] = offset
         os.fchmod(log_out.fileno(), 0o600)
         proc = subprocess.Popen(
             cmd, stdin=subprocess.DEVNULL, stdout=log_out, stderr=subprocess.STDOUT,
             start_new_session=True,
             env=env,
         )
+    metadata["history_id"] = history.begin(args, proc.pid, run_id)
     # A slow download is normal. Return control while the child reports progress.
     try:
         proc.wait(timeout=0.5)
@@ -241,12 +270,15 @@ def start_background(argv: list[str], args, *, remote_job=None) -> int:
         with log_path.open("rb") as log:
             log.seek(offset)
             tail = log.read().decode(errors="replace").splitlines()[-15:]
+        history.finish(metadata["history_id"], "failed")
         record_failure(dict(metadata, pid=proc.pid, state_file=str(state_file)))
         state_file.unlink(missing_ok=True)
+        state_file.with_suffix(".progress").unlink(missing_ok=True)
         raise ValueError(f"Background session exited early (code {proc.returncode}). "
                          f"Log ({log_path}):\n" + redact("\n".join(tail)))
     identity = _identity(proc.pid)
     if remote_job and not identity:
+        history.finish(metadata["history_id"], "failed")
         proc.terminate()
         raise ValueError("Cannot verify remote supervisor identity")
     entry = register_session(dict(
@@ -254,12 +286,10 @@ def start_background(argv: list[str], args, *, remote_job=None) -> int:
         **({"identity": identity} if identity else {}),
         state_file=str(state_file), state="starting", chat_url=None, api_url=None,
     ))
-    print(f"Started background session {entry['id']} (pid {entry['pid']})")
-    if isinstance(remote, list):
-        print(f"  Worker progress: ygaraty status {sid}")
-    print(f"  Open when available: ygaraty open {sid}")
-    print(f"  Logs: {entry['log_file']}  (view: ygaraty logs {entry['id']})")
-    print(f"  Stop: ygaraty stop {entry['id']}")
+    from .launch_screen import background_summary
+
+    args.started_entry = entry
+    background_summary(entry, open_chat=getattr(args, "open_chat", False), args=args)
     return 0
 
 
@@ -272,8 +302,11 @@ def _resolve_target(sessions: dict[str, dict], target: str | None) -> dict:
         if sys.stdin.isatty() and sys.stderr.isatty() and sys.stdout.isatty():
             rows = list(sessions.values())
             for index, row in enumerate(rows, 1):
-                state = current_session(row).get("state", "running")
-                print(f"  {index}. {row['id']}  ·  {state}", file=sys.stderr)
+                current = current_session(row)
+                state = current.get("state", "running")
+                model = Path(current.get("model") or "unknown").name
+                print(f"  {index}. {row['id']}  ·  {model}  ·  {row.get('remote') or 'local'}"
+                      f"  ·  port {row.get('port', '–')}  ·  {state}", file=sys.stderr)
             print("Choose a session number (Enter to cancel): ", end="", file=sys.stderr, flush=True)
             value = sys.stdin.readline().strip()
             if value.isdecimal() and 1 <= int(value) <= len(rows):
@@ -286,6 +319,16 @@ def _resolve_target(sessions: dict[str, dict], target: str | None) -> dict:
     for entry in sessions.values():
         if str(entry.get("pid")) == target or str(entry.get("port")) == target:
             return entry
+    matches = [
+        row for row in sessions.values()
+        if target in (row.get("model"), current_session(row).get("model"))
+        or (target == "qwen4" and row.get("model") == "qwen4-35b-a3b")
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        ids = ", ".join(sorted(row["id"] for row in matches))
+        raise ValueError(f"Multiple sessions for {target!r} ({ids}). Choose a port or session ID.")
     ids = ", ".join(sorted(sessions))
     raise ValueError(f"Unknown session {target!r}. Running: {ids}. Check ygaraty ps --failed for earlier exits.")
 
@@ -302,6 +345,13 @@ def _fmt_uptime(started_at: int) -> str:
 
 
 def add_parsers(commands):
+    api = commands.add_parser("api", help="Show the API base URL, model and authentication mode")
+    api.add_argument("target", nargs="?", help="Session ID, unique model name, port, or PID")
+    mode = api.add_mutually_exclusive_group()
+    mode.add_argument("--copy-key", action="store_true", help="Copy the owner key to the clipboard")
+    mode.add_argument("--copy-url", action="store_true", help="Copy the API base URL")
+    mode.add_argument("--show-key", action="store_true", help="Print only the private owner key to stdout")
+
     ps = commands.add_parser("ps", help="List running background Ygaraty sessions")
     ps.add_argument("--json", action="store_true", help="Output sessions as JSON")
 
@@ -312,21 +362,22 @@ def add_parsers(commands):
         action = commands.add_parser(name, help="Restart a managed session" if name == "restart"
                                      else "Recover an SSH session")
         target = action.add_mutually_exclusive_group()
-        target.add_argument("target", nargs="?", help="Session ID, port, or PID")
+        target.add_argument("target", nargs="?", help="Session ID, unique model name, port, or PID")
         if name == "restart":
             target.add_argument("--all", action="store_true", help="Restart all running sessions")
 
     stop = commands.add_parser("stop", help="Stop a background Ygaraty session")
-    stop.add_argument("target", nargs="?", help="Session ID, port, or PID (optional if only one is running)")
+    stop.add_argument("target", nargs="?", help="Session ID, unique model name, port, or PID (optional if only one is running)")
     stop.add_argument("--all", action="store_true", help="Stop all running background sessions")
 
     logs = commands.add_parser("logs", help="Show logs for a background Ygaraty session")
-    logs.add_argument("target", nargs="?", help="Session ID, port, or PID")
+    logs.add_argument("target", nargs="?", help="Session ID, unique model name, port, or PID")
     logs.add_argument("-n", "--lines", type=int, default=50, help="Number of trailing lines (default: 50)")
+    logs.add_argument("--errors", action="store_true", help="Only show error lines, counting matches before applying --lines")
     logs.add_argument("-f", "--follow", action="store_true", help="Follow log output")
 
     op = commands.add_parser("open", help="Open a running background session's web chat in your browser")
-    op.add_argument("target", nargs="?", help="Session ID, port, or PID")
+    op.add_argument("target", nargs="?", help="Session ID, unique model name, port, or PID")
     mode = op.add_mutually_exclusive_group()
     mode.add_argument("--with", dest="peer", metavar="TARGET",
                       help="Authorize this local chat tab to use a second trusted session")
@@ -385,16 +436,16 @@ def _print_sessions(args, seen=None):
         if failed_sessions():
             print("See recent failures with ygaraty ps --failed.")
         return 0
-    rows = [("SESSION", "STATE", "PORT", "PID", "WORKER", "UP")]
+    rows = [("SESSION", "MODEL", "STATE", "PORT", "PID", "WORKER", "UP")]
     failed = []
     for entry in sessions.values():
         if entry.get("state") == "failed":
             failed.append(entry["id"])
-            rows.append((entry["id"], "failed", str(entry["port"]), "–",
+            rows.append((entry["id"], Path(entry.get("model") or "–").name, "failed", str(entry["port"]), "–",
                          entry.get("remote") or "local", "–"))
             continue
         rows.append((
-            entry["id"], entry.get("state", "running"), str(entry["port"]),
+            entry["id"], Path(entry.get("model") or "–").name, entry.get("state", "running"), str(entry["port"]),
             str(entry["pid"]), entry.get("remote") or "local", _fmt_uptime(entry.get("started_at", 0)),
         ))
     from .launch_screen import Style
@@ -402,15 +453,19 @@ def _print_sessions(args, seen=None):
     style = Style(sys.stdout)
     widths = [max(map(len, column)) for column in zip(*rows)]
     if seen is not None:
-        widths[1] = max(widths[1], len("reconnecting"))
+        widths[2] = max(widths[2], len("reconnecting"))
     colors = {"ready": "32", "loading": "33", "starting": "33",
               "preparing": "33", "reconnecting": "36", "failed": "31",
               "unavailable": "31"}
     for row in rows:
         cells = [v.ljust(n) for v, n in zip(row, widths)]
-        if row[1] in colors:
-            cells[1] = style(cells[1], colors[row[1]])
+        if row[2] in colors:
+            cells[2] = style(cells[2], colors[row[2]])
         print("  ".join(cells).rstrip())
+    for row in sessions.values():
+        for stage in row.get("stages", []):
+            if stage.get("state", "").startswith("download "):
+                print(f"  {row['id']} · {stage['name']} · {stage['state']}")
     for sid in failed:
         print(f"  Inspect with ygaraty logs {sid}")
     return 0
@@ -444,6 +499,11 @@ def _stop_entry(entry):
     if "identity" in entry:
         if not entry["identity"] or entry["identity"] != _identity(entry["pid"]):
             raise ValueError("Supervisor changed. Refusing to stop another process.")
+        if entry.get("remote") and entry.get("history_id"):
+            from . import dashboard, history
+
+            # Capture short turns completed between the supervisor's polls.
+            dashboard.workers(current_session(entry), history.Monitor(run_id=entry["history_id"]))
         return _terminate_pid(entry["pid"], entry["identity"])
     return _terminate_pid(entry["pid"])
 
@@ -478,18 +538,25 @@ def run_logs(args) -> int:
 
     if args.lines < 0:
         raise ValueError("--lines must be zero or greater")
+    from .health import is_error
+
+    errors = getattr(args, "errors", False)
     follow = getattr(args, "follow", False) and entry["id"] in sessions
     try:
         with log_path.open(encoding="utf-8", errors="replace") as stream:
             # One file handle prevents losing output between tail and follow.
+            tail = deque(maxlen=args.lines)
+            pending = ""
             if args.lines:
-                tail = deque(stream, maxlen=args.lines)
+                for line in stream:
+                    if follow and not line.endswith("\n"):
+                        pending = line
+                        if not errors and len(tail) == args.lines:
+                            tail.popleft()
+                    elif not errors or is_error(line):
+                        tail.append(line)
             else:
                 stream.seek(0, os.SEEK_END)
-                tail = deque()
-            pending = ""
-            if follow and tail and not tail[-1].endswith("\n"):
-                pending = tail.pop()
             for line in tail:
                 print(redact(line.rstrip("\n")), flush=follow)
             while follow:
@@ -497,14 +564,17 @@ def run_logs(args) -> int:
                 if line:
                     pending += line
                     if pending.endswith("\n"):
-                        print(redact(pending), end="", flush=True)
+                        if not errors or is_error(pending):
+                            print(redact(pending), end="", flush=True)
                         pending = ""
                     continue
                 if not _is_alive(entry["pid"]) or (
                     entry.get("identity") and entry["identity"] != _identity(entry["pid"])
                 ):
                     # Drain any final writes made between EOF and process exit.
-                    print(redact(pending + stream.read()), end="", flush=True)
+                    for line in (pending + stream.read()).splitlines(keepends=True):
+                        if not errors or is_error(line):
+                            print(redact(line), end="", flush=True)
                     break
                 time.sleep(0.5)
     except KeyboardInterrupt:
@@ -513,6 +583,10 @@ def run_logs(args) -> int:
 
 
 def copy_chat_link(url):
+    copy_to_clipboard(url, "Use Settings → Connection and API key → Copy private link in chat.")
+
+
+def copy_to_clipboard(value, hint):
     """Keep the private fragment out of terminal output and process arguments."""
     system = platform.system()
     if system == "Darwin":
@@ -531,16 +605,58 @@ def copy_chat_link(url):
             continue
         try:
             subprocess.run(
-                [executable, *command[1:]], input=url, text=True, check=True,
+                [executable, *command[1:]], input=value, text=True, check=True,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
             )
             return
         except (OSError, subprocess.SubprocessError):
             continue
-    hint = "Use Settings → Models & export → Copy private link in chat."
     if system == "Linux":
         hint += " For CLI copying, install wl-clipboard, xclip or xsel in a desktop session."
     raise ValueError(f"Clipboard unavailable. {hint}")
+
+
+def api_model(row):
+    # Older remote supervisors publish the launch alias instead of the API ID.
+    model = row["model"]
+    return "qwen4" if model == "qwen4-35b-a3b" else model
+
+
+def run_api(args):
+    row = current_session(_resolve_target(load_sessions(), args.target))
+    sid = row["id"]
+    url = row.get("api_url")
+    if not url or row.get("state") in {"failed", "reconnecting"}:
+        raise ValueError(f"API unavailable. Check ygaraty status {sid}.")
+    if args.copy_url:
+        copy_to_clipboard(url, f"Run ygaraty api {sid} to view the URL.")
+        print(f"API URL copied for {sid}.")
+    elif args.copy_key or args.show_key:
+        if row.get("no_auth"):
+            raise ValueError(f"{sid} runs without authentication. No API key is required.")
+        fragment = urlsplit(row.get("chat_url") or "").fragment
+        key = parse_qs(fragment).get("key", [""])[0]
+        if not key:
+            try:
+                key = (Path(row["workspace"]) / "keys" / "owner.key").read_text().strip()
+            except (OSError, KeyError):
+                raise ValueError(f"Owner key unavailable. Check ygaraty status {sid}.") from None
+        if not key:
+            raise ValueError(f"Empty owner key for {sid}.")
+        if args.show_key:
+            print(key)
+        else:
+            copy_to_clipboard(key, "Copy the key from chat settings.")
+            print(f"API key copied for {sid}.")
+    else:
+        print(f"Base URL  {url}")
+        print(f"Model     {api_model(row)}")
+        print(f"State     {row.get('state', 'running')}")
+        if row.get("no_auth"):
+            print("API key   Not required")
+        else:
+            print(f"API key   ********  (ygaraty api {sid} --copy-key)")
+    return 0
 
 
 def local_chat(row):

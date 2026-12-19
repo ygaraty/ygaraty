@@ -13,6 +13,86 @@ import tempfile
 from pathlib import Path
 
 
+# Older installed workers can mistake a macOS resource fork for the actual
+# quant. Apply the same exclusion during SSH inventory and in the run child.
+CACHE_HOOK = r"""
+from ygaraty.backends.webgpu.checkpoints import source as _cache_source
+if not hasattr(_cache_source, "_is_appledouble") and hasattr(_cache_source, "_group_gguf_paths"):
+    _original_group = _cache_source._group_gguf_paths
+    def _group_models(paths):
+        return _original_group([p for p in paths if not p.name.startswith("._")])
+    _cache_source._group_gguf_paths = _group_models
+"""
+
+# Ship the callback with the SSH peer so older installed workers also report
+# progress. Only fixed phase codes and numbers share the pipe with the key or JSON.
+DOWNLOAD_HOOK = CACHE_HOOK + r"""
+import os
+from ygaraty.backends.webgpu.checkpoints import source as _download_source
+
+def _report_download(done, total, rate):
+    frame = f"@download {done:d} {total:d} {rate:.2f}\n"
+    os.write(_download_fd, frame.encode("ascii"))
+
+_download_source.transfer = _report_download
+
+import http.client
+import socket
+import urllib.request
+
+def _connect_worker(address, timeout, source_address=None):
+    # A black-holed route can otherwise consume the full read timeout per IP.
+    addresses = socket.getaddrinfo(*address, type=socket.SOCK_STREAM)
+    if not addresses:
+        raise OSError("No address for worker download")
+    # Try the other address family before retrying the same broken route.
+    alternate = next((i for i, a in enumerate(addresses) if a[0] != addresses[0][0]), None)
+    if alternate is not None:
+        addresses.insert(1, addresses.pop(alternate))
+    for i, (family, kind, proto, _, target) in enumerate(addresses):
+        try:
+            sock = socket.socket(family, kind, proto)
+            try:
+                sock.settimeout(min(2, timeout) if i + 1 < len(addresses) else timeout)
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(target)
+                sock.settimeout(timeout)
+                return sock
+            except BaseException:
+                sock.close()
+                raise
+        except OSError:
+            if i + 1 == len(addresses):
+                raise
+            os.write(_download_fd, b"@retry\n")
+
+class _WorkerHTTPS(http.client.HTTPSConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _connect_worker
+
+class _WorkerHandler(urllib.request.HTTPSHandler):
+    def https_open(self, request):
+        return self.do_open(_WorkerHTTPS, request)
+
+def _worker_open(request, timeout):
+    phase = b"@metadata\n" if request.selector.startswith("/api/") else b"@connecting\n"
+    os.write(_download_fd, phase)
+    return urllib.request.build_opener(_WorkerHandler()).open(request, timeout=timeout)
+
+def _with_worker_opener(fn):
+    def call(*args, **kwargs):
+        if kwargs.get("opener") is None:
+            kwargs["opener"] = _worker_open
+        return fn(*args, **kwargs)
+    return call
+
+_download_source._list_hf_ggufs = _with_worker_opener(_download_source._list_hf_ggufs)
+_download_source._download_hf_file = _with_worker_opener(_download_source._download_hf_file)
+"""
+
+
 def compact_qwen4():
     """Find a cached IQ2_S trunk and matching PLE table."""
     from ygaraty.backends.webgpu.checkpoints.qwen4_ple import NgramConfig
@@ -22,6 +102,8 @@ def compact_qwen4():
     for first in sorted(
         models.glob("qwen4-35b-a3b*/*IQ2_S-00001-of-00002.gguf")
     ):
+        if first.name.startswith("._"):
+            continue
         header = read_header(first)
         config = NgramConfig.from_header(header)
         rows = max(o + n for o, n in zip(config.offsets, config.sizes))
@@ -32,7 +114,7 @@ def compact_qwen4():
             first.with_name(first.name.replace("-00001-", "-00002-")),
             *sorted(models.glob("qwen4-35b-a3b/*/*-00002-of-*.gguf")),
         ]:
-            if not path.is_file():
+            if path.name.startswith("._") or not path.is_file():
                 continue
             table = read_header(path).tensors.get(
                 "per_layer_token_embd.weight"
@@ -53,7 +135,7 @@ def compact_qwen4():
 
 
 def diagnostics_tail(text):
-    """The peer's stdout is reserved for its private handshake."""
+    """Keep process diagnostics separate from progress and the private handshake."""
     for line in text.splitlines()[-60:]:
         if re.search(
             r"(?i)key|https?://|secret|bearer|password|token\s*[:=]"
@@ -193,6 +275,110 @@ def gpu_memory(report):
     return memory, available, shared, shared_free
 
 
+CHAT_FILES = ("session_chat.html", "public_chat.mjs", "sw.js", "session_stats_view.mjs",
+              "vendor/favicon.png", "vendor/ygaraty-symbol.svg", "vendor/ui.css",
+              "vendor/chat.webmanifest", "vendor/chat192.png", "vendor/chat512.png")
+
+
+def fingerprints(root):
+    import hashlib
+
+    def digest(paths):
+        h = hashlib.sha256()
+        for path in paths:
+            try:
+                h.update(hashlib.sha256(path.read_bytes()).digest())
+            except OSError:
+                return None
+        return h.hexdigest()[:16]
+
+    return dict(chat_hash=digest(root / "browser" / name for name in CHAT_FILES),
+                runtime_hash=digest(root / name for name in ("server.py", "factory.py", "http_api.py",
+                                                              "model_registry.py", "models.toml")),
+                vision=(root.parent.parent / "multimodal/metal_vision.py").is_file())
+
+
+def chat_payload(root):
+    import base64
+
+    return {name: base64.b64encode((root / "browser" / name).read_bytes()).decode("ascii")
+            for name in CHAT_FILES}
+
+
+def stage_chat(root, folder, files):
+    """Overlay only packaged chat assets in a private, per-lease directory."""
+    import base64
+
+    if set(files) != set(CHAT_FILES):
+        raise ValueError("Invalid chat asset list")
+    target = Path(folder) / "browser"
+    shutil.copytree(root / "browser", target)
+    for name in CHAT_FILES:
+        (target / name).write_bytes(base64.b64decode(files[name], validate=True))
+    return target
+
+
+CHAT_HOOK = r"""
+import os
+if os.getenv("YGARATY_SESSION_BROWSER"):
+    import sys
+    from pathlib import Path
+    from ygaraty.backends.webgpu import browser_assets
+    browser_assets.BROWSER_ROOT = Path(os.environ["YGARATY_SESSION_BROWSER"])
+    if len(sys.argv) > 2 and sys.argv[2].lower() not in ("qwen4", "qwen4-35b-a3b"):
+        from ygaraty.backends.webgpu import server
+        server.BROWSER = browser_assets.BROWSER_ROOT
+    browser_assets.CHAT_VENDOR.update({
+        "/vendor/favicon.png": ("vendor/favicon.png", "image/png"),
+        "/vendor/ygaraty-symbol.svg": ("vendor/ygaraty-symbol.svg", "image/svg+xml"),
+    })
+"""
+
+
+def dashboard_stats():
+    import importlib.util
+    import platform
+
+    data = {}
+    spec = importlib.util.find_spec("ygaraty")
+    if spec and spec.origin:
+        root = Path(spec.origin).parent / "backends/webgpu"
+        data.update(fingerprints(root))
+    try:
+        # Count scoped worker processes only. Never return arguments or invites.
+        processes = subprocess.check_output(["ps", "-ax", "-o", "command="], text=True, timeout=2)
+        runs = str(Path.home() / ".cache/ygaraty/runs/")
+        data["jobs"] = sum(
+            ("--workspace " + runs in line and "ygaraty" in line and " run " in line)
+            or bool(re.search(r"^\S*python[\d.]* -m ygaraty join --runtime ", line, re.I))
+            for line in processes.splitlines()
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if platform.system() == "Darwin":
+        try:
+            data["total_ram_gib"] = int(subprocess.check_output(
+                ["sysctl", "-n", "hw.memsize"], text=True)) / 2**30
+        except (ValueError, OSError, subprocess.SubprocessError):
+            pass
+    elif platform.system() == "Linux":
+        try:
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                if line.startswith("MemTotal:"):
+                    data["total_ram_gib"] = int(line.split()[1]) / 2**20
+        except (OSError, ValueError, IndexError):
+            pass
+    cache = Path(os.getenv("YGARATY_HF_CACHE_DIR") or "~/.cache/ygaraty/hf").expanduser().resolve()
+    data["offline_cache"] = offline_cache()
+    if cache.parts[:2] == ("/", "Volumes") and len(cache.parts) > 2:
+        data["volume"] = cache.parts[2]
+    while cache != cache.parent and not cache.exists():
+        cache = cache.parent
+    if not data["offline_cache"] and cache.exists():
+        data["cache_free_bytes"] = shutil.disk_usage(cache).free
+    return data
+
+
 def inventory():
     """Lightweight SSH listing, independent of installed Ygaraty and caches."""
     import platform
@@ -225,6 +411,7 @@ def inventory():
     if unified:
         ram, available = available, None
     return dict(
+        **dashboard_stats(),
         processor=processor,
         available_ram_gib=ram,
         available_vram_gib=available,
@@ -233,17 +420,123 @@ def inventory():
     )
 
 
-def check():
+def offline_cache():
+    """Distinguish a missing volume from a normal first download."""
+    configured = Path(os.environ.get("YGARATY_HF_CACHE_DIR") or "~/.cache/ygaraty/hf").expanduser()
+    target = configured.resolve()
+    if target.parent != target and target.parts[:2] == ("/", "Volumes") and len(target.parts) > 2:
+        volume = Path("/Volumes") / target.parts[2]
+        if not volume.is_dir():
+            return volume.name
+    if any(p.is_symlink() and not p.exists() for p in (configured, *configured.parents)):
+        return "external cache"
+    return None
+
+
+def complete_gguf(source, path):
+    tensors = source.read_header(path).tensors.values()
+    return max((t.offset + t.nbytes for t in tensors), default=float("inf")) <= path.stat().st_size
+
+
+def model_files(specs):
+    """Inspect candidate names, sizes and mismatched headers without downloading or writing."""
+    from ygaraty.backends.webgpu.checkpoints import source
+
+    result = {}
+    for spec in specs:
+        repo, quant, size = spec["repo"], spec["quant"], spec["size"]
+        roots = [
+            source.hf_cache_root() / repo.replace("/", "--"),
+            *source.standard_hf_hub_dirs(repo),
+        ]
+        models = Path.home() / ".cache/ygaraty/models"
+        for name in (spec["name"], repo.split("/")[-1], spec["name"] + "-iq2s"):
+            roots.append(models / name)
+        quants, missing = set(), set()
+        projector = False
+        progress = 0
+        for root in roots:
+            if not root.is_dir():
+                continue
+            files = [p for pattern in ("*.gguf*", "*/*.gguf*") for p in root.glob(pattern)
+                     if not p.name.startswith("._") and p.is_file()]
+            weights = []
+            groups = {}
+            partial = {}
+            for path in files:
+                name = path.name.removesuffix(".part")
+                if not name.endswith(".gguf"):
+                    continue
+                try:
+                    length = path.stat().st_size
+                except OSError:
+                    continue
+                if "mmproj" in name.lower():
+                    projector |= path.name == name and length > 0
+                    continue
+                if source._is_sidecar_gguf(name):
+                    continue
+                if path.name == name and length:
+                    weights.append(path)
+                if source._extract_quant(str(path.relative_to(root))) != quant:
+                    continue
+                match = source.SPLIT_RE.match(name)
+                key = path
+                if match:
+                    count = int(match["total"])
+                    if count > 1024:
+                        continue
+                    key = (path.parent, match["stem"], count)
+                    parts = groups.setdefault(key, {})
+                    if name == path.name and length:
+                        parts[int(match["idx"])] = length
+                if path.name != name:
+                    if not path.with_name(name).exists():
+                        partial[key] = partial.get(key, 0) + length
+            for (_, stem, count), parts in groups.items():
+                missing.update(f"{stem}-{i:05d}-of-{count:05d}.gguf"
+                               for i in range(1, count + 1) if i not in parts)
+            for label, first, shards in source._group_gguf_paths(weights):
+                q = source._extract_quant(f"{first.parent.name}/{label}")
+                if not q:
+                    continue
+                try:
+                    total = sum(p.stat().st_size for p in shards)
+                except OSError:
+                    continue
+                if q == quant and total != size:
+                    # An older complete revision can differ from the registry size.
+                    try:
+                        if not all(complete_gguf(source, shard) for shard in shards):
+                            continue
+                    except (OSError, EOFError, ValueError, KeyError):
+                        continue
+                quants.add(q)
+            if root == roots[0]:
+                progress = max((partial.get(key, 0) + sum(groups.get(key, {}).values())
+                                for key in groups.keys() | partial.keys()), default=0)
+        hit = quant in quants
+        result[spec["name"]] = dict(quants=sorted(quants), projector=projector,
+            missing_shards=[] if hit else sorted(missing),
+            remaining_bytes=0 if hit else size - (progress if progress < size else 0))
+    return result
+
+
+def check(specs=None):
+    exec(CACHE_HOOK, {})
     from ygaraty.backends.webgpu import diagnostics, models_cache
 
+    offline = offline_cache()
+    if offline:
+        os.environ["YGARATY_HF_CACHE_DIR"] = str(Path.home() / ".cache/ygaraty/hf-internal")
     report = diagnostics.collect_doctor_report()
     root = Path.home() / ".cache/ygaraty"
-    while not root.exists():
+    while root != root.parent and not root.exists():
         root = root.parent
     from ygaraty.backends.webgpu.checkpoints import source
 
     cache = getattr(source, "hf_cache_root", lambda: root / "hf")().resolve()
-    while not cache.exists():
+    while cache != cache.parent and not cache.exists():
         cache = cache.parent
     runs = Path.home() / ".cache/ygaraty/runs"
     prepared = [p.parent.name for p in runs.glob("*/bootstrap.json")
@@ -308,6 +601,9 @@ def check():
     print(
         json.dumps(
             dict(
+                **fingerprints(Path(cli.__file__).parent),
+                mode_flags=sorted({"--mode", "--vision-placement"} & set(commands["run"]._option_string_actions)) if "run" in commands else [],
+                model_files=model_files(specs) if specs else {},
                 version=version,
                 system=report.get("os"),
                 arch=report.get("arch"),
@@ -329,6 +625,12 @@ def check():
                 gpu_reclaim_gib=report.get("gpu_reclaim_gib"),
                 gpu_reclaim_extra_gib=report.get("gpu_reclaim_extra_gib"),
                 free_bytes=shutil.disk_usage(root).free,
+                offline_cache=offline,
+                metadata_repos=[
+                    folder.name.replace("--", "/")
+                    for folder in cache.glob("*") if (folder / "config.json").is_file()
+                    and (folder / "tokenizer.json").is_file()
+                ] if offline and cache == source.hf_cache_root() else [],
                 cache_free_bytes=shutil.disk_usage(cache).free,
                 shared_disk=cache.stat().st_dev == root.stat().st_dev,
                 prepared=prepared,
@@ -376,7 +678,7 @@ def qwen4_metadata(job):
     path = job.get("checkpoint")
     first, layout = _resolve_qwen4_gguf(SimpleNamespace(
         model="qwen4-35b-a3b", checkpoint=Path(path).expanduser() if path else None,
-        quant=job.get("quant"), gguf="model.gguf", json=True,
+        quant=job.get("quant"), gguf="model.gguf", json=False,
     ))
     ngram = job.get("ngram") or (layout and layout.ngram_gguf)
     if ngram:
@@ -396,6 +698,17 @@ def qwen4_metadata(job):
 
 
 def run(job):
+    if "chat_files" not in job:
+        return run_child(job)
+    from ygaraty.backends.webgpu import browser_assets
+
+    with tempfile.TemporaryDirectory(prefix="ygaraty-chat-") as folder:
+        root = Path(browser_assets.__file__).parent
+        browser = stage_chat(root, folder, job.pop("chat_files"))
+        return run_child(job, browser)
+
+
+def run_child(job, browser=None):
     # The SSH pipe is a lease. An EOF or missed heartbeat releases this job.
     cmd = [sys.executable, "-m", "ygaraty", *job["args"]]
     for option in ("--checkpoint", "--bundle"):
@@ -417,13 +730,27 @@ def run(job):
         if key:
             test.bind(("127.0.0.1", job["port"]))
     errors = tempfile.TemporaryFile()
-    child = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=errors,
-        stderr=errors,
-        start_new_session=True,
-    )
+    pass_fds = ()
+    if key:
+        # Keep child logs private. Only the download callback writes to SSH.
+        fd = os.dup(sys.stdout.fileno())
+        pass_fds = (fd,)
+        script = f"_download_fd = {fd}\n" + DOWNLOAD_HOOK + CHAT_HOOK + (
+            "import runpy\nrunpy.run_module('ygaraty', run_name='__main__', alter_sys=True)"
+        )
+        cmd[1:3] = ["-c", script]
+    try:
+        child = subprocess.Popen(
+            cmd, pass_fds=pass_fds,
+            env=dict(os.environ, YGARATY_SESSION_BROWSER=str(browser)) if browser else None,
+            stdin=subprocess.DEVNULL,
+            stdout=errors,
+            stderr=errors,
+            start_new_session=True,
+        )
+    finally:
+        for fd in pass_fds:
+            os.close(fd)
     try:
         if not key:
             print("joined", flush=True)
@@ -469,10 +796,12 @@ def run(job):
 if __name__ == "__main__":
     os.umask(0o077)
     job = json.loads(sys.stdin.buffer.readline())
+    if job.get("internal_cache"):
+        os.environ["YGARATY_HF_CACHE_DIR"] = str(Path.home() / ".cache/ygaraty/hf-internal")
     if job.get("inventory"):
         print(json.dumps(inventory()))
     elif job.get("check"):
-        check()
+        check(job.get("catalog"))
     elif job.get("qwen4_metadata"):
         import contextlib
 
