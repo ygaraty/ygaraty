@@ -1,5 +1,46 @@
 # Troubleshooting
 
+## Check a session
+
+Find a session ID with `ygaraty ps` or `ygaraty ps --failed`. For a session named
+`coding`, try these commands.
+
+```bash
+ygaraty doctor --session coding
+ygaraty logs coding --errors -n 20
+```
+
+The session check reads up to 64 KiB from the end of the current attempt’s
+log and checks configured workers over SSH. Older sessions may have logs from
+several launches. Log matches are clues and can include resolved errors.
+Use unfiltered logs for the full traceback. For a broken SSH link, restore
+connectivity and run `ygaraty reconnect coding`.
+
+Use `ygaraty doctor --remote studio` for one configured worker or
+`ygaraty doctor --all` for all workers. The checks compare CLI versions and
+runtime and chat files against this installation. A mismatch can occur even
+when package versions match. Check both installations before updating.
+The storage check flags missing cache drives or less than 128 MiB free.
+The memory warning flags less than 1 GiB available. Use a model-specific
+dry run to check whether a particular launch fits.
+
+Add `--json` to doctor for local automation. A worker or session finding
+returns exit code 1. Doctor output can include private details.
+
+## Share a diagnostic report
+
+`ygaraty diagnose --export` writes a new owner-only `ygaraty-diagnostics.json`
+in the current directory. Supply a different filename after `--export` to
+choose a destination. Existing files are preserved. Add `--all` to include
+anonymous findings from SSH workers. By default the export stays local.
+
+The report contains platform and software versions, session activity and
+remote flags, and diagnostic codes. It excludes names, hosts, paths, URLs,
+credentials, model identifiers and log text. Review it before sharing.
+The command never uploads the file.
+
+## Common problems
+
 | Problem | What to do |
 | --- | --- |
 | `Python 3.12+ required` | Install Python 3.12 or newer with venv/pip, or set `PYTHON` to that executable. |

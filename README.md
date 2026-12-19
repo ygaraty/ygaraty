@@ -109,6 +109,7 @@ ygaraty open
 ygaraty connect     # print copy-paste configs for curl, Python OpenAI SDK, Cursor, and Continue
 ygaraty ps          # see running sessions, URLs, and uptime
 ygaraty logs -f     # tail live logs
+ygaraty history     # find previous runs and their performance
 ygaraty stop        # cleanly stop the background server & worker
 ```
 
@@ -120,6 +121,9 @@ keep the web chat and API on this computer and the weights on the worker.
 ```sh
 ygaraty run qwen4-35b-a3b --remote studio --open-chat
 ```
+
+For a terminal prompt, replace `--open-chat` with `--terminal-chat`.
+This works with one or more SSH workers and needs no local model.
 
 To split a model across [two configured profiles](docs/ssh.md#split-a-model-across-ssh-workers),
 repeat `--remote` in layer order. The coordinator stays on your computer. The same command works with `qwen3-coder-30b`.
