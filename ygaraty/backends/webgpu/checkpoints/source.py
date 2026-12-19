@@ -134,6 +134,11 @@ def _extract_quant(name: str) -> str | None:
     return m.group(1).upper() if m else None
 
 
+def _is_appledouble(path: Path) -> bool:
+    # macOS writes resource forks beside files on some external volumes.
+    return path.name.startswith("._")
+
+
 def _is_sidecar_gguf(name: str) -> bool:
     low = name.lower()
     return (
@@ -153,11 +158,11 @@ def find_mmproj_gguf(path_or_dir: str | Path, *, preferred: str | None = None) -
         return None
     if preferred:
         exact = root / preferred
-        if exact.is_file():
+        if not _is_appledouble(exact) and exact.is_file():
             return exact
     candidates = sorted(
         cand for cand in root.glob("*.gguf")
-        if cand.is_file() and "mmproj" in cand.name.lower()
+        if not _is_appledouble(cand) and cand.is_file() and "mmproj" in cand.name.lower()
     )
     if not candidates:
         return None
@@ -174,7 +179,7 @@ def _group_gguf_paths(paths: list[Path]) -> list[tuple[str, Path, tuple[Path, ..
     groups: dict[str, list[tuple[int, Path]]] = {}
     singles: list[tuple[str, Path, tuple[Path, ...]]] = []
     for p in sorted(paths):
-        if _is_sidecar_gguf(p.name):
+        if _is_appledouble(p) or _is_sidecar_gguf(p.name):
             continue
         m = SPLIT_RE.match(p.name)
         if m:
@@ -278,7 +283,7 @@ def _cached_ngram(first):
              *standard_hf_hub_dirs("unsloth/Qwen4-35B-A3B-GGUF")]
     for root in roots:
         for path in sorted([*root.glob("*.gguf"), *root.glob("*/*.gguf")]):
-            if path == first or not path.is_file():
+            if _is_appledouble(path) or path == first or not path.is_file():
                 continue
             if root != first.parent and not ("qwen4" in path.name.lower() or "ngram" in path.name.lower()):
                 continue
@@ -311,7 +316,7 @@ def _find_sidecars(root: Path, primary_shards: tuple[Path, ...]) -> tuple[Path |
         if not d.is_dir():
             continue
         for p in sorted(d.glob("*.gguf")):
-            if p.resolve() in primary_set:
+            if _is_appledouble(p) or p.resolve() in primary_set:
                 continue
             low = p.name.lower()
             if mtp is None and (low.startswith("mtp-") or low.startswith("mtp_")):
@@ -334,6 +339,8 @@ def discover_local_gguf(path: Path, quant: str | None = None) -> LocalModelLayou
     """Inspect a local .gguf file or local HF download folder."""
     path = path.expanduser().resolve()
     if path.is_file():
+        if _is_appledouble(path):
+            raise ValueError(f"{path.name} is macOS metadata. Select {path.name[2:]} instead.")
         m = SPLIT_RE.match(path.name)
         if m:
             stem = m.group("stem")
@@ -376,6 +383,8 @@ def discover_local_gguf(path: Path, quant: str | None = None) -> LocalModelLayou
     candidates = _group_gguf_paths(ggufs)
     if not candidates or (quant and not _match_quant(candidates, quant)):
         for path in sorted(ggufs):
+            if _is_appledouble(path):
+                continue
             if SPLIT_RE.match(path.name) and _missing_shards(path) and (not quant or quant.lower() in path.name.lower()):
                 return discover_local_gguf(path, quant)
     if not candidates:
@@ -489,7 +498,7 @@ def _select_hf_shards(
     candidates = _group_gguf_paths(fake_paths)
     if not candidates or (quant and not _match_quant(candidates, quant)):
         for name in files:
-            if SPLIT_RE.match(Path(name).name) and (not quant or quant.lower() in name.lower()):
+            if not _is_appledouble(Path(name)) and SPLIT_RE.match(Path(name).name) and (not quant or quant.lower() in name.lower()):
                 return _select_hf_shards(repo, files, filename=name)
     if not candidates:
         raise ValueError(f"No .gguf files found in Hugging Face repo {repo!r}")

@@ -147,7 +147,8 @@ class Bootstrap:
                 or saved.get("recipe") != self.recipe()
             ):
                 raise ValueError(
-                    "Workspace belongs to a different bootstrap recipe"
+                    "Workspace belongs to a different bootstrap recipe. "
+                    "Choose a new --workspace or omit it to use automatic selection."
                 )
             for name in ("owner.key", "contributor.key"):
                 key = args.keys / name

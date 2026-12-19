@@ -31,6 +31,7 @@ def add_parser(commands):
     for action in ("add", "list", "check", "update", "remove"):
         parser = actions.add_parser(action)
         if action == "list":
+            parser.add_argument("--watch", "-w", action="store_true", help="Refresh live workers and sessions every 3 seconds")
             parser.add_argument(
                 "--offline", action="store_true",
                 help="List saved profiles without contacting workers",
@@ -86,7 +87,7 @@ def lookup(name):
     return profile
 
 
-def ssh(profile, *forward, split=False):
+def ssh(profile, *forward, split=False, downloads=False):
     validate(profile)
     options = [
         "ssh",
@@ -116,6 +117,14 @@ def ssh(profile, *forward, split=False):
         .with_name("split_peer.py" if split else "remote_peer.py")
         .read_text()
     )
+    if downloads:
+        from .remote_peer import DOWNLOAD_HOOK
+
+        peer = "_download_fd = 1\n" + DOWNLOAD_HOOK + peer
+    elif split:
+        from .remote_peer import CACHE_HOOK
+
+        peer = CACHE_HOOK + peer
     command = (
         'export PATH="$HOME/.local/share/ygaraty/venv/bin:/opt/homebrew/bin:$HOME/.deno/bin:$PATH"; '
         "py=$(command -v python3); yg=$(command -v ygaraty); "
@@ -126,11 +135,11 @@ def ssh(profile, *forward, split=False):
     return [*options, *forward, profile["destination"], command]
 
 
-def probe(profile):
+def probe(profile, *, catalog=None):
     try:
         result = subprocess.run(
             ssh(profile),
-            input='{"check":true}\n',
+            input=json.dumps({"check": True, **({"catalog": catalog} if catalog else {})}) + "\n",
             capture_output=True,
             text=True,
             timeout=35,
@@ -209,6 +218,11 @@ def compact_model(args, report):
         and 0 < (report.get("ram_gib") or 0) <= 24
     ):
         if not report.get("compact_qwen4"):
+            if report.get("offline_cache"):
+                # Pin the small trunk even on workers with older registry defaults.
+                args.quant = "IQ2_S"
+                print("Selected Qwen4 IQ2_S for limited unified memory.")
+                return None
             raise ValueError(
                 "Qwen4 Q4_K_M can exceed this Mac's memory. "
                 "Supply an IQ2_S checkpoint with --remote-model "
@@ -219,12 +233,47 @@ def compact_model(args, report):
     return None
 
 
+def cache_label(report):
+    label = report.get("offline_cache") or ""
+    return label if re.fullmatch(r"[a-zA-Z0-9._ -]{1,64}", label) else "external cache"
+
+
+def use_internal_cache(args, report, worker, quant):
+    """Ask in the foreground, before detaching or replacing an existing session."""
+    if not report.get("offline_cache"):
+        return False
+    from .preview import _identity
+
+    record, repo, quant, _ = _identity(args.model, quant)
+    hf = record.hf if record else None
+    size = hf.download_bytes if hf and (quant or "").upper() == hf.quant else None
+    if (size and (record.family == "qwen4" or hf.metadata_repo in report.get("metadata_repos", []))
+            and any(row["name"].lower() == repo.lower()
+                    and row.get("quant_bytes", {}).get(quant.upper()) == size
+                    for row in report["cached"])):
+        return True
+    selection = (worker, args.model, quant)
+    if getattr(args, "download_to_internal", False) or getattr(args, "approved_cache", None) == selection:
+        return True
+    reason = f"{cache_label(report)} is offline on {worker}."
+    if sys.stdin.isatty() and sys.stderr.isatty():
+        estimate = f" (~{size / 2**20:,.0f} MiB of weights plus metadata)" if size else ""
+        print(f"{reason} Download all missing files for {args.model}{estimate} "
+              f"from Hugging Face to {worker}'s internal cache "
+              "(~/.cache/ygaraty/hf-internal)? [y/N] ", end="", file=sys.stderr, flush=True)
+        if sys.stdin.readline().strip().lower() in {"y", "yes"}:
+            args.approved_cache = selection
+            return True
+    raise ValueError(f"{reason} Reconnect the drive or use --download-to-internal.")
+
+
 def describe(report):
     return (
         f"{report['version']} · Python {report['python']} · {report['backend']} · "
         f"{report['gpu_gib'] or 'unknown'} GiB GPU/shared · "
         f"{report['free_bytes'] / 2**30:.1f} GiB free disk · "
         f"{len(report['cached'])} cached models"
+        + (f" · {cache_label(report)} offline · showing internal cache" if report.get("offline_cache") else "")
     )
 
 
@@ -260,6 +309,9 @@ def update_remote(args):
 
 
 def worker_inventory(profile):
+    from .dashboard import telemetry
+
+    started = time.monotonic()
     try:
         result = subprocess.run(
             ssh(profile),
@@ -298,6 +350,8 @@ def worker_inventory(profile):
                 return dict(status="error")
         return dict(
             status="online",
+            latency_ms=round((time.monotonic() - started) * 1000),
+            **telemetry(info),
             processor=processor,
             available_ram_gib=info["available_ram_gib"],
             available_vram_gib=info["available_vram_gib"],
@@ -311,14 +365,17 @@ def worker_inventory(profile):
 
 
 def list_workers(rows, args):
+    from . import dashboard
+
     if rows and not args.offline:
         with ThreadPoolExecutor(max_workers=8) as pool:
             reports = pool.map(worker_inventory, rows.values())
             rows = {
                 name: rows[name] | info for name, info in zip(rows, reports)
             }
+        dashboard.enrich(rows)
     if args.json:
-        print(json.dumps(rows, indent=2))
+        print(json.dumps(rows, indent=None if getattr(args, "watch", False) else 2))
     elif not rows:
         print("No remotes. Try ygaraty remote add NAME USER@HOST")
     elif args.offline:
@@ -358,6 +415,8 @@ def list_workers(rows, args):
                     cell.ljust(n) for cell, n in zip(line, widths)
                 ).rstrip()
             )
+        for name, row in sorted(rows.items()):
+            dashboard.details(name, row)
         if any(row["status"] == "error" for row in rows.values()):
             print("Run ygaraty remote check NAME for SSH or probe errors.")
     return 0
@@ -368,6 +427,9 @@ def run(args):
         return update_remote(args)
     rows = profiles()
     if args.action == "list":
+        if getattr(args, "watch", False):
+            from .dashboard import watch
+            return watch(args, lambda: list_workers(profiles(), args))
         return list_workers(rows, args)
     if args.action == "check":
         report = probe(lookup(args.name))
@@ -456,6 +518,8 @@ def remote_resources(args, report, tag, compact):
                 else download > cache_free or prepare > free)
     print(f"  Worker disk · {download / 2**30:.2f} GiB download · "
           f"{prepare / 2**30:.2f} GiB preparation (estimated)")
+    if shortage and getattr(args, "preflight", False):
+        raise ValueError("Insufficient remote storage for the replacement. Check ygaraty remote check NAME.")
     if shortage:
         # A partial download or a previously prepared model can reduce actual demand.
         print("  Warning · Estimated worker disk exceeds free space. "
@@ -465,7 +529,18 @@ def remote_resources(args, report, tag, compact):
         required = estimate["estimated_ram_bytes"]
         if measured and measured != hf.download_bytes:
             required = measured + max(512 << 20, measured // 10) + (estimate["state_bytes"] or 0)
+        args.estimate = required
         memory_hint(required, report.get("available_gib"))
+    else:
+        # The n-gram table is disk-backed. Use the registry's resident estimate.
+        args.estimate = record.memory_gb * 2**30 if quant == "IQ2_S" else None
+    from .managed import check_capacity
+
+    available = report.get("available_gib")
+    if report.get("shared_gib") and report.get("shared_free_gib") is not None:
+        available = max(available or 0, report["shared_free_gib"])
+    check_capacity(args, getattr(args, "remote", None), args.estimate, available)
+    args.planned_quant = quant
 
 
 def memory_hint(required, available):
@@ -556,15 +631,40 @@ def start(argv, args):
         f"Coordinator · {args.coordinator}   Worker · {args.remote}   Local port · {args.port}",
         flush=True,
     )
-    with socket.socket() as test:
-        test.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        test.bind(("127.0.0.1", args.port))
-    if any(
-        row["port"] == args.port for row in daemon.load_sessions().values()
-    ):
-        raise ValueError("Port already registered. Use another --port.")
+    if not getattr(args, "preflight", False):
+        with socket.socket() as test:
+            test.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            test.bind(("127.0.0.1", args.port))
+        if any(
+            row["port"] == args.port for row in daemon.load_sessions().values()
+        ):
+            raise ValueError("Port already registered. Use another --port.")
     report = probe(profile)
     print(describe(report))
+    sync_chat = False
+    if args.coordinator == "remote":
+        from .remote_peer import fingerprints
+
+        local = fingerprints(Path(__file__).parent)
+        sync_chat = "chat_hash" in report and local["chat_hash"] != report["chat_hash"]
+        if sync_chat:
+            print("  Chat · using local web assets for this session")
+        if "runtime_hash" in report and local["runtime_hash"] != report["runtime_hash"]:
+            print(f"  Runtime differs · check ygaraty remote update {args.remote} --dry-run")
+        flags = report.get("mode_flags", [])
+        if getattr(args, "mode", "auto") == "vision":
+            from .model_registry import load
+
+            name = args.model.lower()
+            record = load().models.get("qwen4-35b-a3b" if name == "qwen4" else name)
+            if record and "image" not in record.modalities:
+                raise ValueError(f"{name} does not support vision. Choose a model with image inputs.")
+            if not report.get("vision") or "--mode" not in flags:
+                raise ValueError(f"Vision unavailable. Update the worker with ygaraty remote update {args.remote}.")
+        if getattr(args, "vision_placement", "auto") != "auto" and "--vision-placement" not in flags:
+            raise ValueError("Worker lacks --vision-placement. Update the remote runtime.")
+    elif lightweight(args) and getattr(args, "mode", "auto") == "vision":
+        raise ValueError("Qwen4 vision needs --coordinator remote and cached projector weights.")
     runtime = check_worker(report, args.model)
     check_runtime(report, "run" if args.coordinator == "remote" else "join")
     compact = compact_model(args, report)
@@ -597,6 +697,11 @@ def start(argv, args):
                 )
     if report["free_bytes"] < 128 << 20:
         raise ValueError("Remote cache has less than 128 MiB free.")
+    internal = bool(
+        (args.coordinator == "remote" or lightweight(args))
+        and not (args.remote_model or compact)
+        and use_internal_cache(args, report, args.remote, args.quant)
+    )
     tag = hashlib.sha256(
         json.dumps(
             [
@@ -608,14 +713,21 @@ def start(argv, args):
                 profile,
                 args.coordinator,
                 args.port,
+                *(["hf-internal"] if internal else []),
             ]
         ).encode()
     ).hexdigest()[:20]
     remote_resources(args, report, tag, compact)
+    args.planned_backends = [report.get('backend') if runtime == 'native' else runtime]
+    if getattr(args, "preflight", False):
+        return 0
     root = daemon.sessions_file().parent / "remote" / tag
     workspace = (args.workspace or root).resolve()
     job = dict(
         profile=profile,
+        sync_chat=sync_chat,
+        mode_flags=report.get("mode_flags", []),
+        internal_cache=internal,
         compact=compact,
         runtime=runtime,
         available_gib=report.get("available_gib"),
@@ -627,6 +739,15 @@ def start(argv, args):
     )
     args.workspace = workspace
     return daemon.start_background(argv, args, remote_job=job)
+
+
+def modality_options(args, supported):
+    result = []
+    for flag in ("--mode", "--vision-placement"):
+        value = getattr(args, flag[2:].replace("-", "_"), "auto")
+        if flag in supported and value != "auto":
+            result.extend([flag, value])
+    return result
 
 
 def options(args):
@@ -657,13 +778,52 @@ def options(args):
     return opts
 
 
-def fetch_qwen4_metadata(profile, checkpoint, ngram, quant):
+def download_label(frame):
+    phases = {
+        b"@metadata": "checking Hugging Face model files",
+        b"@connecting": "connecting to download server",
+        b"@retry": "connection failed · trying another address",
+    }
+    frame = bytes(frame)
+    if frame in phases:
+        return phases[frame]
+    match = re.fullmatch(rb"@download (\d{1,20}) (\d{1,20}) (\d{1,16}\.\d{2})", frame)
+    if not match:
+        raise ValueError("Invalid worker download progress")
+    done, total = int(match[1]), int(match[2])
+    rate = float(match[3])
+    if total and done > total:
+        raise ValueError("Worker download exceeded the expected size")
+    unit, scale = ("GB", 1e9) if max(done, total) >= 1e9 else ("MB", 1e6)
+    size = f"{done / scale:.2f}"
+    if total:
+        size = f"{done * 100 // total}% · {size}/{total / scale:.2f}"
+    return f"download {size} {unit} · {rate:.1f} MB/s"
+
+
+def consume_downloads(data, progress):
+    """Remove complete leading frames, retaining partial records and JSON."""
+    while data.startswith(b"@"):
+        end = data.find(b"\n")
+        if end > 96 or end < 0 and len(data) > 96:
+            raise ValueError("Oversized worker download progress")
+        if end < 0:
+            return
+        label = download_label(data[:end])
+        del data[:end + 1]
+        if progress:
+            progress(label)
+
+
+def fetch_qwen4_metadata(profile, checkpoint, ngram, quant, progress=None, *, internal_cache=False):
     """One bounded SSH exchange before opening the worker lease."""
     request = dict(qwen4_metadata=True, checkpoint=checkpoint, ngram=ngram, quant=quant)
+    if internal_cache:
+        request["internal_cache"] = True
     limit = 32 << 20
     deadline = time.monotonic() + 3600  # A first launch can download weights remotely.
     data = bytearray()
-    with subprocess.Popen(ssh(profile), stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+    with subprocess.Popen(ssh(profile, downloads=True), stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         try:
             proc.stdin.write(json.dumps(request).encode() + b"\n")
             proc.stdin.close()
@@ -675,6 +835,7 @@ def fetch_qwen4_metadata(profile, checkpoint, ngram, quant):
                 if not chunk:
                     break
                 data.extend(chunk)
+                consume_downloads(data, progress)
                 if len(data) > limit:
                     raise ValueError("Qwen4 metadata exceeds 32 MiB")
             if proc.wait(timeout=10):
@@ -730,7 +891,10 @@ def stop_coordinator(local):
 
 def supervise(args, job):
     """Own only this run's foreground coordinator and SSH subprocess."""
+    from .history import Monitor
+
     args.quant = job["quant"]
+    monitor = Monitor(args)
     remote = job["coordinator"] == "remote"
     root, port = Path(job["workspace"]), job["port"]
     base = f"http://127.0.0.1:{args.port}"
@@ -742,18 +906,24 @@ def supervise(args, job):
     opened = False
     last = None
 
-    def publish(value):
+    def publish(value, detail=None):
         nonlocal last
-        if value != last:
-            daemon.publish_state(state, links, value)
-            print(f"  {args.remote} · {value}", flush=True)
-            last = value
+        if (value, detail) != last:
+            state.stages = [dict(name=args.remote, state=detail)] if detail else []
+            daemon.publish_state(state, {} if detail else links, value)
+            print(f"  {args.remote} · {detail or value}", flush=True)
+            last = value, detail
+
+    def downloading(label):
+        publish("preparing", label)
 
     def stop(*_):
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, stop)
     payload = dict(port=port)
+    if job.get("internal_cache"):
+        payload["internal_cache"] = True
     try:
         if remote:
             forwarding = ["-L", f"127.0.0.1:{args.port}:127.0.0.1:{port}"]
@@ -764,6 +934,11 @@ def supervise(args, job):
                 str(port),
                 *options(args),
             ]
+            if job.get("sync_chat"):
+                from .remote_peer import chat_payload
+
+                payload["chat_files"] = chat_payload(Path(__file__).parent)
+            remote_args.extend(modality_options(args, job.get("mode_flags", [])))
             if job.get("compact"):
                 checkpoint, payload["ngram"] = job["compact"]
                 remote_args.extend(["--checkpoint", checkpoint])
@@ -795,6 +970,7 @@ def supervise(args, job):
                 str(root),
                 *options(args),
             ]
+            cmd.extend(modality_options(args, ("--mode", "--vision-placement")))
             if args.bundle:
                 cmd.extend(["--bundle", str(args.bundle)])
             if args.checkpoint:
@@ -811,7 +987,11 @@ def supervise(args, job):
                 publish("loading")
                 print("Reading Qwen4 tokenizer and verifying weights on the worker…", flush=True)
                 checkpoint, ngram = job.get("compact") or (args.remote_model, None)
-                metadata = fetch_qwen4_metadata(job["profile"], checkpoint, ngram, args.quant)
+                metadata = fetch_qwen4_metadata(
+                    job["profile"], checkpoint, ngram, args.quant, downloading,
+                    internal_cache=job.get("internal_cache", False),
+                )
+                publish("loading")
                 from ygaraty.compiler.gguf_planner import extract_gguf_profile
 
                 # PLE rows are read from disk on demand, not resident on the GPU.
@@ -877,6 +1057,7 @@ def supervise(args, job):
                 ssh(job["profile"], *forwarding),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
+                bufsize=0,  # select must see the key even after a progress record
             )
             reconnect = False
             try:
@@ -896,9 +1077,14 @@ def supervise(args, job):
                         not acknowledged
                         and select.select([link.stdout], [], [], 1)[0]
                     ):
-                        message = link.stdout.readline().strip()
+                        message = link.stdout.readline(258).strip()
                         if not message:
                             break
+                        if remote and message.startswith(b"@"):
+                            downloading(download_label(message))
+                            link.stdin.write(b".\n")
+                            link.stdin.flush()
+                            continue
                         if remote:
                             if not re.fullmatch(
                                 rb"[A-Za-z0-9_=-]{16,256}", message
@@ -920,7 +1106,9 @@ def supervise(args, job):
                             info = fetch_status(
                                 base, owner.read_text().strip()
                             )
-                            if "state" not in info:
+                            if "state" not in info or (
+                                getattr(args, "mode", "auto") == "vision" and healthy_since is None
+                            ):
                                 info = fetch_status(
                                     base,
                                     owner.read_text().strip(),
@@ -935,12 +1123,16 @@ def supervise(args, job):
                             time.sleep(1)
                             continue
                         failures = 0
+                        monitor.update(info)
                         ready = (
                             info.get("state") == "ready"
                             and info.get("details", {}).get("warmed")
                             is not False
                         )
                         if ready:
+                            if (healthy_since is None and getattr(args, "mode", "auto") == "vision"
+                                    and "image" not in info.get("details", {}).get("modalities", [])):
+                                raise ValueError("Vision was requested but the session is text-only. Check the projector and runtime.")
                             healthy_since = healthy_since or time.monotonic()
                             if time.monotonic() - healthy_since > 60:
                                 attempt = 0

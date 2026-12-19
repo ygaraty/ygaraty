@@ -26,6 +26,8 @@ MODELS = ("qwen3.8-27b", "qwen3-coder-30b", "inkling-2-mini")
 
 
 def validate(args):
+    if getattr(args, "mode", "auto") == "vision":
+        raise ValueError("Vision is unavailable for managed SSH splits")
     if args.model not in MODELS:
         raise ValueError("Native split runs support " + " and ".join(MODELS))
     record = load().models[args.model]
@@ -353,7 +355,7 @@ def ranges(header, first, last, size):
 @contextlib.contextmanager
 def peer(profile, action, job):
     proc = subprocess.Popen(
-        remotes.ssh(profile, split=True),
+        remotes.ssh(profile, split=True, downloads=action == "describe" and not job.get("preview")),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
     )
@@ -379,9 +381,17 @@ def peer(profile, action, job):
             proc.stdin.close()
 
 
-def query(profile, action, job):
+def query(profile, action, job, progress=None):
     with peer(profile, action, job) as proc:
-        reply = proc.stdout.read(16 << 20)
+        if progress:
+            reply = bytearray()
+            while chunk := proc.stdout.read1(65536):
+                reply.extend(chunk)
+                remotes.consume_downloads(reply, progress)
+                if len(reply) > 16 << 20:
+                    raise ValueError("Oversized worker response")
+        else:
+            reply = proc.stdout.read(16 << 20)
     if not reply:
         raise ValueError("Missing worker response")
     return json.loads(reply)
@@ -533,6 +543,7 @@ def live_preview(args, profiles, model, roles):
     # Check the actual layouts in worker order. A read-only preview needs
     # no free space for a download, even if the cache inventory is stale.
     for src, worker in enumerate(profiles):
+        model["internal_cache"] = bool(reports[src].get("offline_cache"))
         header = query(worker, "describe", model)
         if header:
             break
@@ -619,18 +630,26 @@ def start_split(argv, args):
         return 0
     if args.json:
         raise ValueError("Use --dry-run with --json")
-    with socket.socket() as test:
-        test.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        test.bind(("127.0.0.1", args.port))
-    if any(
-        entry["port"] == args.port for entry in daemon.load_sessions().values()
-    ):
-        raise ValueError("Port already registered. Use another --port.")
+    if not getattr(args, "preflight", False):
+        with socket.socket() as test:
+            test.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            test.bind(("127.0.0.1", args.port))
+        if any(
+            entry["port"] == args.port for entry in daemon.load_sessions().values()
+        ):
+            raise ValueError("Port already registered. Use another --port.")
     print(
         f"Coordinator · local · 127.0.0.1:{args.port} · FP32 relay", flush=True
     )
     reports, budgets = probe_workers(args, profiles)
     index = source_index(reports, model)
+    internal = remotes.use_internal_cache(args, reports[index], args.remote[index], model["quant"])
+    if getattr(args, "preflight", False):
+        return 0
+    args.planned_backends = [report["backend"] for report in reports]
+    args.planned_quant = model["quant"]
+    args.planned_context = model["context"]
+    args.planned_tokens = model["tokens"]
     print(
         f"  Model source · {args.remote[index]} · {model['quant']}", flush=True
     )
@@ -652,6 +671,7 @@ def start_split(argv, args):
                 else None
             ),
             source=index,
+            internal_cache=internal,
             workspace=str(args.workspace),
         ),
     )
@@ -728,6 +748,9 @@ def close_workers(children):
 
 
 def host(args, model, root, profiles, paths, progress, bundle):
+    from .history import Monitor
+
+    monitor = Monitor(args)
     cmd = [
         sys.executable,
         "-m",
@@ -807,6 +830,7 @@ def host(args, model, root, profiles, paths, progress, bundle):
                 time.sleep(1)
                 continue
             progress.live = True
+            monitor.update(info)
             workers = info["workers"]
             # The native resolver assigns the first free range. Wait until
             # each previous range is occupied before requesting the next.
@@ -893,9 +917,12 @@ def supervise(args, model, job):
     root = Path(job["workspace"])
     profiles = job["profiles"]
     src = job["source"]
+    if job.get("internal_cache"):
+        model["internal_cache"] = True
     progress = Progress(args, root)
     progress.update(src, "resolving weights")
-    header = query(profiles[src], "describe", model)
+    header = query(profiles[src], "describe", model,
+                   lambda label: progress.update(src, label))
     bounds = resolve_bounds(header, model, job, args.memory_gb)
     model.update(path=header["path"], bounds=bounds)
     for i, stage in enumerate(progress.state.stages):

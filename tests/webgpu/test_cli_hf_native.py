@@ -96,6 +96,27 @@ class ModelSourceTests(unittest.TestCase):
         r3 = source.parse_model_ref("qwen4-35b-a3b")
         self.assertEqual(r3.kind, "registry")
 
+    def test_appledouble_files_are_not_weights_or_projectors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = root / "Qwen3.5-0.8B-Q4_K_M.gguf"
+            projector = root / "mmproj-BF16.gguf"
+            for name in (model.name, projector.name, "ngram-Q8_0.gguf",
+                         "Qwen4-IQ2_S-00001-of-00002.gguf"):
+                (root / ("._" + name)).write_bytes(b"metadata")
+            with self.assertRaisesRegex(ValueError, "No .gguf model files"):
+                source.discover_local_gguf(root)
+            with self.assertRaisesRegex(ValueError, "macOS metadata"):
+                source.discover_local_gguf(root / ("._" + model.name))
+            self.assertIsNone(source.find_mmproj_gguf(root))
+            model.write_bytes(b"GGUF")
+            projector.write_bytes(b"GGUF")
+            for quant in (None, "Q4_K_M"):
+                layout = source.discover_local_gguf(root, quant)
+                self.assertEqual(layout.gguf, model.resolve())
+                self.assertIsNone(layout.ngram_gguf)
+            self.assertEqual(source.find_mmproj_gguf(root), projector.resolve())
+
     def test_discover_local_gguf_splits_quants_and_sidecars(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

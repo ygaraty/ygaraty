@@ -9,7 +9,7 @@ WELCOME = """Ygaraty · Run AI models on your own hardware
 Get started with ygaraty COMMAND
   doctor               Check local hardware or use --remote NAME
   models               Browse available models
-  run [MODEL]          Choose a model or start a one-worker session
+  run [MODEL]          Run a model locally or on one or more SSH workers
 
 Try it
   ygaraty run s5-nano
@@ -28,15 +28,21 @@ HELP = """Manage models
   rm TARGET            Remove a model from Ygaraty's cache
 
 Manage sessions
+  history              List, inspect or repeat previous model runs
+  profile              Save run settings and reuse them with run @NAME
   remote               Manage, check and update SSH workers
   ps                   List sessions, --watch live or show --failed
   open [TARGET]        Open chat or use --copy for the private link
-  logs [TARGET]        Show session logs or --follow live output
+  doctor --all         Check SSH workers or use --session TARGET
+  diagnose --export    Save a redacted diagnostic report
+  logs [TARGET]        Show logs, --errors or --follow live output
+  switch [TARGET] MODEL  Replace a session and wait on the same port
   restart [TARGET]     Relaunch a session or --all running sessions
   reconnect [TARGET]   Recover an SSH session
   stop [TARGET]        Stop a background session
   status [URL]         Check server readiness and worker statistics
   toba                 Open the macOS Tobá client for a session
+  api [TARGET]         Show API details or copy the endpoint or key
   connect [TARGET]     Print client setup examples
 
 Serve and develop

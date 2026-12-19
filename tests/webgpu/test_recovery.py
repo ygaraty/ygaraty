@@ -130,11 +130,12 @@ class RecoveryTests(unittest.TestCase):
             patch.object(remotes, "lookup", side_effect=profiles),
             patch.object(remotes, "probe", return_value=dict(native=True)),
             patch.object(daemon, "_stop_entry"),
-            patch.object(daemon, "unregister_session", side_effect=lambda _: state.unlink()),
+            patch.object(daemon, "unregister_session", side_effect=lambda _, reason: state.unlink()) as unregister,
             patch.object(recovery.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run,
         ):
             recovery.restart(self.row, True)
         env = run.call_args.kwargs["env"]
+        unregister.assert_called_once_with(self.row["id"], "restarted")
         self.assertEqual(json.loads(env["YGARATY_SPLIT_RANGES"]), ranges)
         self.assertEqual(env["YGARATY_SPLIT_RESTART"], str(self.root))
 

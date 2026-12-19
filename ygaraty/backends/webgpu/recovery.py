@@ -105,7 +105,7 @@ def restart(entry, live):
                 "Cannot verify the original process. Stop and launch manually."
             )
         daemon._stop_entry(entry)
-        daemon.unregister_session(entry["id"])
+        daemon.unregister_session(entry["id"], "restarted")
     print(f"Restarting {entry['id']}", flush=True)
     result = subprocess.run(
         [sys.executable, "-m", "ygaraty", *saved["argv"]],
