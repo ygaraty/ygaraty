@@ -71,6 +71,7 @@ def stage_recipe(engine, backend="metal"):
                 geometry = (config["layers"], config["hidden"], config["intermediate"])
                 targets = {
                     (24, 1024, 3584): ("dense", 4096),
+                    (24, 2048, 6144): ("tape", WINDOW),
                     (32, 4096, 12288): ("packed", 512),
                     (32, 2560, 9216): ("packed", 16384),
                     (64, 5120, 17408): ("tape", 16384),
@@ -81,6 +82,13 @@ def stage_recipe(engine, backend="metal"):
                     reason = f"Unsupported {runtime} model geometry {geometry}"
                     continue
                 target, capacity = targets[geometry]
+                if (
+                    target == "packed"
+                    and backend in ("metal", "vulkan")
+                    and len(stages) == 1
+                    and (config.get("vocab") == 248320 or getattr(engine, "mmproj_path", None) is not None)
+                ):
+                    target, capacity = "tape", WINDOW
             if f["max_positions"] > capacity and backend == "metal" and len(stages) == 1:
                 pieces = {n: [engine.files[n][2], engine.hashes[n]] for n in stage["names"]}
                 if stage_identity(m, pieces) in VERIFIED.values():
