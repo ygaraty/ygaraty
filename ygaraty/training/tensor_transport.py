@@ -15,16 +15,26 @@ MAX_HEADER = 4 * 1024 * 1024
 CONTENT_TYPE = "application/vnd.ygaraty.tensor"
 
 
-def encode(metadata, tensors=None):
+_DTYPES = {"f64le": ("<f8", 8), "f32le": ("<f4", 4)}
+
+
+def encode(metadata, tensors=None, *, dtypes=None):
     chunks, entries = [], []
+    dtypes = dtypes or {}
     for name, value in (tensors or {}).items():
-        array = np.asarray(value, dtype="<f8", order="C")
+        dtype_name = dtypes.get(name, "f64le")
+        if dtype_name not in _DTYPES:
+            raise ValueError(f"Unsupported tensor dtype: {dtype_name}")
+        np_dtype, _ = _DTYPES[dtype_name]
+        array = np.asarray(value, dtype=np_dtype, order="C")
         if not isinstance(name, str) or not name or array.ndim != 2:
             raise ValueError("Expected named rank-two tensors")
         if min(array.shape) < 1 or not np.isfinite(array).all():
             raise ValueError("Invalid tensor shape or values")
         chunks.append(array.tobytes())
-        entries.append(dict(name=name, shape=list(array.shape), dtype="f64le"))
+        entries.append(
+            dict(name=name, shape=list(array.shape), dtype=dtype_name)
+        )
     payload = b"".join(chunks)
     header = json.dumps(
         dict(
@@ -62,24 +72,26 @@ def decode(frame):
         if not isinstance(item, dict):
             raise ValueError("Invalid tensor descriptor")
         name, shape = item.get("name"), item.get("shape")
+        dtype_name = item.get("dtype")
         if (
             not isinstance(name, str)
             or not name
             or name in tensors
-            or item.get("dtype") != "f64le"
+            or dtype_name not in _DTYPES
             or not isinstance(shape, list)
             or len(shape) != 2
             or any(type(n) is not int or n < 1 for n in shape)
         ):
             raise ValueError("Invalid tensor descriptor")
+        np_dtype, itemsize = _DTYPES[dtype_name]
         count = shape[0] * shape[1]
-        end = offset + count * 8
+        end = offset + count * itemsize
         if end > len(payload):
             raise ValueError("Truncated tensor")
         value = (
-            np.frombuffer(payload[offset:end], dtype="<f8")
+            np.frombuffer(payload[offset:end], dtype=np_dtype)
             .reshape(shape)
-            .copy()
+            .astype(np.float64, copy=True)
         )
         if not np.isfinite(value).all():
             raise ValueError("Nonfinite tensor")

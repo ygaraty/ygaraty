@@ -14,7 +14,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from . import recovery
+from . import recovery, tensor_transport
 from .convnet_webgpu import ConvNetRecipe
 from .coordinator import (
     Coordinator,
@@ -154,10 +154,12 @@ class TrainingSession:
         )
         self.identity = json.loads(json.dumps(self.identity))
         self.states = {w: dict(step=0, moments=None) for w in self.members}
+        self.states_np = {w: dict(step=0, moments=None) for w in self.members}
         self.receipts, self.metrics = {}, []
         self.clock, self.lock = clock, threading.RLock()
         self.changed = threading.Condition(self.lock)
         self.encoded_bundles = {}
+        self.encoded_binary_bundles = {}
         self.join_token = secrets.token_urlsafe(32)
         self.clients, self.staged, self.bundles = {}, {}, {}
         self.started = None
@@ -208,18 +210,24 @@ class TrainingSession:
             or len(self.coordinator.history) != version
         ):
             raise ValueError("Incomplete committed training checkpoint")
-        for state in saved["states"].values():
-            optimizer_state(
+        states_np = {}
+        for worker, state in saved["states"].items():
+            moments = optimizer_state(
                 state,
                 self.coordinator.weights,
                 version * self.config.local_steps,
                 self.recipe.moment_names(),
+            )
+            states_np[worker] = dict(
+                step=state["step"],
+                moments=moments if state["moments"] is not None else None,
             )
         self.states, self.receipts, self.metrics = (
             saved["states"],
             saved["receipts"],
             saved["metrics"],
         )
+        self.states_np = states_np
 
     def _abort(self, reason):
         self.coordinator.abort_round()
@@ -231,6 +239,7 @@ class TrainingSession:
             )
 
         self.encoded_bundles.clear()
+        self.encoded_binary_bundles.clear()
         self.changed.notify_all()
 
     def tick(self):
@@ -414,6 +423,164 @@ class TrainingSession:
                     return json.dumps(bundle, allow_nan=False).encode()
                 self.changed.wait(remaining)
 
+    def plan_template_bytes(self, worker, token, plan_id):
+        with self.lock:
+            self.authenticate(worker, token)
+            return self.recipe.plan_template_bytes(plan_id)
+
+    def _binary_assignment(self, worker, token):
+        self.authenticate(worker, token)
+        status = self.status(include_metrics=False)
+        if status["state"] in ("failed", "complete") or len(
+            self.clients
+        ) != len(self.members):
+            return status, None
+        if self.started is None:
+            self.coordinator.begin_round(self.members)
+            self.started = self.clock()
+        if worker in self.staged:
+            return dict(state="submitted", version=self.coordinator.version), None
+        encoded = self.encoded_binary_bundles.get(worker)
+        if encoded is None:
+            step = self.states_np[worker]["step"]
+            batches = self.dataset.batches(
+                self.members.index(worker),
+                len(self.members),
+                step,
+                self.config.local_steps,
+                self.config.batch_size,
+                self.config.seed,
+            )
+            assignment = self.coordinator.assignment(worker)
+            meta, step_tensors = self.recipe.round_binary(
+                assignment, batches, start_step=step
+            )
+            tensors = {f"w/{n}": arr for n, arr in assignment.weights.items()}
+            worker_moments = self.states_np[worker]["moments"]
+            if worker_moments is not None:
+                for kind in ("m", "v"):
+                    for name, arr in worker_moments[kind].items():
+                        tensors[f"{kind}/{name}"] = arr
+            tensors.update(step_tensors)
+            metadata = dict(
+                state="assignment",
+                optimizer=dict(
+                    step=step,
+                    moment_names=self.recipe.moment_names()
+                    if worker_moments is not None
+                    else None,
+                ),
+                **meta,
+            )
+            encoded = tensor_transport.encode(metadata, tensors)
+            if len(encoded) <= recovery.LIMIT:
+                self.encoded_binary_bundles[worker] = encoded
+        return dict(state="assignment"), encoded
+
+    def assignment_frame(self, worker, token, *, wait_seconds=20):
+        """Bounded long poll returning YGT1 binary frame for active assignments."""
+        if (
+            type(wait_seconds) not in (int, float)
+            or not math.isfinite(wait_seconds)
+            or not 0 <= wait_seconds <= 20
+        ):
+            raise ValueError(
+                "Assignment wait must be between 0 and 20 seconds"
+            )
+        deadline = time.monotonic() + wait_seconds
+        with self.changed:
+            while True:
+                status, encoded = self._binary_assignment(worker, token)
+                if encoded is not None:
+                    return tensor_transport.CONTENT_TYPE, encoded
+                remaining = deadline - time.monotonic()
+                if status["state"] in ("complete", "failed") or remaining <= 0:
+                    return (
+                        "application/json",
+                        json.dumps(status, allow_nan=False).encode(),
+                    )
+                self.changed.wait(remaining)
+
+    def submit_frame(self, worker, token, frame_bytes):
+        metadata, tensors = tensor_transport.decode(frame_bytes)
+        with self.lock:
+            self.authenticate(worker, token)
+            res_meta = metadata.get("result")
+            opt_meta = metadata.get("optimizer")
+            stats = metadata.get("stats", {})
+            if (
+                not isinstance(res_meta, dict)
+                or not isinstance(opt_meta, dict)
+                or not isinstance(stats, dict)
+            ):
+                raise ValueError("Malformed binary round result")
+            if len(json.dumps(stats)) > 8192:
+                raise ValueError("Worker statistics exceed 8 KiB")
+            if res_meta.get("worker") != worker:
+                raise ValueError("Foreign worker result")
+            digest = hashlib.sha256(frame_bytes).hexdigest()
+            round_id = res_meta["round_id"]
+            for receipt in (
+                self.receipts.get(worker),
+                self.staged.get(worker),
+            ):
+                if receipt and receipt["round_id"] == round_id:
+                    if receipt["digest"] != digest:
+                        raise ValueError(
+                            "Conflicting retry of a submitted result"
+                        )
+                    return dict(
+                        accepted=True, version=self.coordinator.version
+                    )
+            expected_step = (
+                self.coordinator.version + 1
+            ) * self.config.local_steps
+            if opt_meta.get("step") != expected_step:
+                raise ValueError("Unexpected optimizer step")
+            expected_keys = {f"g/{n}" for n in self.coordinator.weights}
+            moment_names = self.recipe.moment_names()
+            for kind in ("m", "v"):
+                expected_keys.update(f"{kind}/{n}" for n in moment_names[kind])
+            if set(tensors) != expected_keys:
+                raise ValueError("Binary result tensor set mismatch")
+            gradient = {
+                n: tensors[f"g/{n}"] for n in self.coordinator.weights
+            }
+            moments = {"m": {}, "v": {}}
+            for kind in ("m", "v"):
+                for name in moment_names[kind]:
+                    arr = tensors[f"{kind}/{name}"]
+                    if arr.shape != self.coordinator.weights[name].shape:
+                        raise ValueError(f"Moment shape mismatch: {name}")
+                    if kind == "v" and (arr < 0).any():
+                        raise ValueError(f"Negative variance moment: {name}")
+                    moments[kind][name] = arr
+            result = RoundResult(
+                round_id,
+                res_meta["version"],
+                res_meta["worker"],
+                res_meta["steps"],
+                gradient,
+                tuple(res_meta["losses"]),
+            )
+            self.coordinator.submit(result)
+            self.staged[worker] = dict(
+                round_id=result.round_id,
+                digest=digest,
+                optimizer=dict(
+                    step=expected_step,
+                    moments={
+                        kind: describe_tensors(values)
+                        for kind, values in moments.items()
+                    },
+                ),
+                optimizer_np=dict(step=expected_step, moments=moments),
+                stats=copy.deepcopy(stats),
+            )
+            if not self.coordinator.pending:
+                self._commit()
+            return dict(accepted=True, version=self.coordinator.version)
+
     def submit(self, worker, token, payload):
         with self.lock:
             self.authenticate(worker, token)
@@ -470,6 +637,7 @@ class TrainingSession:
                         for kind, values in moments.items()
                     },
                 ),
+                optimizer_np=dict(step=expected_step, moments=moments),
                 stats=copy.deepcopy(payload.get("stats", {})),
             )
             if not self.coordinator.pending:
@@ -496,6 +664,9 @@ class TrainingSession:
                 w: s["stats"] for w, s in self.staged.items()
             }
             self.states = {w: s["optimizer"] for w, s in self.staged.items()}
+            self.states_np = {
+                w: s["optimizer_np"] for w, s in self.staged.items()
+            }
             self.receipts = {
                 w: {k: s[k] for k in ("round_id", "digest")}
                 for w, s in self.staged.items()
@@ -514,6 +685,7 @@ class TrainingSession:
         finally:
             self.staged, self.bundles, self.started = {}, {}, None
             self.encoded_bundles.clear()
+            self.encoded_binary_bundles.clear()
             self.changed.notify_all()
         self.retries = 0
         print(json.dumps(record, allow_nan=False), flush=True)

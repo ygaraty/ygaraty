@@ -5,6 +5,8 @@ This is a full-replica path: weights, Adam state and activations fit per
 worker.
 """
 
+import hashlib
+import json
 import math
 from dataclasses import dataclass
 
@@ -15,6 +17,7 @@ from ygaraty.compiler.optimizer import adam_options, with_optimizer
 from ygaraty.compiler.plan import admit_plan, split
 from ygaraty.compiler.sequence import resolve_views
 from ygaraty.compiler.shapes import ShapeTape
+from ygaraty.compiler.tasks import Task
 from ygaraty.training.transformer import StepPlan
 
 
@@ -120,52 +123,15 @@ class ConvNetRecipe:
         self.specs["head.bias"] = dict(
             shape=(1, c["classes"]), bound=1 / math.sqrt(channels)
         )
+        self._template_cache = {}
+        self._templates_by_id = {}
 
-    def moment_names(self):
-        return {
-            "m": list(self.specs),
-            "v": [
-                n
-                for n in self.specs
-                if not (
-                    self.optimizer_kind == "muon"
-                    and n.startswith("conv")
-                    and n.endswith(".weight")
-                )
-            ],
-        }
-
-    def initial_weights(self, seed=2026):
-        rng = np.random.default_rng(seed)
-        return {
-            name: rng.uniform(-s["bound"], s["bound"], s["shape"])
-            for name, s in self.specs.items()
-        }
-
-    def compile(self, batch, step):
+    def _template(self, n):
+        cached = self._template_cache.get(n)
+        if cached is not None:
+            return cached
         c = self.config
-        images = np.asarray(batch.images)
-        labels = np.asarray(batch.labels)
-        if (
-            images.ndim != 4
-            or images.shape[1:] != (c["in_channels"], c["height"], c["width"])
-            or not 1 <= len(images) <= self.max_batch
-        ):
-            raise ValueError(
-                f"Expected 1..{self.max_batch} NCHW images "
-                "with the configured shape"
-            )
-        if (
-            images.dtype != np.uint8
-            or labels.shape != (len(images),)
-            or labels.dtype.kind not in "iu"
-            or np.any(labels < 0)
-            or np.any(labels >= c["classes"])
-        ):
-            raise ValueError("Expected uint8 pixels and valid integer labels")
-        if type(step) is not int or step < 1:
-            raise ValueError("Invalid optimizer step")
-        n = len(images)
+        labels = np.zeros(n, dtype=np.int64)
         tape = ShapeTape()
         x = tape.declare(
             "images",
@@ -206,10 +172,10 @@ class ConvNetRecipe:
         tape.backward(tape.cross_entropy(logits, labels))
         muon = [
             p
-            for n, p in parameters.items()
+            for n_name, p in parameters.items()
             if self.optimizer_kind == "muon"
-            and n.startswith("conv")
-            and n.endswith(".weight")
+            and n_name.startswith("conv")
+            and n_name.endswith(".weight")
         ]
         aux = [p for p in tape.parameters if p not in muon]
         muon_updates = append_muon(
@@ -232,12 +198,12 @@ class ConvNetRecipe:
             self.tile_size,
             self.learning_rate,
             "adam",
-            step,
+            1,
             self.optimizer,
         )
         updates.update(muon_updates)
         optimizer_nodes = {
-            n.id for n in tape.nodes if n.attrs.get("optimizer")
+            node.id for node in tape.nodes if node.attrs.get("optimizer")
         }
         for task in tasks:
             if task.id.split("/")[0] in optimizer_nodes or task.id.startswith(
@@ -245,20 +211,175 @@ class ConvNetRecipe:
             ):
                 task.attrs["optimizer"] = True
         tasks = resolve_views(tape, tasks)
-        constants = {
+        static_constants = {
             k: np.asarray(v["data"], dtype=np.float64).reshape(v["shape"])
             for k, v in tape.values.items()
             if v.get("kind") == "constant"
         }
+        admit_plan(tasks, {k: tape.shapes[k] for k in tape.values}, 256 << 20)
+        target_indices = tuple(
+            i
+            for i, t in enumerate(tasks)
+            if t.op in ("cross_entropy", "ce_backward")
+        )
+        step_indices = tuple(
+            i
+            for i, t in enumerate(tasks)
+            if t.op in ("adam_update", "adam_step")
+        )
+        template_desc = dict(
+            tasks=[t.describe() for t in tasks],
+            constants={
+                k: dict(shape=list(a.shape), data=a.ravel().tolist())
+                for k, a in static_constants.items()
+            },
+            parameters=parameters,
+            updates=updates,
+            loss=tape.loss,
+            state_parameters=state_parameters,
+        )
+        template_bytes = json.dumps(
+            template_desc, sort_keys=True, allow_nan=False, separators=(",", ":")
+        ).encode()
+        template_id = hashlib.sha256(template_bytes).hexdigest()
+        entry = dict(
+            tasks=tasks,
+            static_constants=static_constants,
+            parameters=parameters,
+            updates=updates,
+            loss=tape.loss,
+            state_parameters=state_parameters,
+            gradients=tape.gradients,
+            logits=logits,
+            target_indices=target_indices,
+            step_indices=step_indices,
+            template_id=template_id,
+            template_desc=template_desc,
+            template_bytes=template_bytes,
+        )
+        self._template_cache[n] = entry
+        self._templates_by_id[template_id] = entry
+        return entry
+
+    def plan_template_bytes(self, plan_id):
+        entry = self._templates_by_id.get(plan_id)
+        if entry is None:
+            raise KeyError(f"Unknown plan template: {plan_id}")
+        return entry["template_bytes"]
+
+    def moment_names(self):
+        return {
+            "m": list(self.specs),
+            "v": [
+                n
+                for n in self.specs
+                if not (
+                    self.optimizer_kind == "muon"
+                    and n.startswith("conv")
+                    and n.endswith(".weight")
+                )
+            ],
+        }
+
+    def initial_weights(self, seed=2026):
+        rng = np.random.default_rng(seed)
+        return {
+            name: rng.uniform(-s["bound"], s["bound"], s["shape"])
+            for name, s in self.specs.items()
+        }
+
+    def _validate_batch(self, batch, step):
+        c = self.config
+        images = np.asarray(batch.images)
+        labels = np.asarray(batch.labels)
+        if (
+            images.ndim != 4
+            or images.shape[1:] != (c["in_channels"], c["height"], c["width"])
+            or not 1 <= len(images) <= self.max_batch
+        ):
+            raise ValueError(
+                f"Expected 1..{self.max_batch} NCHW images "
+                "with the configured shape"
+            )
+        if (
+            images.dtype != np.uint8
+            or labels.shape != (len(images),)
+            or labels.dtype.kind not in "iu"
+            or np.any(labels < 0)
+            or np.any(labels >= c["classes"])
+        ):
+            raise ValueError("Expected uint8 pixels and valid integer labels")
+        if type(step) is not int or step < 1:
+            raise ValueError("Invalid optimizer step")
+        return images, labels
+
+    def compile(self, batch, step):
+        images, labels = self._validate_batch(batch, step)
+        n = len(images)
+        entry = self._template(n)
+        tasks = list(entry["tasks"])
+        targets = labels.tolist()
+        for idx in entry["target_indices"]:
+            t = tasks[idx]
+            attrs = dict(t.attrs, targets=targets)
+            if "count" in attrs:
+                ignore = attrs.get("ignore_index")
+                attrs["count"] = sum(1 for x in targets if x != ignore)
+            tasks[idx] = Task(t.id, t.op, t.inputs, t.shape, attrs)
+        for idx in entry["step_indices"]:
+            t = tasks[idx]
+            tasks[idx] = Task(
+                t.id, t.op, t.inputs, t.shape, dict(t.attrs, step=step)
+            )
+        constants = dict(entry["static_constants"])
         constants["images"] = (images.astype(np.float64) / 127.5 - 1).reshape(
             n, -1
         )
-        admit_plan(tasks, {k: tape.shapes[k] for k in tape.values}, 256 << 20)
-        plan = StepPlan(tasks, constants, parameters, updates, tape.loss, step)
-        plan.state_parameters = state_parameters
-        plan.gradients = tape.gradients
-        plan.logits = logits
+        plan = StepPlan(
+            tasks,
+            constants,
+            entry["parameters"],
+            entry["updates"],
+            entry["loss"],
+            step,
+        )
+        plan.state_parameters = entry["state_parameters"]
+        plan.gradients = entry["gradients"]
+        plan.logits = entry["logits"]
         return plan
+
+    def round_binary(self, assignment, batches, *, start_step=0):
+        """Compact per-round metadata and binary tensors using cached plan templates."""
+        steps_meta = []
+        tensors = {}
+        for i, batch in enumerate(batches):
+            step = start_step + i + 1
+            images, labels = self._validate_batch(batch, step)
+            n = len(images)
+            entry = self._template(n)
+            steps_meta.append(
+                dict(
+                    step=step,
+                    plan_id=entry["template_id"],
+                    targets=labels.tolist(),
+                    constants=["images"],
+                )
+            )
+            tensors[f"s/{i}/images"] = (
+                images.astype(np.float64) / 127.5 - 1
+            ).reshape(n, -1)
+        if len(steps_meta) != assignment.steps:
+            raise ValueError("Expected one batch per local step")
+        return dict(
+            format="ygaraty-diloco-round-v2",
+            assignment=dict(
+                round_id=assignment.round_id,
+                version=assignment.version,
+                worker=assignment.worker,
+                steps=assignment.steps,
+            ),
+            steps=steps_meta,
+        ), tensors
 
     def predict(self, weights, images):
         """Run just the compiled forward graph for held-out evaluation."""

@@ -16,7 +16,7 @@ from unittest.mock import patch
 import numpy as np
 
 from ygaraty.runtime.local import execute_plan
-from ygaraty.training import recovery
+from ygaraty.training import recovery, tensor_transport
 from ygaraty.training.convnet_webgpu import ConvBatch, ConvNetRecipe
 from ygaraty.training.datasets import ImageDataset, read_idx
 from ygaraty.training.server import create_app
@@ -233,6 +233,105 @@ class TrainingSessionTests(unittest.TestCase):
             TrainingSession(
                 config(seed=9), self.data, self.temp.name, resume=True
             )
+
+    def test_binary_frame_assignment_submit_and_plan_cache(self):
+        with tempfile.TemporaryDirectory() as bin_dir, tempfile.TemporaryDirectory() as ref_dir:
+            cfg = config(workers=2, rounds=2, local_steps=2, batch_size=2)
+            binary_session = TrainingSession(
+                cfg, self.data, bin_dir, clock=lambda: self.now
+            )
+            ref_session = TrainingSession(
+                cfg, self.data, ref_dir, clock=lambda: self.now
+            )
+            bin_creds = join_all(binary_session)
+            ref_creds = join_all(ref_session)
+            seen_plan_ids = set()
+            for _ in range(2):
+                run_round(ref_session, ref_creds)
+                for c in bin_creds:
+                    w, tok = c["worker"], c["token"]
+                    media_type, frame = binary_session.assignment_frame(
+                        w, tok, wait_seconds=0
+                    )
+                    self.assertEqual(media_type, tensor_transport.CONTENT_TYPE)
+                    meta, tensors = tensor_transport.decode(frame)
+                    self.assertEqual(meta["format"], "ygaraty-diloco-round-v2")
+                    for step_meta in meta["steps"]:
+                        pid = step_meta["plan_id"]
+                        tpl_bytes = binary_session.plan_template_bytes(
+                            w, tok, pid
+                        )
+                        self.assertIn(b'"tasks"', tpl_bytes)
+                        seen_plan_ids.add(pid)
+                    trainer = Trainer(w, binary_session.recipe)
+                    opt_state = (
+                        dict(step=0, moments=None)
+                        if meta["optimizer"]["moment_names"] is None
+                        else dict(
+                            step=meta["optimizer"]["step"],
+                            moments={
+                                k: {
+                                    n: dict(
+                                        shape=list(tensors[f"{k}/{n}"].shape),
+                                        data=tensors[f"{k}/{n}"]
+                                        .ravel()
+                                        .tolist(),
+                                    )
+                                    for n in meta["optimizer"]["moment_names"][
+                                        k
+                                    ]
+                                }
+                                for k in ("m", "v")
+                            },
+                        )
+                    )
+                    trainer.restore(
+                        opt_state, binary_session.coordinator.weights
+                    )
+                    res = trainer.run_round(
+                        binary_session.coordinator.assignment(w),
+                        binary_session.dataset.batches(
+                            binary_session.members.index(w),
+                            len(binary_session.members),
+                            trainer.step,
+                            cfg.local_steps,
+                            cfg.batch_size,
+                            cfg.seed,
+                        ),
+                    )
+                    res_tensors = {
+                        f"g/{n}": arr
+                        for n, arr in res.pseudo_gradient.items()
+                    }
+                    for k in ("m", "v"):
+                        for n, arr in trainer.moments[k].items():
+                            res_tensors[f"{k}/{n}"] = arr
+                    res_frame = tensor_transport.encode(
+                        dict(
+                            result=dict(
+                                round_id=res.round_id,
+                                version=res.version,
+                                worker=res.worker,
+                                steps=res.steps,
+                                losses=list(res.losses),
+                            ),
+                            optimizer=dict(step=trainer.step),
+                            stats=dict(cpu_tasks=1, gpu_tasks=0),
+                        ),
+                        res_tensors,
+                    )
+                    ack = binary_session.submit_frame(w, tok, res_frame)
+                    self.assertTrue(ack["accepted"])
+                    ack2 = binary_session.submit_frame(w, tok, res_frame)
+                    self.assertTrue(ack2["accepted"])
+            self.assertEqual(len(seen_plan_ids), 1)
+            for name, expected in ref_session.coordinator.weights.items():
+                np.testing.assert_allclose(
+                    binary_session.coordinator.weights[name],
+                    expected,
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
         with self.assertRaises(ValueError):
             read_idx(b"invalid", images=True)
 

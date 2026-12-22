@@ -134,6 +134,7 @@ export class DiLoCoTrainer {
   step = 0;
   weights: Named<Tensor> | null = null;
   moments: Moments<Tensor> | null = null;
+  lastPseudoGradient: Named<Tensor> | null = null;
   seenRounds = new Set<string>();
   version = -1;
   busy = false;
@@ -251,16 +252,19 @@ export class DiLoCoTrainer {
             !value.data.every(x => Number.isFinite(x) && (!variance || x >= 0))) throw Error('Invalid local state output');
       }
     }
+    const raw_pseudo_gradient: Named<Tensor> = {};
     const pseudo_gradient: Named<WireTensor> = Object.fromEntries(Object.keys(base).map(name => {
       const before = base[name], after = weights[name];
       const data = Float64Array.from(before.data, (x, i) => x - after.data[i]);
       if (!data.every(Number.isFinite)) throw Error('Nonfinite pseudo-gradient');
+      raw_pseudo_gradient[name] = {shape: [...before.shape], data};
       return [name, assignment.wire_dtype === 'float32'
         ? {shape: [...before.shape], dtype: 'float32', base64: float32Base64(data)}
         : {shape: [...before.shape], data: Array.from(data)}];
     }));
     this.signal?.throwIfAborted();
-    this.weights = weights; this.moments = moments; this.step += assignment.steps;
+    this.weights = weights; this.moments = moments; this.lastPseudoGradient = raw_pseudo_gradient;
+    this.step += assignment.steps;
     this.seenRounds.add(assignment.round_id); this.version = assignment.version;
     return {round_id: assignment.round_id, version: assignment.version, worker: this.worker,
       steps: assignment.steps, pseudo_gradient, losses, stats};

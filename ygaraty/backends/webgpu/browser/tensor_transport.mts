@@ -10,21 +10,31 @@ export async function digest(data: Uint8Array<ArrayBuffer>): Promise<string> {
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', data)),
     byte => byte.toString(16).padStart(2, '0')).join('');
 }
-export async function encodeFrame(metadata: Record<string, unknown>, tensors: Named<Tensor> = {}): Promise<Uint8Array<ArrayBuffer>> {
+export type FrameDType = 'f64le' | 'f32le';
+export async function encodeFrame(metadata: Record<string, unknown>, tensors: Named<Tensor> = {}, dtypes: Record<string, FrameDType> = {}): Promise<Uint8Array<ArrayBuffer>> {
   const entries = Object.entries(tensors);
   let size = 0;
   for (const [name, value] of entries) {
+    const dtype = dtypes[name] ?? 'f64le';
+    if (dtype !== 'f64le' && dtype !== 'f32le') throw Error('Unsupported tensor dtype');
     if (!name || value.shape.length !== 2 || value.shape.some(n => !Number.isSafeInteger(n) || n < 1) ||
         value.shape[0] * value.shape[1] !== value.data.length || value.data.some(n => !Number.isFinite(n)))
       throw Error('Invalid tensor');
-    size += value.data.length * 8;
+    size += value.data.length * (dtype === 'f32le' ? 4 : 8);
     if (size > MAX_FRAME) throw Error('Tensor frame too large');
   }
   const payload = new Uint8Array(size), view = new DataView(payload.buffer);
   let offset = 0;
-  for (const [, value] of entries) for (const n of value.data) { view.setFloat64(offset, n, true); offset += 8; }
+  for (const [name, value] of entries) {
+    const dtype = dtypes[name] ?? 'f64le';
+    if (dtype === 'f32le') {
+      for (const n of value.data) { view.setFloat32(offset, n, true); offset += 4; }
+    } else {
+      for (const n of value.data) { view.setFloat64(offset, n, true); offset += 8; }
+    }
+  }
   const header = new TextEncoder().encode(JSON.stringify({metadata,
-    tensors: entries.map(([name, value]) => ({name, shape: value.shape, dtype: 'f64le'})), sha256: await digest(payload)}));
+    tensors: entries.map(([name, value]) => ({name, shape: value.shape, dtype: dtypes[name] ?? 'f64le'})), sha256: await digest(payload)}));
   if (header.length > MAX_HEADER || 8 + header.length + size > MAX_FRAME) throw Error('Tensor frame too large');
   const result = new Uint8Array(8 + header.length + size);
   result.set([89, 71, 84, 49]); new DataView(result.buffer).setUint32(4, header.length, true);
@@ -43,16 +53,25 @@ export async function decodeFrame(bytes: Uint8Array<ArrayBuffer>): Promise<Frame
   let offset = 0;
   const view = new DataView(payload.buffer);
   for (const raw of header.tensors) {
-    const entry = object(raw), shape = entry.shape;
-    if (typeof entry.name !== 'string' || !entry.name || Object.hasOwn(tensors, entry.name) || entry.dtype !== 'f64le' ||
+    const entry = object(raw), shape = entry.shape, dtype = entry.dtype;
+    if (typeof entry.name !== 'string' || !entry.name || Object.hasOwn(tensors, entry.name) ||
+        (dtype !== 'f64le' && dtype !== 'f32le') ||
         !Array.isArray(shape) || shape.length !== 2 || shape.some(n => typeof n !== 'number' || !Number.isSafeInteger(n) || n < 1))
       throw Error('Invalid tensor descriptor');
     const dimensions = shape as number[], count = dimensions[0] * dimensions[1];
-    if (!Number.isSafeInteger(count) || offset + count * 8 > payload.length) throw Error('Truncated tensor');
+    const stride = dtype === 'f32le' ? 4 : 8;
+    if (!Number.isSafeInteger(count) || offset + count * stride > payload.length) throw Error('Truncated tensor');
     const values = new Float64Array(count);
-    for (let i = 0; i < count; i++, offset += 8) {
-      values[i] = view.getFloat64(offset, true);
-      if (!Number.isFinite(values[i])) throw Error('Nonfinite tensor');
+    if (dtype === 'f32le') {
+      for (let i = 0; i < count; i++, offset += 4) {
+        values[i] = view.getFloat32(offset, true);
+        if (!Number.isFinite(values[i])) throw Error('Nonfinite tensor');
+      }
+    } else {
+      for (let i = 0; i < count; i++, offset += 8) {
+        values[i] = view.getFloat64(offset, true);
+        if (!Number.isFinite(values[i])) throw Error('Nonfinite tensor');
+      }
     }
     tensors[entry.name] = tensor(dimensions, values);
   }
