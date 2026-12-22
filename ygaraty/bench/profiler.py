@@ -188,15 +188,28 @@ class MetalKernelProfiler:
             n_cmds = int(cmd_arr.shape[0])
 
             ms = ctypes.c_double(0.0)
-            for _ in range(max(0, warmup)):
+            for _ in range(max(1, warmup)):
                 if not self._lib.yg_execute(self._ctx, cmd_ptr, n_cmds, 1, ctypes.byref(ms)):
                     raise RuntimeError(f"Metal warmup failed for {spec.entry!r}")
+
+            # Auto-batch sub-2ms kernels inside one MTLCommandBuffer so dynamic GPU P-state
+            # governors (e.g. Apple M5) run at steady-state clocks rather than idle clocks.
+            batch_dispatches = 1
+            if float(ms.value) < 2.0:
+                batch_dispatches = min(32, max(4, int(4.0 / max(float(ms.value), 0.05))))
+                batched_cmds = cmds * batch_dispatches
+                cmd_arr = np.asarray(batched_cmds, dtype=np.uint32)
+                cmd_ptr = cmd_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32))
+                n_cmds = int(cmd_arr.shape[0])
+                for _ in range(2):
+                    if not self._lib.yg_execute(self._ctx, cmd_ptr, n_cmds, 1, ctypes.byref(ms)):
+                        raise RuntimeError(f"Metal batched warmup failed for {spec.entry!r}")
 
             samples: list[float] = []
             for _ in range(max(1, iters)):
                 if not self._lib.yg_execute(self._ctx, cmd_ptr, n_cmds, 1, ctypes.byref(ms)):
                     raise RuntimeError(f"Metal execution failed for {spec.entry!r}")
-                samples.append(float(ms.value))
+                samples.append(float(ms.value) / batch_dispatches)
 
             arr_ms = np.asarray(samples, dtype=np.float64)
             med_ms = float(np.median(arr_ms))
@@ -213,6 +226,7 @@ class MetalKernelProfiler:
                 "threads": list(spec.threads),
                 "warmup": warmup,
                 "iters": iters,
+                "batch_dispatches": batch_dispatches,
                 "median_ms": round(med_ms, 4),
                 "min_ms": round(min_ms, 4),
                 "p95_ms": round(p95_ms, 4),

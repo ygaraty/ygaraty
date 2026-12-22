@@ -208,8 +208,8 @@ def _make_vision_bidir_attn_builder(n_patches: int, heads: int = 16, head_dim: i
         return KernelLaunchSpec(
             metal_source="qwen_vision.metal",
             entry="vision_bidir_attn",
-            threads=(32, 1, 1),
-            grid=(heads, _ceildiv(n_patches, 4), 1),
+            threads=(128, 1, 1),
+            grid=(heads, _ceildiv(n_patches, 32), 1),
             buffers=(qkv, out),
             push_words=(n_patches, heads, head_dim, _f32_to_u32(scale)),
             bytes_moved=bytes_moved,
