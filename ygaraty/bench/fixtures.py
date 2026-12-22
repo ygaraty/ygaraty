@@ -105,12 +105,28 @@ def _ceildiv(a: int, b: int) -> int:
 # Decode Q4_K / Q6_K matvec roofline fixtures (bandwidth-bound)
 # ---------------------------------------------------------------------------
 
+def _make_valid_kquant_weights(kind: str, out_dim: int, in_dim: int, seed: int) -> np.ndarray:
+    """Build synthetic Q4_K/Q6_K weight blocks with valid FP16 scales (no NaN/Inf/subnormals)."""
+    rng = np.random.default_rng(seed)
+    n_blocks = out_dim * (in_dim // 256)
+    block_bytes = 144 if kind == "q4k" else 210
+    raw = rng.integers(0, 256, size=(n_blocks, block_bytes), dtype=np.uint8)
+    # Set valid FP16 scale(s) (~0.015625 = 0x2400) so hardware never hits NaN/Inf/subnormal traps.
+    if kind == "q4k":
+        raw[:, 0] = 0x00
+        raw[:, 1] = 0x24
+        raw[:, 2] = 0x00
+        raw[:, 3] = 0x20
+    else:  # q6k: FP16 d is at bytes 208..209
+        raw[:, 208] = 0x00
+        raw[:, 209] = 0x24
+    return raw.reshape(-1)
+
+
 def _make_down_res_builder(kind: str, out_dim: int, in_dim: int, seed: int = 7) -> Callable[[], KernelLaunchSpec]:
     def _build() -> KernelLaunchSpec:
         rng = np.random.default_rng(seed)
-        block_bytes = 144 if kind == "q4k" else 210
-        row_bytes = (in_dim // 256) * block_bytes
-        weights = rng.integers(0, 256, size=out_dim * row_bytes, dtype=np.uint8)
+        weights = _make_valid_kquant_weights(kind, out_dim, in_dim, seed)
         x = rng.standard_normal(in_dim, dtype=np.float32) * 0.1
         residual = np.zeros(out_dim, dtype=np.float32)
         bytes_moved = int(weights.nbytes + x.nbytes + residual.nbytes * 2)
@@ -133,7 +149,7 @@ def _make_prefill_q4k_builder(tokens: int, out_dim: int, in_dim: int, seed: int 
     def _build() -> KernelLaunchSpec:
         rng = np.random.default_rng(seed)
         row_bytes = (in_dim // 256) * 144
-        weights = rng.integers(0, 256, size=out_dim * row_bytes, dtype=np.uint8)
+        weights = _make_valid_kquant_weights("q4k", out_dim, in_dim, seed)
         x = rng.standard_normal((tokens, in_dim), dtype=np.float32) * 0.1
         out = np.zeros((tokens, out_dim), dtype=np.float32)
         bytes_moved = int(weights.nbytes + x.nbytes + out.nbytes)
