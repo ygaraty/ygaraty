@@ -50,7 +50,7 @@ Serve and develop
   contribute [URL]     Same as join
   init --directory DIR  Create owner and contributor keys
   model                Inspect, prepare or validate a local bundle
-  bench MODEL          Benchmark local decoding
+  bench [SUBCOMMAND]   Kernel profiler & reproducible benchmarks (list, kernels, vision, compare, MODEL)
   compile              Export a saved Tape plan
   train                Run DiLoCo training
   update               Update Ygaraty and keep your workspaces
@@ -109,6 +109,12 @@ def main(argv=None):
         from ygaraty.compiler.export import main as compile_plan
 
         return compile_plan(args[1:])
+    if args and args[0] == "bench" and (
+        len(args) == 1 or args[1] in ("list", "kernels", "vision", "compare", "-h", "--help")
+    ):
+        from ygaraty.bench.cli import main as bench_main
+
+        return bench_main(args[1:])
     try:
         from ygaraty.backends.webgpu.cli import main as server
     except ModuleNotFoundError as error:
