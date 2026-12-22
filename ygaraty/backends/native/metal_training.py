@@ -1,0 +1,520 @@
+"""Native Apple Metal resident training executor (zero-Deno, single-command-buffer rounds).
+
+Compiles and caches libmetal_training.dylib under ~/.cache/ygaraty/native/,
+allocates one unified-memory MTLBuffer arena, and executes all H local DiLoCo
+steps (forward, backward, Adam/Muon) in a single Metal command buffer using
+simdgroup_matrix hardware GEMM (FP32 or mixed-precision FP16-compute/FP32-accum).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import os
+import platform
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from .native_build import default_cache_root
+
+NATIVE_DIR = Path(__file__).resolve().parent
+METAL_SRC = NATIVE_DIR / "metal_training.metal"
+OBJC_SRC = NATIVE_DIR / "metal_training.m"
+
+POINT_OPS = {
+    "copy": 0,
+    "broadcast": 0,
+    "add": 1,
+    "add_bias": 1,
+    "mul": 2,
+    "scale": 3,
+    "relu": 4,
+    "relu_backward": 5,
+    "transpose": 6,
+    "sum": 7,
+    "sum_squares": 8,
+    "reduce_rows": 9,
+    "inverse_norm": 10,
+    "adam_m": 11,
+    "adam_v": 12,
+    "adam_update": 13,
+    "cross_entropy": 14,
+    "ce_backward": 15,
+    "clip_gradient": 16,
+    "sgd": 17,
+    "softmax": 18,
+    "softmax_backward": 19,
+    "layer_norm": 20,
+    "layer_norm_backward": 21,
+}
+
+CONV_OPS = {
+    "conv2d": 0,
+    "conv2d_input_grad": 1,
+    "conv2d_weight_grad": 2,
+    "conv2d_bias_grad": 3,
+    "maxpool2d": 4,
+    "maxpool2d_grad": 5,
+    "avgpool2d": 6,
+    "avgpool2d_grad": 7,
+}
+
+
+class YGViewDesc(ctypes.Structure):
+    _fields_ = [
+        ("rows", ctypes.c_uint32),
+        ("cols", ctypes.c_uint32),
+        ("offset", ctypes.c_uint32),
+        ("stride", ctypes.c_uint32),
+    ]
+
+
+class YGPointDims(ctypes.Structure):
+    _fields_ = [
+        ("m", ctypes.c_uint32),
+        ("n", ctypes.c_uint32),
+        ("k", ctypes.c_uint32),
+        ("op", ctypes.c_uint32),
+        ("a", YGViewDesc),
+        ("b", YGViewDesc),
+        ("c", YGViewDesc),
+        ("dest", YGViewDesc),
+        ("p0", ctypes.c_float),
+        ("p1", ctypes.c_float),
+        ("p2", ctypes.c_float),
+        ("p3", ctypes.c_float),
+        ("p4", ctypes.c_float),
+        ("p5", ctypes.c_float),
+        ("count", ctypes.c_uint32),
+        ("ignore_index", ctypes.c_uint32),
+        ("targets_offset", ctypes.c_uint32),
+        ("aux_index", ctypes.c_uint32),
+    ]
+
+
+class YGConvDims(ctypes.Structure):
+    _fields_ = [
+        ("n", ctypes.c_uint32),
+        ("ci", ctypes.c_uint32),
+        ("h", ctypes.c_uint32),
+        ("w", ctypes.c_uint32),
+        ("co", ctypes.c_uint32),
+        ("k", ctypes.c_uint32),
+        ("op", ctypes.c_uint32),
+        ("total", ctypes.c_uint32),
+        ("a_offset", ctypes.c_uint32),
+        ("b_offset", ctypes.c_uint32),
+        ("bias_offset", ctypes.c_uint32),
+        ("out_offset", ctypes.c_uint32),
+    ]
+
+
+class _YGTrainOpUnion(ctypes.Union):
+    _fields_ = [("point", YGPointDims), ("conv", YGConvDims)]
+
+
+class YGTrainOp(ctypes.Structure):
+    _fields_ = [("kind", ctypes.c_uint32), ("u", _YGTrainOpUnion)]
+
+
+def is_metal_available() -> bool:
+    return platform.system() == "Darwin" and platform.machine() == "arm64"
+
+
+def _build_dylib() -> Path:
+    h = hashlib.sha256()
+    for path in (OBJC_SRC, METAL_SRC):
+        h.update(path.read_bytes())
+    digest = h.hexdigest()[:12]
+    out_dir = default_cache_root() / f"metal-training-{digest}"
+    dylib = out_dir / "libmetal_training.dylib"
+    if dylib.is_file():
+        return dylib
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp = dylib.with_suffix(".tmp.dylib")
+    subprocess.run(
+        [
+            "clang",
+            "-O3",
+            "-fobjc-arc",
+            "-shared",
+            "-framework",
+            "Metal",
+            "-framework",
+            "MetalPerformanceShaders",
+            "-framework",
+            "Foundation",
+            str(OBJC_SRC),
+            "-o",
+            str(tmp),
+        ],
+        check=True,
+    )
+    os.replace(tmp, dylib)
+    return dylib
+
+
+@dataclass
+class _Slot:
+    offset: int
+    size: int
+    refs: int = 0
+
+
+@dataclass
+class _View:
+    slot: _Slot
+    shape: tuple[int, int]
+    offset: int
+    stride: int
+
+    def to_c(self) -> YGViewDesc:
+        return YGViewDesc(self.shape[0], self.shape[1], self.offset, self.stride)
+
+    def portion(self, region) -> _View:
+        if not region:
+            return self
+        r0, r1, c0, c1 = region
+        return _View(
+            self.slot,
+            (r1 - r0, c1 - c0),
+            self.offset + r0 * self.stride + c0,
+            self.stride,
+        )
+
+
+class _ArenaAllocator:
+    def __init__(self):
+        self.cursor = 0
+        self.free: dict[int, list[_Slot]] = {}
+
+    def take(self, shape: tuple[int, int]) -> _View:
+        size = int(shape[0]) * int(shape[1])
+        bucket = self.free.get(size)
+        if bucket:
+            slot = bucket.pop()
+            slot.refs = 1
+        else:
+            # Align to 16 floats (64 bytes) for clean GPU memory access.
+            aligned = (size + 15) & ~15
+            slot = _Slot(self.cursor, aligned, refs=1)
+            self.cursor += aligned
+        return _View(slot, (int(shape[0]), int(shape[1])), slot.offset, int(shape[1]))
+
+    def take_fresh(self, shape: tuple[int, int]) -> _View:
+        """Allocate a pinned slot directly from the tail (never reusing scratch)."""
+        size = int(shape[0]) * int(shape[1])
+        aligned = (size + 15) & ~15
+        slot = _Slot(self.cursor, aligned, refs=2)
+        self.cursor += aligned
+        return _View(slot, (int(shape[0]), int(shape[1])), slot.offset, int(shape[1]))
+
+    def retain(self, view: _View) -> _View:
+        view.slot.refs += 1
+        return view
+
+    def release(self, view: _View) -> None:
+        view.slot.refs -= 1
+        if view.slot.refs < 0:
+            raise RuntimeError("Metal arena refcount underflow")
+        if view.slot.refs == 0:
+            self.free.setdefault(view.slot.size, []).append(view.slot)
+
+
+def _state_refs(plan):
+    if getattr(plan, "state_parameters", None) is not None:
+        return plan.state_parameters
+    return {
+        "m": {n: f"adam_m_{p}" for n, p in plan.parameters.items()},
+        "v": {n: f"adam_v_{p}" for n, p in plan.parameters.items()},
+    }
+
+
+class MetalTrainingExecutor:
+    """Native Metal GPU executor for full-round resident Tape training."""
+
+    def __init__(self, *, mixed_precision: bool = False):
+        if not is_metal_available():
+            raise RuntimeError("Apple Silicon Metal is not available")
+        self.mixed_precision = mixed_precision
+        dylib = _build_dylib()
+        self._lib = ctypes.CDLL(str(dylib))
+        self._lib.yg_train_ctx_create.argtypes = [ctypes.c_char_p]
+        self._lib.yg_train_ctx_create.restype = ctypes.c_void_p
+        self._lib.yg_train_ctx_destroy.argtypes = [ctypes.c_void_p]
+        self._lib.yg_train_ctx_destroy.restype = None
+        self._lib.yg_train_device_name.argtypes = [ctypes.c_void_p]
+        self._lib.yg_train_device_name.restype = ctypes.c_char_p
+        self._lib.yg_train_ensure_arena.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        self._lib.yg_train_ensure_arena.restype = ctypes.POINTER(ctypes.c_float)
+        self._lib.yg_train_ensure_targets.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        self._lib.yg_train_ensure_targets.restype = ctypes.POINTER(ctypes.c_uint32)
+        self._lib.yg_train_execute_ops.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(YGTrainOp),
+            ctypes.c_uint32,
+        ]
+        self._lib.yg_train_execute_ops.restype = ctypes.c_int
+
+        self._ctx = self._lib.yg_train_ctx_create(str(METAL_SRC).encode("utf-8"))
+        if not self._ctx:
+            raise RuntimeError("Failed to initialize Metal training context")
+        self.device_name = self._lib.yg_train_device_name(self._ctx).decode("utf-8")
+
+    def close(self):
+        if getattr(self, "_ctx", None):
+            self._lib.yg_train_ctx_destroy(self._ctx)
+            self._ctx = None
+
+    def __del__(self):
+        self.close()
+
+    def run_round(self, plans, weights, moments):
+        """Execute H compiled StepPlans in ONE Metal command buffer.
+
+        Returns (final_weights, final_moments, losses, stats).
+        """
+        t_start = time.perf_counter()
+        arena = _ArenaAllocator()
+        zero = arena.take((1, 1))
+        ops: list[YGTrainOp] = []
+        init_uploads: list[tuple[int, np.ndarray]] = []
+        targets_list: list[int] = []
+        loss_views: list[_View] = []
+        matmul_kind = 2 if self.mixed_precision else 1
+        matmul_count = 0
+
+        def schedule_upload(arr: np.ndarray) -> _View:
+            v = arena.take_fresh(arr.shape)
+            init_uploads.append((v.offset, np.asarray(arr, dtype=np.float32, order="C")))
+            return v
+
+        # Upload initial weights and moments once at step 0.
+        w_views = {n: schedule_upload(arr) for n, arr in weights.items()}
+        m_views = {
+            kind: {n: schedule_upload(arr) for n, arr in moments[kind].items()}
+            for kind in ("m", "v")
+        }
+
+        def emit_point(op_code, args, dest: _View, attrs=None, targets_offset=0):
+            attrs = attrs or {}
+            a = args[0] if len(args) > 0 else zero
+            b = args[1] if len(args) > 1 else zero
+            c = args[2] if len(args) > 2 else zero
+            p0 = float(
+                attrs.get("factor", 0.0)
+                if op_code == 3
+                else attrs.get("clip_norm", 0.0)
+                if op_code == 16
+                else attrs.get("label_smoothing", 0.0)
+                if op_code in (14, 15)
+                else attrs.get("learning_rate", 0.0)
+            )
+            beta1 = float(attrs.get("beta1", 0.0))
+            beta2 = float(attrs.get("beta2", 0.0))
+            eps = float(attrs.get("epsilon", 0.0))
+            step_num = int(attrs.get("step", 1))
+            t_arr = attrs.get("targets")
+            ignore = attrs.get("ignore_index")
+            ignore_u32 = 0xFFFFFFFF if ignore is None else int(ignore)
+            count = int(
+                attrs.get(
+                    "count",
+                    sum(1 for x in t_arr if x != ignore) if t_arr is not None else 0,
+                )
+            )
+            dims = YGPointDims(
+                m=dest.shape[0],
+                n=dest.shape[1],
+                k=a.shape[1],
+                op=op_code,
+                a=a.to_c(),
+                b=b.to_c(),
+                c=c.to_c(),
+                dest=dest.to_c(),
+                p0=p0,
+                p1=beta1,
+                p2=beta2,
+                p3=eps,
+                p4=float(1.0 - beta1**step_num) if beta1 else 1.0,
+                p5=float(1.0 - beta2**step_num) if beta2 else 1.0,
+                count=count,
+                ignore_index=ignore_u32,
+                targets_offset=targets_offset,
+                aux_index=int(attrs.get("index", 0)),
+            )
+            op = YGTrainOp(kind=0)
+            op.u.point = dims
+            ops.append(op)
+
+        def compact(v: _View) -> _View:
+            if v.offset == v.slot.offset and v.stride == v.shape[1]:
+                return arena.retain(v)
+            out = arena.take(v.shape)
+            emit_point(0, [v], out)
+            return out
+
+        for plan in plans:
+            refs = _state_refs(plan)
+            values: dict[str, _View] = {}
+            for cid, arr in plan.constants.items():
+                values[cid] = schedule_upload(arr)
+            for name, pid in plan.parameters.items():
+                values[pid] = arena.retain(w_views[name])
+            for kind in ("m", "v"):
+                for name, sid in refs[kind].items():
+                    values[sid] = arena.retain(m_views[kind][name])
+
+            keep = {plan.loss, *plan.updates.values()}
+            remaining: dict[str, int] = {}
+            for t in plan.tasks:
+                for dep in {inp.value for inp in t.inputs}:
+                    remaining[dep] = remaining.get(dep, 0) + 1
+
+            for t in plan.tasks:
+                args = [values[inp.value].portion(inp.region) for inp in t.inputs]
+                shape = (int(t.shape[0]), int(t.shape[1]))
+                if t.op in ("assemble", "add_many") and len(args) == 1 and args[0].shape == shape:
+                    out = arena.retain(args[0])
+                elif t.op == "assemble":
+                    out = arena.take(shape)
+                    for arg, blk in zip(args, t.attrs["blocks"]):
+                        emit_point(0, [arg], out.portion(blk))
+                elif t.op == "add_many":
+                    out = arena.retain(args[0])
+                    for arg in args[1:]:
+                        nxt = arena.take(shape)
+                        emit_point(1, [out, arg], nxt)
+                        arena.release(out)
+                        out = nxt
+                elif t.op == "matmul":
+                    out = arena.take(shape)
+                    dims = YGPointDims(
+                        m=shape[0],
+                        n=shape[1],
+                        k=args[0].shape[1],
+                        op=0,
+                        a=args[0].to_c(),
+                        b=args[1].to_c(),
+                        c=zero.to_c(),
+                        dest=out.to_c(),
+                    )
+                    op = YGTrainOp(kind=matmul_kind)
+                    op.u.point = dims
+                    ops.append(op)
+                    matmul_count += 1
+                elif t.op in CONV_OPS:
+                    out = arena.take(shape)
+                    packed = [compact(v) for v in args]
+                    a = t.attrs
+                    n, ci, h, w = int(a["batch"]), int(a["in_channels"]), int(a["height"]), int(a["width"])
+                    co = int(a.get("out_channels", ci))
+                    k = int(a.get("kernel", 3))
+                    cdims = YGConvDims(
+                        n=n,
+                        ci=ci,
+                        h=h,
+                        w=w,
+                        co=co,
+                        k=k,
+                        op=CONV_OPS[t.op],
+                        total=shape[0] * shape[1],
+                        a_offset=packed[0].offset,
+                        b_offset=packed[1].offset if len(packed) > 1 else zero.offset,
+                        bias_offset=packed[2].offset if len(packed) > 2 else zero.offset,
+                        out_offset=out.offset,
+                    )
+                    op = YGTrainOp(kind=3)
+                    op.u.conv = cdims
+                    ops.append(op)
+                    for v in packed:
+                        arena.release(v)
+                elif t.op in POINT_OPS:
+                    out = arena.take(shape)
+                    t_offset = 0
+                    if "targets" in t.attrs:
+                        t_offset = len(targets_list)
+                        targets_list.extend(int(x) for x in t.attrs["targets"])
+                    emit_point(POINT_OPS[t.op], args, out, t.attrs, t_offset)
+                else:
+                    raise NotImplementedError(f"Unsupported Metal training op: {t.op}")
+
+                values[t.id] = out
+                for dep in {inp.value for inp in t.inputs}:
+                    remaining[dep] -= 1
+                    if remaining[dep] == 0 and dep not in keep:
+                        arena.release(values.pop(dep))
+                if remaining.get(t.id, 0) == 0 and t.id not in keep:
+                    arena.release(values.pop(t.id))
+
+            loss_views.append(arena.retain(values[plan.loss]))
+            next_w = {n: arena.retain(values[plan.updates[pid]]) for n, pid in plan.parameters.items()}
+            next_m = {
+                kind: {n: arena.retain(values[plan.updates[sid]]) for n, sid in refs[kind].items()}
+                for kind in ("m", "v")
+            }
+            for v in w_views.values():
+                arena.release(v)
+            for kind in ("m", "v"):
+                for v in m_views[kind].values():
+                    arena.release(v)
+            for v in values.values():
+                arena.release(v)
+            w_views, m_views = next_w, next_m
+
+        # Populate unified-memory arena and targets buffer (zero-copy on Apple Silicon).
+        arena_ptr = self._lib.yg_train_ensure_arena(self._ctx, arena.cursor)
+        if not arena_ptr:
+            raise RuntimeError("Failed to allocate Metal training arena")
+        arena_np = np.ctypeslib.as_array(arena_ptr, shape=(arena.cursor,))
+        arena_np[0] = 0.0
+        for offset, arr in init_uploads:
+            flat = arr.ravel()
+            arena_np[offset : offset + flat.size] = flat
+
+        t_len = max(1, len(targets_list))
+        targets_ptr = self._lib.yg_train_ensure_targets(self._ctx, t_len)
+        if targets_list:
+            targets_np = np.ctypeslib.as_array(targets_ptr, shape=(t_len,))
+            targets_np[: len(targets_list)] = np.asarray(targets_list, dtype=np.uint32)
+
+        c_ops = (YGTrainOp * len(ops))(*ops)
+        t_gpu0 = time.perf_counter()
+        rc = self._lib.yg_train_execute_ops(self._ctx, c_ops, len(ops))
+        gpu_seconds = time.perf_counter() - t_gpu0
+        if rc != 0:
+            raise RuntimeError(f"Metal training execution failed with code {rc}")
+
+        def read_view(v: _View) -> np.ndarray:
+            if v.stride == v.shape[1]:
+                return (
+                    arena_np[v.offset : v.offset + v.shape[0] * v.shape[1]]
+                    .reshape(v.shape)
+                    .astype(np.float64, copy=True)
+                )
+            rows = [
+                arena_np[v.offset + r * v.stride : v.offset + r * v.stride + v.shape[1]]
+                for r in range(v.shape[0])
+            ]
+            return np.stack(rows, axis=0).astype(np.float64)
+
+        final_weights = {n: read_view(v) for n, v in w_views.items()}
+        final_moments = {
+            kind: {n: read_view(v) for n, v in m_views[kind].items()}
+            for kind in ("m", "v")
+        }
+        losses = [float(arena_np[v.offset]) for v in loss_views]
+        stats = dict(
+            device=self.device_name,
+            mixed_precision=self.mixed_precision,
+            gpu_tasks=len(ops),
+            matmul_tasks=matmul_count,
+            arena_bytes=arena.cursor * 4,
+            gpu_seconds=gpu_seconds,
+            total_seconds=time.perf_counter() - t_start,
+        )
+        return final_weights, final_moments, losses, stats
