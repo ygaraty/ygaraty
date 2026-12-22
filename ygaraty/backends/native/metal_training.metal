@@ -223,7 +223,8 @@ kernel void matmul_simd_f16_accum_f32(
 // 6: transpose, 7: sum, 8: sum_squares, 9: reduce_rows, 10: inverse_norm,
 // 11: adam_m, 12: adam_v, 13: adam_update, 14: cross_entropy, 15: ce_backward,
 // 16: clip_gradient, 17: sgd, 18: softmax, 19: softmax_backward,
-// 20: layer_norm, 21: layer_norm_backward
+// 20: layer_norm, 21: layer_norm_backward, 22: embedding, 23: embedding_backward,
+// 24: causal_mask
 kernel void point_f32(
     device float *arena [[buffer(0)]],
     constant PointDims &d [[buffer(1)]],
@@ -357,6 +358,22 @@ kernel void point_f32(
             float g_c = arena[at_view(d.c, row, col)] * arena[at_view(d.b, 0u, col)];
             value = inv * (g_c - g_mean - norm_c * g_norm_mean);
         }
+    } else if (op == 22u) {
+        // embedding: a=weight (vocab, dim), targets[targets_offset + row] = token id
+        uint tok = targets[d.targets_offset + row];
+        value = arena[at_view(d.a, tok, col)];
+    } else if (op == 23u) {
+        // embedding_backward: a=dout (N, dim), dest=(vocab, dim); row=vocab_id, col=dim
+        for (uint r = 0; r < d.a.rows; r++) {
+            if (targets[d.targets_offset + r] == row) {
+                value += arena[at_view(d.a, r, col)];
+            }
+        }
+    } else if (op == 24u) {
+        // causal_mask: a=scores (B*H*T, T), mask where col > (row % T) -> -1e9
+        uint seq_len = d.a.cols;
+        uint q_pos = row % seq_len;
+        value = (col > q_pos) ? -1e9f : arena[at_view(d.a, row, col)];
     } else {
         float x = arena[at_view(d.a, row, col)];
         if (op == 0u) value = x;

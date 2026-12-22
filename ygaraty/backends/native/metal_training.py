@@ -50,6 +50,9 @@ POINT_OPS = {
     "softmax_backward": 19,
     "layer_norm": 20,
     "layer_norm_backward": 21,
+    "embedding": 22,
+    "embedding_backward": 23,
+    "causal_mask": 24,
 }
 
 CONV_OPS = {
@@ -439,6 +442,9 @@ class MetalTrainingExecutor:
                     if "targets" in t.attrs:
                         t_offset = len(targets_list)
                         targets_list.extend(int(x) for x in t.attrs["targets"])
+                    elif "ids" in t.attrs:
+                        t_offset = len(targets_list)
+                        targets_list.extend(int(x) for x in t.attrs["ids"])
                     emit_point(POINT_OPS[t.op], args, out, t.attrs, t_offset)
                 else:
                     raise NotImplementedError(f"Unsupported Metal training op: {t.op}")

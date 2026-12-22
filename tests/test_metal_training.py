@@ -65,6 +65,22 @@ class MetalTrainingParityTests(unittest.TestCase):
     def test_convnet_muon_parity(self):
         self._check_parity("muon", tol=5e-5)
 
+    def test_causal_transformer_metal_converges(self):
+        from ygaraty.training.alpa_transformer import (
+            CausalConfig,
+            run_hybrid_diloco_metal_training,
+        )
+
+        corpus = (b"ygaraty distributed training on apple metal " * 40)
+        cfg = CausalConfig(
+            vocab=256, hidden=64, ffn_hidden=128, layers=2, heads=2, seq_len=16, lr=5e-3
+        )
+        res = run_hybrid_diloco_metal_training(
+            cfg, corpus, num_islands=2, rounds=6, local_steps=4, seed=2026
+        )
+        self.assertLess(res["final_round_loss"], res["initial_round_loss"] - 0.5)
+        self.assertGreater(res["gpu_tokens_per_sec"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
