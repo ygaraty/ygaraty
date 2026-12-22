@@ -446,10 +446,10 @@ def compile_qwen_vision_stage(
             builder.emit_dispatch(
                 "vision_bidir_attn",
                 ["qkv", "h"],
-                (a["heads"], _ceildiv(max_patches, 4), 1),
+                (a["heads"], _ceildiv(max_patches, 32), 1),
                 push=[max_patches, a["heads"], a["head_dim"], _f32_bits(scale)],
                 push_patches=[(0, "n_patches")],
-                grid_patches=[{"axis": 1, "var": "n_patches", "div": 4}],
+                grid_patches=[{"axis": 1, "var": "n_patches", "div": 32}],
             )
         elif op == "vision_gelu":
             is_merged = bool(a.get("merged"))
