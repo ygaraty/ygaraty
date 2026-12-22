@@ -28,6 +28,7 @@ HELP = """Manage models
   rm TARGET            Remove a model from Ygaraty's cache
 
 Manage sessions
+  workspace            List or clear local run workspaces
   history              List, inspect or repeat previous model runs
   profile              Save run settings and reuse them with run @NAME
   remote               Manage, check and update SSH workers

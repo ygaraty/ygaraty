@@ -451,8 +451,9 @@ def build_parser():
     diagnostics.add_parsers(commands)
     models_cache.add_parsers(commands)
     remotes.add_parser(commands)
-    from . import history
+    from . import history, workspaces
 
+    workspaces.add_parser(commands)
     profiles.add_parser(commands)
     history.add_parser(commands)
     init = commands.add_parser(
@@ -601,6 +602,10 @@ def main(argv=None):
         except ValueError as error:
             fail(args, error)
     try:
+        if args.command == "workspace":
+            from . import workspaces
+
+            return workspaces.run(args)
         if args.command == "history":
             from . import history
 

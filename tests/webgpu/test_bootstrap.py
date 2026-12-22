@@ -81,6 +81,7 @@ class BootstrapTests(unittest.TestCase):
             self.builder.call_args.kwargs["splits"], (0, 8, 16, 24, 32)
         )
         self.assertEqual(self.builder.call_args.kwargs["context_tokens"], 4096)
+        self.assertTrue(self.builder.call_args.kwargs["share_pieces"])
         self.builder.return_value.prepare.assert_called_once_with(
             self.setup.workspace / "model"
         )

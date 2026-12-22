@@ -1,6 +1,8 @@
 """Serialize detached local bundle pieces and self-test artifacts."""
 
 import json
+import os
+import stat
 import shutil
 from pathlib import Path
 
@@ -8,13 +10,59 @@ from ._legacy.chat_contract import chat_format
 from .bundle_io import file_digest, range_digest
 
 
-def export_bundle(session, output, tokenizer, *, worker_weights=False):
+def sibling_pieces(output):
+    """Only reuse completed sibling workspaces, never a global pool."""
+    workspace = output.parent
+    try:
+        siblings = sorted(workspace.parent.iterdir())
+    except OSError:
+        return
+    for other in siblings:
+        model = other / "model"
+        pieces = model / "pieces"
+        if (
+            other != workspace
+            and not other.is_symlink()
+            and not model.is_symlink()
+            and not pieces.is_symlink()
+            and (other / "bootstrap.json").is_file()
+            and (model / "bundle.json").is_file()
+            and pieces.is_dir()
+        ):
+            yield pieces
+
+
+def link_piece(target, candidates, length, digest):
+    for directory in candidates:
+        path = directory / target.name
+        try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size != length:
+                continue
+            if hasattr(os, "getuid") and info.st_uid != os.getuid():
+                continue
+            os.link(path, target, follow_symlinks=False)
+        except (OSError, NotImplementedError):
+            continue  # Unsupported filesystem, concurrent removal or link limit.
+        try:
+            if not target.is_symlink() and file_digest(target) == digest:
+                return True
+        except (OSError, ValueError):
+            pass
+        target.unlink()
+    return False
+
+
+def export_bundle(
+    session, output, tokenizer, *, worker_weights=False, share_pieces=False
+):
     """Serialize prepared data; byte copies and NumPy serialization only."""
     import numpy as np
 
     output = Path(output)
     (output / "pieces").mkdir()
     (output / "selftest").mkdir()
+    candidates = list(sibling_pieces(output)) if share_pieces else []
     files = {}
     for name, (source, offset, length) in session.files.items():
         digest = session.hashes[name]
@@ -25,8 +73,9 @@ def export_bundle(session, output, tokenizer, *, worker_weights=False):
         relative = f"pieces/{digest}.bin"
         target = output / relative
         if worker_weights:
-            actual = digest  # Each native worker verifies its assigned GGUF ranges.
-        elif target.exists():
+            # Each native worker verifies its assigned GGUF ranges.
+            actual = digest
+        elif target.exists() or link_piece(target, candidates, length, digest):
             actual = range_digest(source, offset, length)
             if target.stat().st_size != length:
                 raise ValueError("Conflicting content-addressed piece length")
@@ -35,6 +84,8 @@ def export_bundle(session, output, tokenizer, *, worker_weights=False):
                 actual = range_digest(
                     source, offset, length, output=destination
                 )
+            if share_pieces and os.name == "posix":
+                target.chmod(target.stat().st_mode & ~0o222)
         if actual != digest:
             raise ValueError("Weight source changed during preparation")
         files[name] = dict(
