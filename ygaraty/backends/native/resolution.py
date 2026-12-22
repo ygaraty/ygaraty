@@ -136,3 +136,23 @@ def stage_recipe(engine, backend="metal"):
                         files={n: dict(length=engine.files[n][2], sha256=engine.hashes[n]) for n in stage["names"]},
                         cases=engine.selftest["cases"], f16=half, half_bytes=len(engine.test_files[half]))
     raise ValueError(reason)
+
+
+def vision_stage_recipe(engine, backend="metal"):
+    """Build a version-1 native StageImageV2 recipe for a dedicated `role="vision"` contributor."""
+    if backend not in ("metal", "vulkan"):
+        raise ValueError(f"Vision stages require a native Metal or Vulkan worker, got {backend!r}")
+    mmproj = getattr(engine, "mmproj_path", None)
+    if mmproj is None:
+        raise ValueError("This session has no mmproj vision encoder configured")
+    from ygaraty.models.qwen import compile_qwen_vision_stage
+
+    stage_img = compile_qwen_vision_stage(mmproj, target=backend)
+    return dict(
+        version=1,
+        target="vision",
+        stageRole="vision",
+        backend=backend,
+        mmproj=str(mmproj),
+        image=stage_img,
+    )
