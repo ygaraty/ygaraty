@@ -88,4 +88,11 @@ def task_work(
     if op == "qsa_attention":
         top_k_pools = max(1, int(attrs.get("top_k_pools", attrs.get("steps", 1))))
         return rows * width * top_k_pools * 2
+    if op in ("all_reduce", "reduce_scatter", "all_gather"):
+        ranks = max(1, int(attrs.get("world_size", 1)))
+        # Ring collective volume factor: 2*(P-1)/P for all_reduce, (P-1)/P otherwise.
+        factor = (2.0 if op == "all_reduce" else 1.0) * (ranks - 1) / ranks
+        return output_elements * factor
+    if op in ("p2p_send", "p2p_recv"):
+        return output_elements
     return input_elements + output_elements
