@@ -20,8 +20,117 @@ static uint32_t buffer_id(uint32_t i) {
     check(i < count(need(image, "buffers")) && buffers[i], "missing image buffer");
     return buffers[i];
 }
+static int is_sha256_hex(const char *s) {
+    if (!s || strlen(s) != 64) return 0;
+    for (int i = 0; i < 64; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return 1;
+}
+
+static void mkdir_p(const char *path) {
+    char tmp[4096];
+    size_t len = strlen(path);
+    if (!len || len >= sizeof(tmp)) return;
+    memcpy(tmp, path, len + 1);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            (void)mkdir(tmp, 0700);
+            *p = '/';
+        }
+    }
+    (void)mkdir(tmp, 0700);
+}
+
+static int blob_cache_dir(char *out, size_t cap) {
+    const char *disable = getenv("YGARATY_NO_BLOB_CACHE");
+    if (disable && (!strcmp(disable, "1") || !strcasecmp(disable, "true"))) return 0;
+    const char *custom = getenv("YGARATY_BLOB_CACHE_DIR");
+    if (custom && custom[0]) {
+        int n = snprintf(out, cap, "%s", custom);
+        return n > 0 && (size_t)n < cap;
+    }
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    if (xdg && xdg[0]) {
+        int n = snprintf(out, cap, "%s/ygaraty/blobs", xdg);
+        return n > 0 && (size_t)n < cap;
+    }
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        int n = snprintf(out, cap, "%s/.cache/ygaraty/blobs", home);
+        return n > 0 && (size_t)n < cap;
+    }
+    return 0;
+}
+
+static int blob_cache_read(const char *dir, const char *sha, uint32_t length, Reply *out) {
+    if (!dir || !dir[0] || !is_sha256_hex(sha)) return 0;
+    char path[4096];
+    int n = snprintf(path, sizeof(path), "%s/%s.bin", dir, sha);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return 0;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size != length) return 0;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    unsigned char *buf = malloc(length ? length : 1);
+    if (!buf) { close(fd); return 0; }
+    uint32_t done = 0;
+    while (done < length) {
+        ssize_t got = pread(fd, buf + done, length - done, (off_t)done);
+        if (got <= 0) { free(buf); close(fd); return 0; }
+        done += (uint32_t)got;
+    }
+    close(fd);
+    unsigned char hash[32];
+    unsigned int hlen = 0;
+    if (!EVP_Digest(buf, length, hash, &hlen, EVP_sha256(), NULL) || hlen != 32) {
+        free(buf);
+        return 0;
+    }
+    char hex[65];
+    for (int i = 0; i < 32; i++) sprintf(hex + 2 * i, "%02x", hash[i]);
+    hex[64] = '\0';
+    if (strcmp(hex, sha) != 0) {
+        free(buf);
+        (void)unlink(path);
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+    out->data = buf;
+    out->n = length;
+    out->limit = length;
+    return 1;
+}
+
+static void blob_cache_write(const char *dir, const char *sha, const unsigned char *data, uint32_t length) {
+    if (!dir || !dir[0] || !is_sha256_hex(sha) || !data || !length) return;
+    mkdir_p(dir);
+    char final_path[4096], tmp_path[4096];
+    int n1 = snprintf(final_path, sizeof(final_path), "%s/%s.bin", dir, sha);
+    int n2 = snprintf(tmp_path, sizeof(tmp_path), "%s/%s.%d.part", dir, sha, (int)getpid());
+    if (n1 <= 0 || (size_t)n1 >= sizeof(final_path) || n2 <= 0 || (size_t)n2 >= sizeof(tmp_path)) return;
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return;
+    uint32_t done = 0;
+    while (done < length) {
+        ssize_t put = write(fd, data + done, length - done);
+        if (put <= 0) {
+            close(fd);
+            (void)unlink(tmp_path);
+            return;
+        }
+        done += (uint32_t)put;
+    }
+    close(fd);
+    if (rename(tmp_path, final_path) != 0) (void)unlink(tmp_path);
+}
+
 static void load_buffers(size_t start, size_t end) {
     J *table = need(image, "buffers");
+    char blob_dir[4096];
+    int has_blob_cache = blob_cache_dir(blob_dir, sizeof(blob_dir));
     for (size_t i = start; i < end; i++) {
         if (stopping)
             exit(0);
@@ -73,14 +182,25 @@ static void load_buffers(size_t start, size_t end) {
                 const char *name = str(item(files, j));
                 J *spec = need(need(image, "files"), name);
                 uint32_t length = number(spec, "length");
+                const char *sha = str(need(spec, "sha256"));
                 check(length <= size - offset, "tensor exceeds allocation");
-                Reply r = fetch_piece(name, length);
-                check(r.n == length, "tensor length");
-                digest(&r, str(need(spec, "sha256")));
-                check(yg_write(gpu, buffers[i], offset, r.data, length), "weight upload");
-                downloaded += length;
-                offset += length;
-                release(&r);
+                Reply r;
+                if (has_blob_cache && blob_cache_read(blob_dir, sha, length, &r)) {
+                    check(yg_write(gpu, buffers[i], offset, r.data, length), "weight upload");
+                    cached_bytes += length;
+                    offset += length;
+                    release(&r);
+                } else {
+                    r = fetch_piece(name, length);
+                    check(r.n == length, "tensor length");
+                    digest(&r, sha);
+                    check(yg_write(gpu, buffers[i], offset, r.data, length), "weight upload");
+                    if (has_blob_cache)
+                        blob_cache_write(blob_dir, sha, r.data, length);
+                    downloaded += length;
+                    offset += length;
+                    release(&r);
+                }
             }
             check(yg_wait(gpu), "finish upload");
         } else if (bytes) {

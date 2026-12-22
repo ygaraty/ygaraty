@@ -84,8 +84,12 @@ def load_packed_metal_lib() -> ctypes.CDLL:
         lib.yg_open.restype = ctypes.c_void_p
         lib.yg_close.argtypes = [ctypes.c_void_p]
         lib.yg_close.restype = None
+        lib.yg_name.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lib.yg_name.restype = None
         lib.yg_buffer.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32]
         lib.yg_buffer.restype = ctypes.c_uint32
+        lib.yg_release_buffer.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        lib.yg_release_buffer.restype = None
         lib.yg_write.argtypes = [
             ctypes.c_void_p,
             ctypes.c_uint32,
@@ -129,6 +133,16 @@ def load_packed_metal_lib() -> ctypes.CDLL:
             ctypes.POINTER(ctypes.c_double),
         ]
         lib.yg_execute.restype = ctypes.c_int
+
+        lib.yg_execute_profiled.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.yg_execute_profiled.restype = ctypes.c_int
         _CACHED_LIB = lib
         return lib
 
@@ -327,6 +341,109 @@ class NativeMetalVisionEncoder:
             if not self._lib.yg_map(self._ctx, out_buf, out.ctypes.data, out.nbytes):
                 raise RuntimeError("Failed to read back vision embeddings from Metal")
         return out
+
+    def dispatch_kernel_names(self) -> list[str]:
+        """Return the ordered kernel entry name for each dispatch/blit in the vision program."""
+        shaders = self.stage["shaders"]
+        bindings = self.stage["bindings"]
+        names: list[str] = []
+        for batch in self.stage["programs"][0]:
+            for op in batch["commands"]:
+                if isinstance(op, list):
+                    names.append("blit_copy" if op[0] == 1 else "blit_zero")
+                else:
+                    sh_idx = int(bindings[int(op["binding"])][0])
+                    names.append(str(shaders[sh_idx]["entry"]))
+        return names
+
+    def profile_patches(
+        self,
+        patches: np.ndarray,
+        grid_thw: tuple[int, int, int],
+        *,
+        warmup: int = 1,
+        iters: int = 3,
+    ) -> dict:
+        """Run batched timing + per-dispatch GPU profiling on Metal."""
+        if self._closed:
+            raise RuntimeError("NativeMetalVisionEncoder is closed")
+        cfg = self.cfg
+        grid_t, grid_h, grid_w = grid_thw
+        n_patches = int(patches.shape[0])
+        if n_patches != grid_t * grid_h * grid_w:
+            raise ValueError(f"Patch count {n_patches} does not match grid {grid_thw}")
+        if n_patches > self.max_patches:
+            raise ValueError(
+                f"Image has {n_patches} patches, exceeding max_patches={self.max_patches}"
+            )
+        p_sz = cfg.patch_size
+        t = cfg.temporal_patch_size
+        f0 = np.ascontiguousarray(
+            patches.reshape(n_patches, 3, t, p_sz, p_sz)[:, :, 0, :, :].reshape(
+                n_patches, 3 * p_sz * p_sz
+            ),
+            dtype=np.float32,
+        )
+        cmds = self._build_commands(n_patches, grid_h, grid_w)
+        cmd_ptr = cmds.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32))
+        n_cmds = int(cmds.shape[0])
+        in_buf = self._buffers[int(self.stage["input"])]
+        kernel_names = self.dispatch_kernel_names()
+        n_disp = len(kernel_names)
+        per_disp = np.zeros(n_disp, dtype=np.float64)
+        out_count = ctypes.c_uint32(0)
+        batched_ms: list[float] = []
+        dispatch_samples: list[np.ndarray] = []
+
+        with self._lock:
+            if not self._lib.yg_write(self._ctx, in_buf, 0, f0.ctypes.data, f0.nbytes):
+                raise RuntimeError("Failed to upload vision patches to Metal")
+            ms = ctypes.c_double(0.0)
+            for _ in range(max(0, warmup)):
+                if not self._lib.yg_execute(self._ctx, cmd_ptr, n_cmds, 1, ctypes.byref(ms)):
+                    raise RuntimeError("Metal vision warmup failed")
+            for _ in range(max(1, iters)):
+                if not self._lib.yg_execute(self._ctx, cmd_ptr, n_cmds, 1, ctypes.byref(ms)):
+                    raise RuntimeError("Metal vision timed execution failed")
+                batched_ms.append(float(ms.value))
+            for _ in range(max(1, iters)):
+                per_disp.fill(0.0)
+                if not self._lib.yg_execute_profiled(
+                    self._ctx,
+                    cmd_ptr,
+                    n_cmds,
+                    per_disp.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    n_disp,
+                    ctypes.byref(out_count),
+                ):
+                    raise RuntimeError("Metal vision profiled execution failed")
+                dispatch_samples.append(per_disp[: int(out_count.value)].copy())
+
+        median_disp = np.median(np.stack(dispatch_samples, axis=0), axis=0)
+        by_kernel: dict[str, list[float]] = {}
+        for name, dt in zip(kernel_names, median_disp.tolist()):
+            by_kernel.setdefault(name, []).append(float(dt))
+        total_prof_ms = float(median_disp.sum())
+        kernels = []
+        for kname, dts in sorted(by_kernel.items(), key=lambda kv: sum(kv[1]), reverse=True):
+            s = sum(dts)
+            kernels.append({
+                "kernel": kname,
+                "calls": len(dts),
+                "total_ms": round(s, 4),
+                "avg_us": round((s / len(dts)) * 1000.0, 2),
+                "pct": round((s / total_prof_ms * 100.0) if total_prof_ms > 0 else 0.0, 1),
+            })
+        return {
+            "n_patches": n_patches,
+            "n_tokens": n_patches // (cfg.spatial_merge_size * cfg.spatial_merge_size),
+            "grid_thw": list(grid_thw),
+            "batched_gpu_ms": round(float(np.median(batched_ms)), 3),
+            "batched_gpu_min_ms": round(float(np.min(batched_ms)), 3),
+            "profiled_sum_ms": round(total_prof_ms, 3),
+            "dispatches": int(out_count.value),
+            "kernels": kernels,
+        }
 
     def encode_image(self, url_or_path: str) -> tuple[np.ndarray, tuple[int, int, int]]:
         """Decode, preprocess, and encode one image on Metal GPU."""

@@ -187,6 +187,58 @@ def build_draft_image(gguf_path, capacity, output, backend="metal", *, tensor_pr
     output.write_text(json.dumps(img))
 
 
+def _find_local_gguf_for_recipe(recipe):
+    """Auto-discover a locally cached GGUF on this worker matching the stage recipe by tensor SHA-256."""
+    from ..webgpu.checkpoints.gguf_remote import read_header
+
+    stage = recipe.get("stage") or {}
+    manifest = stage.get("manifest") or {}
+    files = recipe.get("files") or {}
+    probe = None  # (tensor_name, expected_length, expected_sha256)
+    for layer in manifest.get("layers") or []:
+        li = layer.get("index")
+        for tname, info in (layer.get("tensors") or {}).items():
+            fname = info.get("file")
+            spec = files.get(fname) if fname else None
+            if not spec:
+                continue
+            length = int(spec.get("length", 0))
+            sha = spec.get("sha256", "")
+            if 0 < length <= 262144 and len(sha) == 64:
+                probe = (f"blk.{li}.{tname}", length, sha)
+                break
+        if probe is not None:
+            break
+    if probe is None:
+        return None
+    probe_tensor, probe_len, probe_sha = probe
+
+    cache_roots = [
+        Path(os.getenv("YGARATY_HF_CACHE_DIR") or (Path.home() / ".cache/ygaraty/hf")).expanduser(),
+        (Path.home() / ".cache/ygaraty/models").expanduser(),
+    ]
+    for root in cache_roots:
+        if not root.is_dir():
+            continue
+        for candidate in sorted(root.rglob("*.gguf")):
+            low = candidate.name.lower()
+            if "mmproj" in low or low.endswith(".part"):
+                continue
+            try:
+                hdr = read_header(candidate)
+                t = hdr.tensors.get(probe_tensor)
+                if t is None or int(t.nbytes) != probe_len:
+                    continue
+                with candidate.open("rb") as fh:
+                    fh.seek(int(t.offset))
+                    raw = fh.read(probe_len)
+                if len(raw) == probe_len and hashlib.sha256(raw).hexdigest() == probe_sha:
+                    return str(candidate.resolve())
+            except Exception:
+                continue
+    return None
+
+
 def main(link):
     cache = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache") / "ygaraty/native"
     linux = platform.system() == "Linux"
@@ -234,6 +286,10 @@ def main(link):
             continue
         tensor_prefill = target == "tape" and supports_tensor_prefill(recipe, backend)
         local_gguf = os.getenv("YGARATY_GGUF") if target == "tape" else None
+        if target == "tape" and not local_gguf:
+            local_gguf = _find_local_gguf_for_recipe(recipe)
+            if local_gguf:
+                print(f"Using worker-local cached GGUF: {Path(local_gguf).name}", flush=True)
         draft_gguf = os.getenv("YGARATY_DRAFT_GGUF") if target == "tape" else None
         fixture_draft = (recipe["stage"]["fixture"].get("draft") or {}).get("k", 0)
         verify_drafts = int(os.getenv("YGARATY_VERIFY_DRAFTS") or fixture_draft or (4 if draft_gguf else 0))

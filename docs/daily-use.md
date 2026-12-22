@@ -243,6 +243,34 @@ suggests models, configured SSH profiles, live session IDs and ports.
 
 Public tunnels and fetching new models still require a network connection.
 
+## Manage local workspaces
+
+Each local run workspace has its own credentials, settings and state.
+When you prepare another GGUF workspace for the same model, Ygaraty looks
+in completed sibling workspaces for matching weight pieces. It verifies
+their size and SHA-256 digest and uses hard links when possible. A piece
+that cannot be reused is copied from the checkpoint. Preparation still
+checks for enough free space for a full copy.
+
+New workspaces can reuse older ones. Existing duplicate copies remain in
+place. Treat prepared weights as immutable because editing a shared file
+in place would affect every linked workspace.
+
+```sh
+ygaraty workspace list
+ygaraty workspace clear qwen3.5-0.8b --dry-run
+```
+
+Each row shows the logical size and how much has multiple links. The total
+estimates what removing the selection would reclaim. For example, if two
+workspaces share 500 MiB of weights, removing one frees only its private
+files. Removing both frees the 500 MiB once if no other links remain.
+
+Use the [workspace cleanup options](commands.md#clear-local-workspaces)
+to remove a single variant or all local workspaces. Save any keys or logs
+you need first. To keep your workspaces and remove downloads instead, use
+`ygaraty cache clear`.
+
 ## Free disk space
 
 Run `ygaraty cache clear --dry-run` to preview local cleanup. If you only
