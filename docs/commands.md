@@ -119,6 +119,8 @@ printing chat links and credentials.
 | `ygaraty remote list --watch` | Refresh worker resources and session assignments. |
 | `ygaraty models fit` | Estimate RAM and cold-cache disk requirements. |
 | `ygaraty cache [--resume PART] [--json]` | Inspect cache and workspace sizes, partial transfers and prepared bundles. |
+| `ygaraty workspace list [--json]` | List local workspaces, logical sizes and shared bytes. |
+| `ygaraty workspace clear [TARGET] [--dry-run]` | [Preview or remove local workspaces](#clear-local-workspaces) for one ID, one model or all models. |
 | `ygaraty cache clear [--dry-run]` | [Preview or clear eligible cache files](#clear-model-caches) on this computer. |
 | `ygaraty cache clear --remote NAME` | Clear one configured SSH worker after confirmation. |
 | `ygaraty cache clear --all` | Include this computer and all configured SSH workers. |
@@ -420,6 +422,36 @@ Retry a pull to resume transfers or use `ygaraty cache --resume PATH` for
 a .gguf.part file in the Ygaraty Hugging Face cache on the main revision.
 Use the exact path from the cache listing. Preview removal with the name
 or path from `ygaraty ls`. Omitting `--dry-run` deletes matching entries.
+
+## Clear local workspaces
+
+```sh
+ygaraty workspace list
+ygaraty workspace clear qwen3.5-0.8b/1-workers --dry-run
+ygaraty workspace clear qwen3.5-0.8b --dry-run
+ygaraty workspace clear --all --dry-run --json
+```
+
+Use the exact `MODEL/WORKSPACE` ID from the list to select one run directory.
+A model name selects all its variants. **Omitting the target selects all local
+workspaces**, the same as `--all`. Remove `--dry-run` to review and confirm.
+Press Enter to cancel. For scripts, `--yes` confirms deletion without prompting.
+Use `--json` with `--dry-run` or `--yes` for machine-readable results.
+
+The commands look for owner and contributor keys under
+`runs/MODEL/WORKSPACE` in the current directory, including legacy coordinator
+layouts. `YGARATY_WORKSPACE_ROOT` replaces `runs`. Workspaces outside this
+layout and SSH workers are outside the cleanup scope.
+
+Stop local Ygaraty jobs before cleanup. The command checks for activity and
+changes before deleting files. A workspace containing symlinks or unfamiliar
+files is skipped. Other eligible workspaces can still be removed and the
+command exits with status 1 if any were skipped.
+
+**Deletion removes the selected keys, private invitations, logs, state and
+prepared bundles.** Downloaded checkpoints, profiles and run history remain.
+See [Manage local workspaces](daily-use.md#manage-local-workspaces) for how
+shared files affect the estimate.
 
 ## Clear model caches
 

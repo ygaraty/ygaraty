@@ -84,8 +84,10 @@ class BundleBuilder:
         splits: tuple[int, ...] | None = None,
         context_tokens: int = 4096,
         max_output_tokens: int = 256,
+        share_pieces: bool = False,
     ):
         self.checkpoint = checkpoint
+        self.share_pieces = share_pieces
         self.splits = splits
         integer(context_tokens, "context_tokens")
         self.context_tokens = context_tokens
@@ -161,7 +163,10 @@ class BundleBuilder:
             if worker_weights:
                 export_bundle(session, output, self.checkpoint.tokenizer, worker_weights=True)
             else:
-                export_bundle(session, output, self.checkpoint.tokenizer)
+                export_bundle(
+                    session, output, self.checkpoint.tokenizer,
+                    share_pieces=self.share_pieces,
+                )
             pending = output / ".bundle.pending.json"
             report = validate_bundle(pending)
             final = output / "bundle.json"
