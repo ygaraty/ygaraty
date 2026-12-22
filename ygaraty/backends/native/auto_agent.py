@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parent
 MAX_RECIPE = 24 << 20
 
 
-def resolve(link, backend="metal"):
+def resolve(link, backend="metal", role="llm"):
     url = urlsplit(link)
     keys = parse_qs(url.fragment).get("key", [])
     if (url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password
@@ -30,7 +30,13 @@ def resolve(link, backend="metal"):
         connection = http.client.HTTPConnection(url.hostname, url.port, timeout=30)
     try:
         # Authenticate only to the invitation origin, with no automatic redirects.
-        endpoint = "/api/native-stage" if backend == "metal" else f"/api/native-stage?backend={backend}"
+        params = []
+        if backend != "metal":
+            params.append(f"backend={backend}")
+        if role != "llm":
+            params.append(f"role={role}")
+        query = ("?" + "&".join(params)) if params else ""
+        endpoint = "/api/native-stage" + query
         connection.request("GET", url.path.rstrip("/") + endpoint, headers={"X-Key": keys[0]})
         r = connection.getresponse()
         if r.status != 200:
@@ -198,23 +204,34 @@ def main(link):
         if link == "--check":
             target = "packed" if linux else "dense"
         else:
-            recipe, digest = resolve(link, backend)
+            stage_role = os.getenv("YGARATY_STAGE_ROLE", "llm").strip().lower() or "llm"
+            recipe, digest = resolve(link, backend, role=stage_role)
             target = recipe["target"]
-            if recipe["version"] != 1 or target not in {"dense", "packed", "tape"}:
+            if recipe["version"] != 1 or target not in {"dense", "packed", "tape", "vision"}:
                 raise ValueError("Unsupported native stage recipe")
-            if linux and (target not in ("packed", "tape") or (target == "tape" and backend != "vulkan")):
+            if linux and (target not in ("packed", "tape", "vision") or (target in ("tape", "vision") and backend != "vulkan")):
                 raise ValueError("Linux standalone C supports packed 9B/S5 stages and Vulkan Tape stages; use --runtime deno-native for dense stages")
             if digest == last:
                 raise ValueError("Stage reservation declined")
             last = digest
-        directory = cache / source_key(target, sdk) / (f"{backend}-{target}" if linux else target)
-        script = "build_metal.sh" if target == "dense" else "build_packed_metal.sh"
+        build_target = "tape" if target == "vision" else target
+        directory = cache / source_key(build_target, sdk) / (f"{backend}-{build_target}" if linux else build_target)
+        script = "build_metal.sh" if build_target == "dense" else "build_packed_metal.sh"
         build = [ROOT/"agent"/"build.sh", sdk] if linux else [ROOT/"agent"/script]
         if backend == "vulkan":
             build = [ROOT/"agent"/"build_vulkan.sh"]
         exe = cached(directory, "ygaraty-agent", lambda out: subprocess.run(["sh", *build, out], check=True))
         if link == "--check":
             return subprocess.call([exe, "--check"])
+        if target == "vision":
+            image = cached(directory / digest, "stage-vision.json",
+                           lambda out: out.write_text(json.dumps(recipe["image"])))
+            cmd = [exe, "--image", str(image), link]
+            print(f"Resolved vision {backend} stage ({Path(recipe.get('mmproj', '')).name})", flush=True)
+            code = subprocess.call(cmd, env=dict(os.environ, YGARATY_AUTO_RESOLVE="1"))
+            if code != 75:
+                return code
+            continue
         tensor_prefill = target == "tape" and supports_tensor_prefill(recipe, backend)
         local_gguf = os.getenv("YGARATY_GGUF") if target == "tape" else None
         draft_gguf = os.getenv("YGARATY_DRAFT_GGUF") if target == "tape" else None

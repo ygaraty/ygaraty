@@ -333,12 +333,17 @@ def create_app(
 
     @app.get("/api/native-stage")
     def native_stage(request: Request):
-        from ..native.resolution import stage_recipe
+        from ..native.resolution import stage_recipe, vision_stage_recipe
 
         if not access.is_contributor(request.headers.get("x-key", "")):
             raise HTTPException(401, "Contributor credential required")
+        backend = request.query_params.get("backend", "metal")
+        role = request.query_params.get("role", "llm")
         try:
-            recipe = stage_recipe(app.state.session.engine, request.query_params.get("backend", "metal"))
+            if role == "vision":
+                recipe = vision_stage_recipe(app.state.session.engine, backend)
+            else:
+                recipe = stage_recipe(app.state.session.engine, backend)
         except ValueError as error:
             app.state.session.engine.last_refusal = str(error)
             raise HTTPException(409, str(error)) from None

@@ -691,3 +691,271 @@ def plan_vision_placement(
         "cpu",
         "fallback to coordinator CPU vision encoder (Stage 0 tight or non-native)",
     )
+
+
+STAGE_ROLES = ("vision", "audio", "drafter", "llm")
+
+
+@dataclass(frozen=True)
+class StageEdge:
+    """Typed data-flow edge between two nodes in a heterogeneous ExecutionDAG."""
+
+    src: str
+    dst: str
+    tensor_kind: str  # "vision_embeddings" | "audio_embeddings" | "draft_tokens" | "activations"
+    payload_bytes: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "src": self.src,
+            "dst": self.dst,
+            "tensorKind": self.tensor_kind,
+            "payloadBytes": int(self.payload_bytes),
+        }
+
+
+@dataclass(frozen=True)
+class StageNode:
+    """One executable stage assigned to a worker (or coordinator) in an ExecutionDAG."""
+
+    node_id: str
+    role: str  # "vision" | "audio" | "drafter" | "llm"
+    worker_index: int | None
+    worker_name: str
+    backend: str
+    layers: tuple[int, int] | None = None
+    estimated_gpu_bytes: int = 0
+    inputs: tuple[str, ...] = ()
+    outputs: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "nodeId": self.node_id,
+            "role": self.role,
+            "workerIndex": self.worker_index,
+            "workerName": self.worker_name,
+            "backend": self.backend,
+            "layers": list(self.layers) if self.layers is not None else None,
+            "estimatedGpuBytes": int(self.estimated_gpu_bytes),
+            "inputs": list(self.inputs),
+            "outputs": list(self.outputs),
+        }
+
+
+@dataclass(frozen=True)
+class ExecutionDAG:
+    """Heterogeneous multi-role execution graph spanning vision, audio, drafter, and LLM stages."""
+
+    model_name: str
+    nodes: tuple[StageNode, ...]
+    edges: tuple[StageEdge, ...]
+    llm_plan: DistributedPlan
+    vision_plan: VisionPlacementPlan | None = None
+    notes: tuple[str, ...] = ()
+
+    def node_map(self) -> dict[str, StageNode]:
+        return {n.node_id: n for n in self.nodes}
+
+    def topological_order(self) -> list[StageNode]:
+        """Return a deterministic topological ordering of all nodes; raises ValueError on cycle."""
+        by_id = self.node_map()
+        indeg: dict[str, int] = {n.node_id: 0 for n in self.nodes}
+        adj: dict[str, list[str]] = {n.node_id: [] for n in self.nodes}
+        for e in self.edges:
+            if e.src not in by_id or e.dst not in by_id:
+                raise ValueError(f"DAG edge references unknown node: {e.src!r} -> {e.dst!r}")
+            adj[e.src].append(e.dst)
+            indeg[e.dst] += 1
+        order: list[StageNode] = []
+        ready = [n.node_id for n in self.nodes if indeg[n.node_id] == 0]
+        while ready:
+            nid = ready.pop(0)
+            order.append(by_id[nid])
+            for nxt in adj[nid]:
+                indeg[nxt] -= 1
+                if indeg[nxt] == 0:
+                    ready.append(nxt)
+        if len(order) != len(self.nodes):
+            raise ValueError("ExecutionDAG contains a cycle")
+        return order
+
+    def parallel_waves(self) -> list[list[StageNode]]:
+        """Group independent nodes into concurrent execution waves (e.g. vision + audio before llm-0)."""
+        by_id = self.node_map()
+        indeg: dict[str, int] = {n.node_id: 0 for n in self.nodes}
+        adj: dict[str, list[str]] = {n.node_id: [] for n in self.nodes}
+        for e in self.edges:
+            adj[e.src].append(e.dst)
+            indeg[e.dst] += 1
+        waves: list[list[StageNode]] = []
+        frontier = [n.node_id for n in self.nodes if indeg[n.node_id] == 0]
+        visited = 0
+        while frontier:
+            waves.append([by_id[nid] for nid in frontier])
+            visited += len(frontier)
+            next_frontier: list[str] = []
+            for nid in frontier:
+                for nxt in adj[nid]:
+                    indeg[nxt] -= 1
+                    if indeg[nxt] == 0:
+                        next_frontier.append(nxt)
+            frontier = next_frontier
+        if visited != len(self.nodes):
+            raise ValueError("ExecutionDAG contains a cycle")
+        return waves
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "model": self.model_name,
+            "nodes": [n.to_dict() for n in self.nodes],
+            "edges": [e.to_dict() for e in self.edges],
+            "waves": [[n.node_id for n in w] for w in self.parallel_waves()],
+            "llmPlan": self.llm_plan.to_dict(),
+            "visionPlan": self.vision_plan.to_dict() if self.vision_plan else None,
+            "notes": list(self.notes),
+        }
+
+
+def plan_execution_dag(
+    profile: ModelProfile,
+    workers: Sequence[WorkerProfile],
+    *,
+    requested_slots: int = 1,
+    vision_bytes: int = 0,
+    vision_preference: str = "auto",
+    audio_bytes: int = 0,
+    drafter_bytes: int = 0,
+    spare_workers: Sequence[WorkerProfile] = (),
+) -> ExecutionDAG:
+    """Plan a heterogeneous multi-role ExecutionDAG across LLM, vision, audio, and drafter nodes."""
+    llm_plan = plan_distributed_stages(profile, workers, requested_slots=requested_slots)
+    nodes: list[StageNode] = []
+    edges: list[StageEdge] = []
+    notes: list[str] = list(getattr(llm_plan, "notes", ()))
+
+    stage0_used = llm_plan.stages[0].estimated_gpu_bytes if llm_plan.stages else 0
+    vision_plan: VisionPlacementPlan | None = None
+    stage0_inputs: list[str] = []
+
+    if vision_bytes > 0:
+        vision_plan = plan_vision_placement(
+            vision_bytes,
+            workers,
+            preference=vision_preference,
+            stage0_used_bytes=stage0_used,
+            spare_workers=spare_workers,
+        )
+        if vision_plan.placement == "worker" and vision_plan.worker_index is not None:
+            pool = list(spare_workers) if spare_workers else list(workers)
+            vw = pool[vision_plan.worker_index]
+            v_worker_idx = (len(workers) + vision_plan.worker_index) if spare_workers else vision_plan.worker_index
+            v_name = vw.name or f"vision-{vision_plan.worker_index}"
+        elif vision_plan.placement == "stage0":
+            v_worker_idx = 0
+            v_name = workers[0].name or "stage0"
+        else:
+            v_worker_idx = None
+            v_name = "coordinator"
+        nodes.append(
+            StageNode(
+                node_id="vision-0",
+                role="vision",
+                worker_index=v_worker_idx,
+                worker_name=v_name,
+                backend=vision_plan.backend,
+                estimated_gpu_bytes=vision_bytes if vision_plan.backend != "cpu" else 0,
+                inputs=("vision_patches",),
+                outputs=("llm-0",),
+            )
+        )
+        edges.append(StageEdge("vision-0", "llm-0", "vision_embeddings", profile.hidden * 4))
+        stage0_inputs.append("vision-0")
+        notes.append(f"vision-0: {vision_plan.reason}")
+
+    if audio_bytes > 0:
+        # Place audio encoder on a spare native worker if available, else co-locate or coordinator.
+        a_worker_idx: int | None = None
+        a_name = "coordinator"
+        a_backend = "cpu"
+        for idx, sw in enumerate(spare_workers):
+            if sw.backend in ("metal", "vulkan") and sw.memory_budget_bytes >= audio_bytes + 256 * MIB:
+                a_worker_idx = len(workers) + idx
+                a_name = sw.name or f"spare-{idx}"
+                a_backend = sw.backend
+                break
+        nodes.append(
+            StageNode(
+                node_id="audio-0",
+                role="audio",
+                worker_index=a_worker_idx,
+                worker_name=a_name,
+                backend=a_backend,
+                estimated_gpu_bytes=audio_bytes if a_backend != "cpu" else 0,
+                inputs=("audio_frames",),
+                outputs=("llm-0",),
+            )
+        )
+        edges.append(StageEdge("audio-0", "llm-0", "audio_embeddings", profile.hidden * 4))
+        stage0_inputs.append("audio-0")
+        notes.append(f"audio-0: placed on {a_name} ({a_backend})")
+
+    if drafter_bytes > 0:
+        # Prefer a spare native worker (e.g. M1 drafting for M5/680M), else co-locate on Stage 0.
+        d_worker_idx: int | None = 0 if workers else None
+        d_name = (workers[0].name or "stage0") if workers else "coordinator"
+        d_backend = workers[0].backend if workers else "cpu"
+        for idx, sw in enumerate(spare_workers):
+            if sw.backend in ("metal", "vulkan") and sw.memory_budget_bytes >= drafter_bytes + 256 * MIB:
+                d_worker_idx = len(workers) + idx
+                d_name = sw.name or f"drafter-{idx}"
+                d_backend = sw.backend
+                break
+        nodes.append(
+            StageNode(
+                node_id="drafter-0",
+                role="drafter",
+                worker_index=d_worker_idx,
+                worker_name=d_name,
+                backend=d_backend,
+                estimated_gpu_bytes=drafter_bytes if d_backend != "cpu" else 0,
+                inputs=("tokens",),
+                outputs=("llm-0",),
+            )
+        )
+        edges.append(StageEdge("drafter-0", "llm-0", "draft_tokens", 32))
+        stage0_inputs.append("drafter-0")
+        notes.append(f"drafter-0: placed on {d_name} ({d_backend})")
+
+    n_llm = len(llm_plan.stages)
+    for i, st in enumerate(llm_plan.stages):
+        nid = f"llm-{i}"
+        ins = tuple(stage0_inputs) if i == 0 else (f"llm-{i - 1}",)
+        outs = (f"llm-{i + 1}",) if i + 1 < n_llm else ("logits",)
+        nodes.append(
+            StageNode(
+                node_id=nid,
+                role="llm",
+                worker_index=st.worker_index,
+                worker_name=st.worker_name or f"worker-{st.worker_index}",
+                backend=workers[st.worker_index].backend if st.worker_index < len(workers) else "metal",
+                layers=(st.first, st.last),
+                estimated_gpu_bytes=st.estimated_gpu_bytes,
+                inputs=ins,
+                outputs=outs,
+            )
+        )
+        if i > 0:
+            hc = 4 if profile.family == "qwen4" else 1
+            edges.append(StageEdge(f"llm-{i - 1}", nid, "activations", profile.hidden * hc * 4))
+
+    dag = ExecutionDAG(
+        model_name=profile.family,
+        nodes=tuple(nodes),
+        edges=tuple(edges),
+        llm_plan=llm_plan,
+        vision_plan=vision_plan,
+        notes=tuple(notes),
+    )
+    # Validate acyclicity immediately
+    dag.topological_order()
+    return dag
