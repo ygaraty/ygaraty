@@ -115,6 +115,45 @@ class BundleTests(unittest.TestCase):
                 self.output
             )
 
+    def workspace_bundle(self, name, generate):
+        workspace = self.root / "runs" / "demo" / name
+        with self.preparation():
+            BundleBuilder(
+                self.checkpoint, share_pieces=True, max_output_tokens=generate
+            ).prepare(workspace / "model")
+        (workspace / "bootstrap.json").write_text("{}")
+        return next((workspace / "model/pieces").iterdir())
+
+    def test_workspaces_share_only_verified_pieces(self):
+        first = self.workspace_bundle("default", 32)
+        second = self.workspace_bundle("long", 64)
+        self.assertTrue(first.samefile(second))
+        for filename in ("bundle.json", "tokenizer.json"):
+            self.assertFalse((first.parents[1] / filename).samefile(second.parents[1] / filename))
+        first.unlink()
+        validate_bundle(second.parents[1] / "bundle.json")
+
+    def test_corrupt_or_unlinkable_piece_falls_back_to_copy(self):
+        first = self.workspace_bundle("default", 32)
+        first.unlink()
+        first.write_bytes(b"X" * 16)
+        second = self.workspace_bundle("long", 64)
+        self.assertFalse(first.samefile(second))
+        self.assertEqual(first.read_bytes(), b"X" * 16)
+        import os
+
+        link = os.link
+
+        def unsupported(source, target, **kwargs):
+            if source.suffix == ".bin":
+                raise OSError("no hard links")
+            return link(source, target, **kwargs)
+
+        with patch.object(os, "link", unsupported):
+            third = self.workspace_bundle("other", 128)
+        self.assertFalse(second.samefile(third))
+        self.assertEqual(second.read_bytes(), third.read_bytes())
+
     def test_worker_bundle_keeps_only_metadata_on_coordinator(self):
         with self.preparation():
             result = BundleBuilder(self.checkpoint, context_tokens=1024).prepare(
