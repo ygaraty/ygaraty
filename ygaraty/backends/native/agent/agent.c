@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include "../qwen4_sampler.h"
@@ -31,7 +32,7 @@ static J *image;
 static char origin[2048], worker[128];
 static CURL *http, *forward_http;
 static struct curl_slist *headers;
-static uint64_t allocated, downloaded, budget;
+static uint64_t allocated, downloaded, cached_bytes, budget;
 static uint32_t position, sequence, epoch;
 static time_t beat;
 static int local_feedback, batch_feedback_copy;
@@ -1448,9 +1449,9 @@ static void run_agent(const char *file, const char *link) {
     char status[256];
     snprintf(
         status, sizeof(status),
-        "{\"loadMs\":%.0f,\"allocated\":%llu,\"peak\":%llu,\"downloadedBytes\":%llu,\"cachedBytes\":0}",
+        "{\"loadMs\":%.0f,\"allocated\":%llu,\"peak\":%llu,\"downloadedBytes\":%llu,\"cachedBytes\":%llu}",
         (time(NULL) - start) * 1000, (unsigned long long)allocated, (unsigned long long)allocated,
-        (unsigned long long)downloaded);
+        (unsigned long long)downloaded, (unsigned long long)cached_bytes);
     json_object_put(post("ready", status));
     printf("Inference backend: standalone C %s on %s, layers [%u,%u), route=%s, feedback=%s%s\n",
            backend_name, adapter_name, first_layer, last_layer,
