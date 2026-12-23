@@ -373,18 +373,24 @@ parallelism compiler have been upgraded for Transformer-scale training:
 - **Compile-once plan caching & binary `YGT1` transport:** `ConvNetRecipe`
   caches compiled task templates per batch size and serves each template once
   via `GET /api/workers/{worker}/plan/{plan_id}`. Contributors negotiate binary
-  `YGT1` (`application/vnd.ygaraty.tensor`, supporting `f64le` and upload-only
-  `f32le` pseudo-gradients) on `/assignment` and `/result`, cutting coordinator
-  prep time by **85.4×** and wire bytes by **3.2–5.3×** while staying backwards
-  compatible with JSON clients. Measure with
+  `YGT1` (`application/vnd.ygaraty.tensor`, supporting `f64le`, `f32le`, and
+  `f16le` plus `encode_chunked` / `decode_chunked` for >64 MiB models) on
+  `/assignment` and `/result`, cutting coordinator prep time by **85.4×** and
+  wire bytes by **3.2–5.3×** while staying backwards compatible with JSON
+  clients. Measure with
   `PYTHONPATH=. python tools/benchmark_diloco_transport.py`.
 - **Native Metal & Vulkan single-command-buffer execution:**
   `ygaraty/backends/native/metal_training.{metal,m,py}` and
-  `vulkan_training.{comp,c}` execute an entire $H$-step local round in **one**
-  Metal/Vulkan command buffer (with FP16-compute / FP32-accum `MPSMatrixMultiplication`
-  on Apple Silicon and 64×64×16 register-tiled FP32/FP16 GEMMs on Vulkan RADV).
-  See [native-training.md](native-training.md#native-metal-and-vulkan-training)
-  for Apple M1 Metal and AMD Radeon 680M Vulkan benchmarks.
+  `vulkan_training.{comp,c}` execute compiled GPU schedules with FP16-compute /
+  FP32-accum GEMMs, coalesced zero-score-VRAM causal MHA (`T <= 2048`), and
+  threadgroup-parallel `row_fast_f32` reductions. On a 3-GPU local LAN (Apple
+  M1 + Apple M5 + AMD Radeon 680M), live `f16le` 30M DiLoCo reaches
+  **1.226 TFLOP/s** (`7.8%` sync overhead) and 3-stage Alpa-balanced 1F1B
+  trains **318.8M** parameters in `< 2.1 GB` per GPU. See
+  [native-training.md](native-training.md#native-metal-and-vulkan-training).
+- **First-class CLI (`ygaraty train`):** Launch native training directly via
+  `ygaraty train contribute`, `ygaraty train diloco`, `ygaraty train pipeline`,
+  and `ygaraty train plan`.
 - **Collectives, Megatron TP, ZeRO-1, and 1F1B:** `Tape`/`ShapeTape` now expose
   first-class `all_reduce`, `copy_to_parallel_region`, `reduce_scatter`,
   `all_gather`, `p2p_send`, and `p2p_recv` primitives with reverse-mode autodiff.
@@ -401,5 +407,5 @@ parallelism compiler have been upgraded for Transformer-scale training:
 See [research/training-second-season-local.md](https://github.com/ygaraty/ygaraty/blob/main/research/training-second-season-local.md)
 for the complete local 3-GPU (Apple M1 + Apple M5 + AMD Radeon 680M) benchmark
 report covering ConvNet Test A/B, 3,072-token Transformer updates (Tiny / 30M /
-97.6M), live 3-GPU LAN DiLoCo, and live 3-stage Metal → Vulkan → Metal 1F1B
-pipeline runs (97.6M and 161.3M).
+97.6M), live 3-GPU LAN DiLoCo (`f32le` & `f16le`), and live 3-stage Metal →
+Vulkan → Metal 1F1B pipeline runs (97.6M, 161.3M, and 318.8M).

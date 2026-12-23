@@ -322,20 +322,38 @@ tokens for Tiny; `902k` / `100k` for 30M):
 | Tiny (3.15M) | 1× Apple M1 (Metal) | 36.65 s | 245,760 | 6,706 | 126.8 | 0.5% | `8.3247 → 4.1852` |
 | **Tiny (3.15M)** | **3-GPU LAN** (M1 `H=20` + AMD `H=42` + M5 `H=46`) | **39.83 s** | **1,327,104** | **33,323** (**4.97×**) | **629.9** | **13.6%** | **`8.3247 → 3.7944`** |
 | 30M (27.3M) | 1× Apple M1 (Metal) | 33.50 s | 61,440 | 1,834 | 300.2 | 5.3% | `9.7737 → 5.8864` |
-| **30M (27.3M)** | **3-GPU LAN** (M1 `H=8` + AMD `H=12` + M5 `H=20`) | **106.09 s** | **368,640** | **3,475** (**1.89×**) | **568.7** (**11.1×** vs DO `061`) | 63.4% | **`9.7737 → 5.3038`** |
+| **30M (27.3M)** | **3-GPU LAN `f32le`** (M1 `H=8` + AMD `H=12` + M5 `H=20`) | 106.09 s | 368,640 | 3,475 (1.89×) | 568.7 (11.1× vs DO `061`) | 63.4% | `9.7737 → 5.3038` |
+| **30M (27.3M)** | **3-GPU LAN `f16le`** (M1 `H=16` + AMD `H=24` + M5 `H=40`) | **65.60 s** | **491,520** | **7,493** (**4.09×**) | **1,226.3** (**23.9×** vs DO `061`) | **7.8%** | **`9.7958 → 5.1113`** |
 
 ### Live 3-stage heterogeneous 1F1B Pipeline Transformer (Metal → Vulkan → Metal)
 
-`tools/run_lan_1f1b_transformer.py` splits a Causal Transformer by layers across
-**Apple M5 (Metal, Stage 0) → AMD Radeon 680M (Vulkan, Stage 1) → Apple M1
-(Metal, Stage 2)** over TCP `YGT1` `P2PChannel` links with activation
-checkpointing (`0.00e+00` loss diff vs. single-GPU reference on loopback,
-`peak_inflight_microbatches = [3, 2, 1]`):
+**1F1B (One Forward, One Backward)** splits a model's layers across $S$ GPUs and
+splits each global batch into $M$ microbatches. After filling the pipeline during
+warmup, each stage alternates **1 forward (`F`)** and **1 backward (`B`)**,
+immediately freeing activations as each backward completes:
+
+```text
+Stage 0 (M5,  L0..11): F0 F1 F2 | F3 B0 F4 B1 F5 B2 | B3 B4 B5
+Stage 1 (AMD, L12..18):   F0 F1 | F2 B0 F3 B1 F4 B2 | F5 B3 B4 B5
+Stage 2 (M1,  L19..23):      F0 | B0 F1 B1 F2 B2 F3 | B3 F4 B4 F5 B5
+```
+
+Unlike naive GPipe (which buffers all $M$ microbatches before starting backward),
+1F1B caps in-flight activations per GPU at `num_stages` (`[3, 2, 1]` on 3 GPUs).
+Combined with activation checkpointing (storing only `h_in`), a **318.8M**
+model trains in `< 2.1 GB` per GPU with **`0.00e+00`** loss diff vs. single-GPU
+reference on loopback:
 
 | Model (layers) | Stage split (M5 → AMD → M1) | Arena/GPU | Wall time | Live tok/s | Useful GFLOP/s | Loss trajectory |
 |---|---|---:|---:|---:|---:|---|
-| **97.6M** (12L×768) | 4 + 4 + 4 layers | **494 / 398 / 518 MB** *(7.1×–9.2× less)* | 24.1–25.2 s (6 steps) | 733–765 | ~448 | `9.61 → 1.56` |
-| **161.3M** (21L×768) | 7 + 7 + 7 layers | **864 / 768 / 896 MB** | 31.4–32.8 s (5 steps) | 469–489 | ~474 | `9.61 → 3.28` |
+| **97.6M** (`12L×768`, `f32le`) | `4 + 4 + 4` (equal) | **494 / 398 / 518 MB** *(7.1×–9.2× less)* | 24.1–25.2 s (6 steps) | 733–765 | ~448 | `9.61 → 1.56` |
+| **161.3M** (`21L×768`, `f32le`) | `7 + 7 + 7` (equal) | 864 / 768 / 896 MB | 31.4–32.8 s (5 steps) | 469–489 | ~474 | `9.61 → 3.28` |
+| **161.3M** (`21L×768`, `f16le`) | **`11 + 6 + 4`** *(Alpa-balanced)* | **1,284 / 663 / 581 MB** | **23.0–24.0 s** (**1.37×** faster) | **641–669** | **~647** | **`9.61 → 3.28`** |
+| **318.8M** (`24L×1024`, `f16le`) | **`12 + 7 + 5`** *(Alpa-balanced)* | **2,039 / 1,130 / 962 MB** | **22.2–23.6 s** (4 steps) | **261–277** | **~530** | **`9.55 → 4.02`** |
+
+`row_fast_f32` causal MHA supports sequence lengths up to `T <= 2048` on both
+Metal and Vulkan with zero materialized score VRAM (`T=1024, Dh=64` parity:
+`fwd_err = 5.17e-8`, `bwd_err = 1.57e-6`).
 
 See [research/training-second-season-local.md](https://github.com/ygaraty/ygaraty/blob/main/research/training-second-season-local.md)
 for the full consolidated Season 2 benchmark tables, nanochat KPI comparison,
