@@ -310,6 +310,112 @@ class Tape:
             "add_many", list(values), self.shapes[values[0]], name=name
         )
 
+    def all_reduce(
+        self, a, *, group="tp", world_size=2, op="sum", name=None
+    ):
+        """Collective AllReduce (Megatron g: sum forward, identity backward)."""
+        if type(world_size) is not int or world_size < 1:
+            raise ValueError("world_size must be a positive integer")
+        if op not in ("sum", "mean"):
+            raise ValueError("all_reduce op must be 'sum' or 'mean'")
+        return self._op(
+            "all_reduce",
+            [a],
+            self.shapes[a],
+            {"group": str(group), "world_size": world_size, "op": op},
+            name,
+        )
+
+    def copy_to_parallel_region(
+        self, a, *, group="tp", world_size=2, name=None
+    ):
+        """Megatron f: identity forward, AllReduce(sum) backward."""
+        if type(world_size) is not int or world_size < 1:
+            raise ValueError("world_size must be a positive integer")
+        return self._op(
+            "copy_to_parallel_region",
+            [a],
+            self.shapes[a],
+            {"group": str(group), "world_size": world_size},
+            name,
+        )
+
+    def reduce_scatter(
+        self, a, *, group="dp", world_size=2, axis=0, op="sum", name=None
+    ):
+        """Collective ReduceScatter along axis 0 or 1; backward is AllGather."""
+        if type(world_size) is not int or world_size < 1:
+            raise ValueError("world_size must be a positive integer")
+        if axis not in (0, 1) or op not in ("sum", "mean"):
+            raise ValueError("Invalid axis or op for reduce_scatter")
+        rows, cols = self.shapes[a]
+        dim = rows if axis == 0 else cols
+        if dim % world_size != 0:
+            raise ValueError("Dimension must be divisible by world_size")
+        out_shape = (
+            (rows // world_size, cols)
+            if axis == 0
+            else (rows, cols // world_size)
+        )
+        return self._op(
+            "reduce_scatter",
+            [a],
+            out_shape,
+            {
+                "group": str(group),
+                "world_size": world_size,
+                "axis": axis,
+                "op": op,
+            },
+            name,
+        )
+
+    def all_gather(self, a, *, group="dp", world_size=2, axis=0, name=None):
+        """Collective AllGather along axis 0 or 1; backward is ReduceScatter."""
+        if type(world_size) is not int or world_size < 1:
+            raise ValueError("world_size must be a positive integer")
+        if axis not in (0, 1):
+            raise ValueError("Invalid axis for all_gather")
+        rows, cols = self.shapes[a]
+        out_shape = (
+            (rows * world_size, cols)
+            if axis == 0
+            else (rows, cols * world_size)
+        )
+        return self._op(
+            "all_gather",
+            [a],
+            out_shape,
+            {"group": str(group), "world_size": world_size, "axis": axis},
+            name,
+        )
+
+    def p2p_send(self, a, *, peer, tag=0, name=None):
+        """Point-to-point send to pipeline peer; backward receives grad from peer."""
+        return self._op(
+            "p2p_send",
+            [a],
+            self.shapes[a],
+            {"peer": peer, "tag": int(tag)},
+            name,
+        )
+
+    def p2p_recv(self, shape, *, peer, tag=0, name=None):
+        """Point-to-point receive from pipeline peer; backward sends grad to peer."""
+        if (
+            not isinstance(shape, (tuple, list))
+            or len(shape) != 2
+            or min(shape) < 1
+        ):
+            raise ValueError("p2p_recv requires a positive rank-two shape")
+        return self._op(
+            "p2p_recv",
+            [],
+            (int(shape[0]), int(shape[1])),
+            {"peer": peer, "tag": int(tag)},
+            name,
+        )
+
     def transformer_layer(
         self,
         x,
@@ -950,6 +1056,57 @@ class Tape:
                 )
             elif node.op == "scale":
                 acc(a, self.scale(g, node.attrs["factor"]))
+            elif node.op == "all_reduce":
+                if node.attrs.get("op") == "mean":
+                    acc(a, self.scale(g, 1.0 / node.attrs["world_size"]))
+                else:
+                    acc(a, g)
+            elif node.op == "copy_to_parallel_region":
+                acc(
+                    a,
+                    self.all_reduce(
+                        g,
+                        group=node.attrs["group"],
+                        world_size=node.attrs["world_size"],
+                        op="sum",
+                    ),
+                )
+            elif node.op == "reduce_scatter":
+                gathered = self.all_gather(
+                    g,
+                    group=node.attrs["group"],
+                    world_size=node.attrs["world_size"],
+                    axis=node.attrs["axis"],
+                )
+                if node.attrs.get("op") == "mean":
+                    gathered = self.scale(
+                        gathered, 1.0 / node.attrs["world_size"]
+                    )
+                acc(a, gathered)
+            elif node.op == "all_gather":
+                acc(
+                    a,
+                    self.reduce_scatter(
+                        g,
+                        group=node.attrs["group"],
+                        world_size=node.attrs["world_size"],
+                        axis=node.attrs["axis"],
+                        op="sum",
+                    ),
+                )
+            elif node.op == "p2p_send":
+                acc(
+                    a,
+                    self.p2p_recv(
+                        self.shapes[a],
+                        peer=node.attrs["peer"],
+                        tag=node.attrs["tag"],
+                    ),
+                )
+            elif node.op == "p2p_recv":
+                self.p2p_send(
+                    g, peer=node.attrs["peer"], tag=node.attrs["tag"]
+                )
             elif node.op == "slice_columns":
                 acc(
                     a,

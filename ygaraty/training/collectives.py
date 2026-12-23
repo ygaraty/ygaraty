@@ -7,10 +7,16 @@ verified against single-device training and plugged into distributed runners.
 
 from __future__ import annotations
 
+import socket
+import struct
+import threading
+import time
 from dataclasses import dataclass, field
 from typing import Callable
 
 import numpy as np
+
+from ygaraty.training import tensor_transport
 
 
 @dataclass
@@ -412,3 +418,217 @@ def run_1f1b_step(
         p2p_bytes=fabric.stats.bytes_transferred,
         p2p_calls=fabric.stats.p2p_calls,
     )
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray(n)
+    view = memoryview(buf)
+    got = 0
+    while got < n:
+        chunk = sock.recv_into(view[got:], n - got)
+        if chunk == 0:
+            raise ConnectionError("Peer closed TCP collective socket")
+        got += chunk
+    return bytes(buf)
+
+
+class P2PChannel:
+    """Persistent TCP point-to-point channel carrying binary YGT1 tensor frames."""
+
+    def __init__(self, sock: socket.socket):
+        self.sock = sock
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.bytes_sent = 0
+        self.bytes_recv = 0
+        self.comm_seconds = 0.0
+
+    @classmethod
+    def listen_accept(cls, host: str, port: int, *, timeout: float = 30.0) -> P2PChannel:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.settimeout(timeout)
+        srv.bind((host, port))
+        srv.listen(1)
+        try:
+            conn, _ = srv.accept()
+            conn.settimeout(timeout)
+            return cls(conn)
+        finally:
+            srv.close()
+
+    @classmethod
+    def connect(cls, host: str, port: int, *, timeout: float = 30.0, retries: int = 40) -> P2PChannel:
+        deadline = time.monotonic() + timeout
+        last_err: Exception | None = None
+        for _ in range(retries):
+            try:
+                sock = socket.create_connection((host, port), timeout=min(5.0, timeout))
+                sock.settimeout(timeout)
+                return cls(sock)
+            except OSError as exc:
+                last_err = exc
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.1)
+        raise ConnectionError(f"Failed to connect to {host}:{port}: {last_err}")
+
+    def send(self, tensor: np.ndarray, *, tag: int = 0, dtype: str = "f64le") -> None:
+        t0 = time.perf_counter()
+        arr = np.asarray(tensor, dtype=np.float64)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        frame = tensor_transport.encode(
+            {"tag": int(tag), "orig_shape": list(tensor.shape)},
+            {"t": arr},
+            dtypes={"t": dtype},
+        )
+        self.sock.sendall(struct.pack("<I", len(frame)) + frame)
+        self.bytes_sent += 4 + len(frame)
+        self.comm_seconds += time.perf_counter() - t0
+
+    def recv(self, *, expected_tag: int | None = None) -> np.ndarray:
+        t0 = time.perf_counter()
+        length = struct.unpack("<I", _recv_exact(self.sock, 4))[0]
+        frame = _recv_exact(self.sock, length)
+        meta, tensors = tensor_transport.decode(frame)
+        if expected_tag is not None and meta.get("tag") != int(expected_tag):
+            raise ValueError(f"Expected tag {expected_tag}, got {meta.get('tag')}")
+        self.bytes_recv += 4 + length
+        self.comm_seconds += time.perf_counter() - t0
+        arr = tensors["t"]
+        orig_shape = meta.get("orig_shape")
+        return arr.reshape(orig_shape) if orig_shape else arr
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class NetworkCollectiveGroup:
+    """Real multi-process / LAN ring collectives over persistent TCP YGT1 sockets."""
+
+    def __init__(
+        self,
+        rank: int,
+        world_size: int,
+        left: P2PChannel | None,
+        right: P2PChannel | None,
+        *,
+        dtype: str = "f64le",
+    ):
+        self.rank = rank
+        self.world_size = world_size
+        self.left = left
+        self.right = right
+        self.dtype = dtype
+        self.stats = CollectiveStats()
+
+    @classmethod
+    def create_ring(
+        cls,
+        rank: int,
+        peers: list[tuple[str, int]],
+        *,
+        bind_host: str = "0.0.0.0",
+        dtype: str = "f64le",
+        timeout: float = 30.0,
+    ) -> NetworkCollectiveGroup:
+        """Connect rank into a bidirectional ring: left=(r-1)%P, right=(r+1)%P."""
+        world = len(peers)
+        if world == 1:
+            return cls(0, 1, None, None, dtype=dtype)
+        my_port = peers[rank][1]
+        right_host, right_port = peers[(rank + 1) % world]
+        left_holder: list[P2PChannel] = []
+        err_holder: list[Exception] = []
+
+        def accept_left():
+            try:
+                left_holder.append(
+                    P2PChannel.listen_accept(bind_host, my_port, timeout=timeout)
+                )
+            except Exception as exc:
+                err_holder.append(exc)
+
+        t = threading.Thread(target=accept_left, daemon=True)
+        t.start()
+        right = P2PChannel.connect(right_host, right_port, timeout=timeout)
+        t.join(timeout)
+        if err_holder:
+            right.close()
+            raise err_holder[0]
+        if not left_holder:
+            right.close()
+            raise TimeoutError("Timed out accepting left ring peer")
+        return cls(rank, world, left_holder[0], right, dtype=dtype)
+
+    def _ring_exchange(self, send_arr: np.ndarray, tag: int) -> np.ndarray:
+        """Simultaneously send to right neighbor and receive from left neighbor."""
+        recv_holder: list[np.ndarray] = []
+        err_holder: list[Exception] = []
+
+        def do_send():
+            try:
+                self.right.send(send_arr, tag=tag, dtype=self.dtype)
+            except Exception as exc:
+                err_holder.append(exc)
+
+        t = threading.Thread(target=do_send, daemon=True)
+        t.start()
+        recv_arr = self.left.recv(expected_tag=tag)
+        t.join()
+        if err_holder:
+            raise err_holder[0]
+        return recv_arr
+
+    def reduce_scatter(self, tensor: np.ndarray, *, op: str = "sum") -> np.ndarray:
+        flat = np.asarray(tensor, dtype=np.float64).ravel()
+        if self.world_size == 1:
+            return flat.copy()
+        chunks = [c.copy() for c in np.array_split(flat, self.world_size)]
+        for step in range(self.world_size - 1):
+            send_idx = (self.rank - step) % self.world_size
+            recv_idx = (self.rank - step - 1) % self.world_size
+            incoming = self._ring_exchange(chunks[send_idx], tag=1000 + step)
+            chunks[recv_idx] = chunks[recv_idx] + incoming.ravel()
+        out = chunks[(self.rank + 1) % self.world_size]
+        if op == "mean":
+            out = out / self.world_size
+        self.stats.reduce_scatter_calls += 1
+        self.stats.bytes_transferred = self.right.bytes_sent + self.left.bytes_recv
+        return out
+
+    def all_gather(self, shard: np.ndarray, full_shape: tuple[int, ...]) -> np.ndarray:
+        if self.world_size == 1:
+            return np.asarray(shard, dtype=np.float64).reshape(full_shape).copy()
+        total = int(np.prod(full_shape))
+        # Match np.array_split sizes for every rank
+        dummy_splits = np.array_split(np.empty(total), self.world_size)
+        chunks = [np.empty(len(s), dtype=np.float64) for s in dummy_splits]
+        my_idx = (self.rank + 1) % self.world_size
+        chunks[my_idx] = np.asarray(shard, dtype=np.float64).ravel().copy()
+        for step in range(self.world_size - 1):
+            send_idx = (my_idx - step) % self.world_size
+            recv_idx = (my_idx - step - 1) % self.world_size
+            incoming = self._ring_exchange(chunks[send_idx], tag=2000 + step)
+            chunks[recv_idx] = incoming.ravel()
+        self.stats.all_gather_calls += 1
+        self.stats.bytes_transferred = self.right.bytes_sent + self.left.bytes_recv
+        return np.concatenate(chunks).reshape(full_shape)
+
+    def all_reduce(self, tensor: np.ndarray, *, op: str = "sum") -> np.ndarray:
+        if self.world_size == 1:
+            return np.asarray(tensor, dtype=np.float64).copy()
+        shard = self.reduce_scatter(tensor, op=op)
+        full = self.all_gather(shard, tensor.shape)
+        self.stats.all_reduce_calls += 1
+        return full
+
+    def close(self) -> None:
+        if self.left:
+            self.left.close()
+        if self.right:
+            self.right.close()
+

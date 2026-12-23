@@ -177,6 +177,82 @@ class DistributedParallelismTests(unittest.TestCase):
             by_name["hybrid_diloco_blocking"].tokens_per_sec,
         )
 
+    def test_tape_collective_primitives_and_autodiff(self):
+        from ygaraty.compiler.plan import split
+        from ygaraty.compiler.shapes import ShapeTape
+
+        # 1. Megatron TP pattern on ShapeTape: copy_to_parallel_region -> matmul -> all_reduce
+        tape = ShapeTape()
+        x = tape.declare("x", (4, 8), dict(kind="zeros"))
+        w1 = tape.declare("w1", (8, 4), dict(kind="zeros"), parameter=True)
+        w2 = tape.declare("w2", (4, 8), dict(kind="zeros"), parameter=True)
+        x_tp = tape.copy_to_parallel_region(x, group="tp", world_size=2)
+        h = tape.relu(tape.matmul(x_tp, w1))
+        y = tape.all_reduce(tape.matmul(h, w2), group="tp", world_size=2, op="sum")
+        loss = tape.sum(y)
+        tape.backward(loss)
+        tasks = split(tape, tile_size=16)
+        ops = [t.op for t in tasks]
+        # Forward has copy_to_parallel_region + all_reduce; backward adds all_reduce for copy_to_parallel_region!
+        self.assertEqual(ops.count("copy_to_parallel_region"), 1)
+        self.assertEqual(ops.count("all_reduce"), 2)
+
+        # 2. AllGather <-> ReduceScatter duals + P2P Send <-> Recv duals
+        t2 = ShapeTape()
+        a = t2.declare("a", (2, 8), dict(kind="zeros"), parameter=True)
+        g = t2.all_gather(a, group="dp", world_size=2, axis=0)
+        self.assertEqual(t2.shapes[g], (4, 8))
+        rs = t2.reduce_scatter(g, group="dp", world_size=2, axis=0, op="mean")
+        self.assertEqual(t2.shapes[rs], (2, 8))
+        sent = t2.p2p_send(rs, peer=1, tag=7)
+        t2.backward(t2.sum(sent))
+        ops2 = [t.op for t in split(t2, tile_size=16)]
+        self.assertEqual(ops2.count("all_gather"), 2)      # 1 fwd + 1 bwd of reduce_scatter
+        self.assertEqual(ops2.count("reduce_scatter"), 2)  # 1 fwd + 1 bwd of all_gather
+        self.assertEqual(ops2.count("p2p_send"), 1)
+        self.assertEqual(ops2.count("p2p_recv"), 1)        # bwd of p2p_send
+
+    def test_network_ring_all_reduce_over_tcp_ygt1(self):
+        import socket
+        import threading
+        from ygaraty.training.collectives import NetworkCollectiveGroup
+
+        # Allocate 3 ephemeral localhost TCP ports
+        ports = []
+        for _ in range(3):
+            s = socket.socket()
+            s.bind(("127.0.0.1", 0))
+            ports.append(s.getsockname()[1])
+            s.close()
+        peers = [("127.0.0.1", p) for p in ports]
+        rng = np.random.default_rng(99)
+        inputs = [rng.standard_normal((6, 10)) for _ in range(3)]
+        expected = sum(inputs) / 3.0
+        outputs: list[np.ndarray | None] = [None, None, None]
+        errors: list[Exception] = []
+
+        def worker(rank: int):
+            grp = None
+            try:
+                grp = NetworkCollectiveGroup.create_ring(
+                    rank, peers, bind_host="127.0.0.1", dtype="f64le", timeout=10.0
+                )
+                outputs[rank] = grp.all_reduce(inputs[rank], op="mean")
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                if grp:
+                    grp.close()
+
+        threads = [threading.Thread(target=worker, args=(r,)) for r in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(15.0)
+        self.assertFalse(errors, f"Ring worker errors: {errors}")
+        for r in range(3):
+            np.testing.assert_allclose(outputs[r], expected, rtol=1e-12, atol=1e-12)
+
 
 if __name__ == "__main__":
     unittest.main()
