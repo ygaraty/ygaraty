@@ -528,13 +528,28 @@ kernel void point_f32(
         } else if (op == 13u) {
             float mean = arena[at_view(d.b, row, col)] / d.p4;
             float variance = arena[at_view(d.c, row, col)] / d.p5;
-            value = x - (d.p0 * mean) / (sqrt(variance) + d.p3);
+            float w_dec = (d.p1 > 0.0f) ? (x * (1.0f - d.p0 * d.p1)) : x;
+            value = w_dec - (d.p0 * mean) / (sqrt(variance) + d.p3);
         } else if (op == 16u) {
             float norm = sqrt(arena[at_view(d.b, 0u, 0u)]);
             float factor = (norm > d.p0) ? (d.p0 / norm) : 1.0f;
             value = x * factor;
         } else if (op == 17u) {
             value = x - d.p0 * arena[at_view(d.b, row, col)];
+        } else if (op == 27u) {
+            // Stateless inverted dropout (same mask in fwd & bwd via count=tag, aux_index=seed)
+            if (d.p0 <= 0.0f) {
+                value = x;
+            } else {
+                uint h = gid ^ (d.aux_index * 2654435761u) ^ (d.count * 2246822519u);
+                h ^= h >> 16u;
+                h *= 0x7feb352du;
+                h ^= h >> 15u;
+                h *= 0x846ca68bu;
+                h ^= h >> 16u;
+                float u = float(h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+                value = (u >= d.p0) ? (x / (1.0f - d.p0)) : 0.0f;
+            }
         }
     }
     store_checked(arena, d.dest, row, col, value, fault);

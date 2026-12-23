@@ -8,6 +8,7 @@ outer Nesterov momentum, and held-out validation loss evaluation.
 from __future__ import annotations
 
 import math
+import os
 import re
 import socket
 import struct
@@ -36,6 +37,67 @@ class TransformerTierSpec:
     batch: int
     seq_len: int
     lr: float
+    label_smoothing: float = 0.0
+    weight_decay: float = 0.0
+    dropout: float = 0.0
+    warmup_steps: int = 0
+    ignore_index: int = 0xFFFFFFFF
+
+
+def inv_sqrt_lr(step: int, peak_lr: float, warmup_steps: int) -> float:
+    """Linear warmup followed by inverse-square-root decay (matching Transformer papers)."""
+    if warmup_steps <= 0:
+        return peak_lr
+    s = max(1, step)
+    if s <= warmup_steps:
+        return peak_lr * (s / warmup_steps)
+    return peak_lr * math.sqrt(warmup_steps / s)
+
+
+def save_checkpoint(
+    path: Path,
+    weights: dict[str, np.ndarray],
+    outer_vel: dict[str, np.ndarray],
+    *,
+    round_num: int,
+    total_steps: int,
+    val_loss: float | None = None,
+) -> None:
+    """Atomically save global weights, outer velocity, and step counters to an NPZ file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    arrays: dict[str, np.ndarray] = {
+        "_meta_round": np.asarray([round_num], dtype=np.int64),
+        "_meta_steps": np.asarray([total_steps], dtype=np.int64),
+        "_meta_val_loss": np.asarray([val_loss if val_loss is not None else -1.0], dtype=np.float64),
+    }
+    for k, v in weights.items():
+        arrays[f"w/{k}"] = np.asarray(v, dtype=np.float32)
+    for k, v in outer_vel.items():
+        arrays[f"v/{k}"] = np.asarray(v, dtype=np.float32)
+    tmp = path.with_suffix(".tmp.npz")
+    with open(tmp, "wb") as f:
+        np.savez(f, **arrays)
+    os.replace(tmp, path)
+
+
+def load_checkpoint(
+    path: Path,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict]:
+    """Load global weights, outer velocity, and metadata from an NPZ checkpoint."""
+    weights: dict[str, np.ndarray] = {}
+    outer_vel: dict[str, np.ndarray] = {}
+    with np.load(path, allow_pickle=False) as data:
+        for k in data.files:
+            if k.startswith("w/"):
+                weights[k[2:]] = np.asarray(data[k], dtype=np.float32)
+            elif k.startswith("v/"):
+                outer_vel[k[2:]] = np.asarray(data[k], dtype=np.float32)
+        meta = dict(
+            round_num=int(data["_meta_round"][0]) if "_meta_round" in data.files else 0,
+            total_steps=int(data["_meta_steps"][0]) if "_meta_steps" in data.files else 0,
+            val_loss=float(data["_meta_val_loss"][0]) if "_meta_val_loss" in data.files else -1.0,
+        )
+    return weights, outer_vel, meta
 
 
 TIERS: dict[str, TransformerTierSpec] = {
@@ -127,20 +189,34 @@ def build_transformer_step_plan(
         tasks.append(Task(f"qkv_{l}", "matmul", [Input(f"ln1_{l}"), Input(f"{p}wqkv")], (BT, 3 * D)))
         tasks.append(Task(f"ctx_{l}", "mha_causal_fwd", [Input(f"qkv_{l}")], (BT, D), {"seq_len": spec.seq_len, "head_dim": Dh, "scale": scale}))
         tasks.append(Task(f"ao_{l}", "matmul", [Input(f"ctx_{l}"), Input(f"{p}wo")], (BT, D)))
-        tasks.append(Task(f"res1_{l}", "add", [Input(cur), Input(f"ao_{l}")], (BT, D)))
+        ao_out = f"ao_{l}"
+        if spec.dropout > 0.0:
+            tasks.append(Task(f"drop_ao_{l}", "dropout", [Input(ao_out)], (BT, D), {"prob": spec.dropout, "tag": 2 * l + 1, "seed": 1}))
+            ao_out = f"drop_ao_{l}"
+        tasks.append(Task(f"res1_{l}", "add", [Input(cur), Input(ao_out)], (BT, D)))
         tasks.append(Task(f"ln2_{l}", "layer_norm", [Input(f"res1_{l}"), Input(f"{p}ln2_g"), Input(f"{p}ln2_b")], (BT, D), {"epsilon": 1e-5}))
         tasks.append(Task(f"ff1_{l}", "matmul", [Input(f"ln2_{l}"), Input(f"{p}w1")], (BT, FFN)))
         tasks.append(Task(f"act_{l}", "relu", [Input(f"ff1_{l}")], (BT, FFN)))
         tasks.append(Task(f"ff2_{l}", "matmul", [Input(f"act_{l}"), Input(f"{p}w2")], (BT, D)))
-        tasks.append(Task(f"h_{l+1}", "add", [Input(f"res1_{l}"), Input(f"ff2_{l}")], (BT, D)))
+        ff2_out = f"ff2_{l}"
+        if spec.dropout > 0.0:
+            tasks.append(Task(f"drop_ff2_{l}", "dropout", [Input(ff2_out)], (BT, D), {"prob": spec.dropout, "tag": 2 * l + 2, "seed": 1}))
+            ff2_out = f"drop_ff2_{l}"
+        tasks.append(Task(f"h_{l+1}", "add", [Input(f"res1_{l}"), Input(ff2_out)], (BT, D)))
         cur = f"h_{l+1}"
 
+    ce_attrs = {
+        "targets": tgt.tolist(),
+        "label_smoothing": spec.label_smoothing,
+        "count": BT,
+        "ignore_index": spec.ignore_index,
+    }
     tasks.append(Task("ln_f", "layer_norm", [Input(cur), Input("ln_f_g"), Input("ln_f_b")], (BT, D), {"epsilon": 1e-5}))
     tasks.append(Task("logits", "matmul", [Input("ln_f"), Input("lm_head")], (BT, V)))
-    tasks.append(Task("loss", "cross_entropy", [Input("logits")], (1, 1), {"targets": tgt.tolist(), "label_smoothing": 0.0, "count": BT}))
+    tasks.append(Task("loss", "cross_entropy", [Input("logits")], (1, 1), ce_attrs))
 
     grads: dict[str, str] = {}
-    tasks.append(Task("d_logits", "ce_backward", [Input("logits"), Input("loss_seed")], (BT, V), {"targets": tgt.tolist(), "label_smoothing": 0.0, "count": BT}))
+    tasks.append(Task("d_logits", "ce_backward", [Input("logits"), Input("loss_seed")], (BT, V), ce_attrs))
     tasks.append(Task("ln_f_t", "transpose", [Input("ln_f")], (D, BT)))
     tasks.append(Task("g_lm_head", "matmul", [Input("ln_f_t"), Input("d_logits")], (D, V)))
     grads["lm_head"] = "g_lm_head"
@@ -154,11 +230,15 @@ def build_transformer_step_plan(
 
     for l in range(spec.layers - 1, -1, -1):
         p = f"l{l}_"
+        d_ff2_in = d_cur
+        if spec.dropout > 0.0:
+            tasks.append(Task(f"d_drop_ff2_{l}", "dropout", [Input(d_cur)], (BT, D), {"prob": spec.dropout, "tag": 2 * l + 2, "seed": 1}))
+            d_ff2_in = f"d_drop_ff2_{l}"
         tasks.append(Task(f"act_t_{l}", "transpose", [Input(f"act_{l}")], (FFN, BT)))
-        tasks.append(Task(f"g_{p}w2", "matmul", [Input(f"act_t_{l}"), Input(d_cur)], (FFN, D)))
+        tasks.append(Task(f"g_{p}w2", "matmul", [Input(f"act_t_{l}"), Input(d_ff2_in)], (FFN, D)))
         grads[f"{p}w2"] = f"g_{p}w2"
         tasks.append(Task(f"w2_t_{l}", "transpose", [Input(f"{p}w2")], (D, FFN)))
-        tasks.append(Task(f"d_act_{l}", "matmul", [Input(d_cur), Input(f"w2_t_{l}")], (BT, FFN)))
+        tasks.append(Task(f"d_act_{l}", "matmul", [Input(d_ff2_in), Input(f"w2_t_{l}")], (BT, FFN)))
         tasks.append(Task(f"d_ff1_{l}", "relu_backward", [Input(f"ff1_{l}"), Input(f"d_act_{l}")], (BT, FFN)))
         tasks.append(Task(f"ln2_t_{l}", "transpose", [Input(f"ln2_{l}")], (D, BT)))
         tasks.append(Task(f"g_{p}w1", "matmul", [Input(f"ln2_t_{l}"), Input(f"d_ff1_{l}")], (D, FFN)))
@@ -171,11 +251,15 @@ def build_transformer_step_plan(
         grads[f"{p}ln2_g"], grads[f"{p}ln2_b"] = f"g_{p}ln2_g", f"g_{p}ln2_b"
         tasks.append(Task(f"d_res1_{l}", "add", [Input(d_cur), Input(f"d_res1_ln2_{l}")], (BT, D)))
 
+        d_ao_in = f"d_res1_{l}"
+        if spec.dropout > 0.0:
+            tasks.append(Task(f"d_drop_ao_{l}", "dropout", [Input(d_ao_in)], (BT, D), {"prob": spec.dropout, "tag": 2 * l + 1, "seed": 1}))
+            d_ao_in = f"d_drop_ao_{l}"
         tasks.append(Task(f"ctx_t_{l}", "transpose", [Input(f"ctx_{l}")], (D, BT)))
-        tasks.append(Task(f"g_{p}wo", "matmul", [Input(f"ctx_t_{l}"), Input(f"d_res1_{l}")], (D, D)))
+        tasks.append(Task(f"g_{p}wo", "matmul", [Input(f"ctx_t_{l}"), Input(d_ao_in)], (D, D)))
         grads[f"{p}wo"] = f"g_{p}wo"
         tasks.append(Task(f"wo_t_{l}", "transpose", [Input(f"{p}wo")], (D, D)))
-        tasks.append(Task(f"d_ctx_{l}", "matmul", [Input(f"d_res1_{l}"), Input(f"wo_t_{l}")], (BT, D)))
+        tasks.append(Task(f"d_ctx_{l}", "matmul", [Input(d_ao_in), Input(f"wo_t_{l}")], (BT, D)))
         tasks.append(Task(f"d_qkv_{l}", "mha_causal_bwd", [Input(f"qkv_{l}"), Input(f"d_ctx_{l}")], (BT, 3 * D), {"seq_len": spec.seq_len, "head_dim": Dh, "scale": scale}))
         tasks.append(Task(f"ln1_t_{l}", "transpose", [Input(f"ln1_{l}")], (D, BT)))
         tasks.append(Task(f"g_{p}wqkv", "matmul", [Input(f"ln1_t_{l}"), Input(f"d_qkv_{l}")], (D, 3 * D)))
@@ -194,10 +278,12 @@ def build_transformer_step_plan(
 
     updates: dict[str, str] = {}
     opt_attrs = {"beta1": 0.9, "beta2": 0.98, "epsilon": 1e-8}
-    upd_attrs = {**opt_attrs, "learning_rate": spec.lr, "step": 1}
     for name, pid in parameters.items():
         sh = weights[name].shape
         gid, mid, vid = grads[pid], state_parameters["m"][name], state_parameters["v"][name]
+        # Apply decoupled AdamW weight decay only to 2D weight matrices (not 1D LayerNorm params)
+        wd = spec.weight_decay if (sh[0] > 1 and sh[1] > 1) else 0.0
+        upd_attrs = {**opt_attrs, "learning_rate": spec.lr, "weight_decay": wd, "step": 1}
         tasks.append(Task(f"upd_m_{pid}", "adam_m", [Input(mid), Input(gid)], sh, opt_attrs))
         tasks.append(Task(f"upd_v_{pid}", "adam_v", [Input(vid), Input(gid)], sh, opt_attrs))
         tasks.append(Task(f"upd_w_{pid}", "adam_update", [Input(pid), Input(f"upd_m_{pid}"), Input(f"upd_v_{pid}")], sh, upd_attrs))
@@ -301,14 +387,16 @@ def run_worker_node(
     host: str,
     port: int,
     *,
-    tier: str,
+    tier: str = "tiny",
     local_steps: int,
     seed: int = 2026,
     mixed_precision: bool = True,
     wire_dtype: str = "f32le",
+    spec: TransformerTierSpec | None = None,
+    batch_sampler=None,
 ) -> dict:
     """Connect to the LAN DiLoCo coordinator and execute local GPU rounds."""
-    spec = TIERS[tier]
+    spec = spec or TIERS[tier]
     plan, weights, moments = build_transformer_step_plan(spec, seed=seed)
     ex = MetalTrainingExecutor(mixed_precision=mixed_precision)
     try:
@@ -325,16 +413,16 @@ def run_worker_node(
             {},
         )
         worker_id = int(init_meta["worker_id"])
-        shard = init_tensors["shard"].astype(np.uint32).ravel()
+        shard = init_tensors["shard"].astype(np.uint32).ravel() if "shard" in init_tensors else np.empty(0, dtype=np.uint32)
         rng = np.random.default_rng(int(init_meta["worker_seed"]))
+        step_counter = int(init_meta.get("start_step", 0))
 
         total_gpu_s = 0.0
         total_net_s = 0.0
         total_steps = 0
         total_tx = tx0
         total_rx = rx0
-        step_counter = 0
-        cur_round = 1
+        cur_round = int(init_meta.get("start_round", 1))
 
         while True:
             t_net0 = time.perf_counter()
@@ -361,10 +449,21 @@ def run_worker_node(
             round_gpu_s = 0.0
             for _ in range(h_steps):
                 step_counter += 1
-                inp, tgt = sample_batch_from_stream(
-                    shard, spec.batch, spec.seq_len, rng
-                )
+                if batch_sampler is not None:
+                    inp, tgt = batch_sampler(worker_id, spec.batch, spec.seq_len, rng)
+                else:
+                    inp, tgt = sample_batch_from_stream(
+                        shard, spec.batch, spec.seq_len, rng
+                    )
                 ex.set_compiled_tokens(compiled, inp, tgt)
+                if spec.warmup_steps > 0:
+                    ex.set_compiled_lr(
+                        compiled, inv_sqrt_lr(step_counter, spec.lr, spec.warmup_steps)
+                    )
+                if spec.dropout > 0.0:
+                    ex.set_compiled_dropout(
+                        compiled, seed=(worker_id + 1) * 1000003 + step_counter, training=True
+                    )
                 loss, dt = ex.step_compiled(compiled, step_counter)
                 round_losses.append(loss)
                 round_gpu_s += dt
@@ -414,35 +513,67 @@ def run_worker_node(
 
 def run_coordinator(
     *,
-    tier: str,
+    tier: str = "tiny",
     num_workers: int,
     rounds: int,
-    train_tokens: np.ndarray,
-    val_tokens: np.ndarray,
+    train_tokens: np.ndarray | None = None,
+    val_tokens: np.ndarray | None = None,
     bind_host: str = "0.0.0.0",
     port: int = 0,
     outer_lr: float = 0.7,
     outer_momentum: float = 0.9,
     seed: int = 2026,
     wire_dtype: str = "f32le",
+    spec: TransformerTierSpec | None = None,
+    val_batches: list[tuple[np.ndarray, np.ndarray]] | None = None,
+    checkpoint_dir: Path | None = None,
+    resume_from: Path | None = None,
+    eval_interval: int = 0,
+    timeout: float = 3600.0,
     on_listen=None,
 ) -> dict:
     """Coordinate a live LAN DiLoCo Transformer session over fresh-socket YGT1 TCP."""
     import sys
 
-    spec = TIERS[tier]
+    spec = spec or TIERS[tier]
     plan, weights, moments = build_transformer_step_plan(spec, seed=seed)
     param_count = sum(a.size for a in weights.values())
     outer_vel = {k: np.zeros_like(v, dtype=np.float32) for k, v in weights.items()}
+    start_round = 1
+    start_steps = 0
+    if resume_from is not None and Path(resume_from).is_file():
+        weights, outer_vel, ckpt_meta = load_checkpoint(Path(resume_from))
+        start_round = ckpt_meta["round_num"] + 1
+        start_steps = ckpt_meta["total_steps"]
 
-    val_rng = np.random.default_rng(seed + 999)
-    val_batches = [
-        sample_batch_from_stream(val_tokens, spec.batch, spec.seq_len, val_rng)
-        for _ in range(4)
-    ]
+    if val_batches is None:
+        assert val_tokens is not None
+        val_rng = np.random.default_rng(seed + 999)
+        val_batches = [
+            sample_batch_from_stream(val_tokens, spec.batch, spec.seq_len, val_rng)
+            for _ in range(4)
+        ]
 
+    # Build a clean eval plan with label_smoothing=0.0 so reported val loss is true NLL
+    eval_spec = TransformerTierSpec(
+        name=spec.name,
+        layers=spec.layers,
+        hidden=spec.hidden,
+        ffn=spec.ffn,
+        heads=spec.heads,
+        vocab=spec.vocab,
+        batch=spec.batch,
+        seq_len=spec.seq_len,
+        lr=spec.lr,
+        label_smoothing=0.0,
+        weight_decay=0.0,
+        dropout=0.0,
+        warmup_steps=0,
+        ignore_index=spec.ignore_index,
+    )
+    eval_plan, _, _ = build_transformer_step_plan(eval_spec, seed=seed)
     eval_ex = MetalTrainingExecutor(mixed_precision=True)
-    eval_compiled = eval_ex.compile_step_schedule(plan, weights, moments)
+    eval_compiled = eval_ex.compile_step_schedule(eval_plan, weights, moments)
 
     def eval_val_loss(w: dict[str, np.ndarray]) -> float:
         eval_ex.load_compiled_weights(eval_compiled, w)
@@ -450,18 +581,20 @@ def run_coordinator(
         return float(np.mean(losses))
 
     init_val_loss = eval_val_loss(weights)
+    best_val_loss = [init_val_loss]
 
     lock = threading.Lock()
     cond = threading.Condition(lock)
     workers_meta: list[dict] = []
-    shard_len = len(train_tokens) // num_workers
-    current_round = 1
+    shard_len = (len(train_tokens) // num_workers) if train_tokens is not None else 0
+    end_round = start_round + rounds - 1
+    current_round = start_round
     round_deltas: dict[int, tuple[dict, dict[str, np.ndarray]]] = {}
     round_start_t = [0.0]
     train_start_t = [0.0]
     done_workers = set()
     round_logs: list[dict] = []
-    stats = dict(total_tokens=0, total_sync_s=0.0, total_bytes=0)
+    stats = dict(total_tokens=0, total_steps=start_steps, total_sync_s=0.0, total_bytes=0)
     finished = threading.Event()
 
     def handle_conn(conn: socket.socket):
@@ -475,16 +608,31 @@ def run_coordinator(
                 with cond:
                     wid = len(workers_meta)
                     workers_meta.append(req_meta)
-                    shard = train_tokens[wid * shard_len : (wid + 1) * shard_len]
+                    shard = (
+                        train_tokens[wid * shard_len : (wid + 1) * shard_len]
+                        if train_tokens is not None
+                        else None
+                    )
                     if len(workers_meta) == num_workers:
                         now = time.perf_counter()
                         train_start_t[0] = now
                         round_start_t[0] = now
                         cond.notify_all()
+                init_payload = (
+                    {"shard": shard.astype(np.float32).reshape(1, -1)}
+                    if shard is not None
+                    else {}
+                )
                 tx_b = send_chunked_msg(
                     conn,
-                    dict(type="init", worker_id=wid, worker_seed=seed + 100 * (wid + 1)),
-                    {"shard": shard.astype(np.float32).reshape(1, -1)},
+                    dict(
+                        type="init",
+                        worker_id=wid,
+                        worker_seed=seed + 100 * (wid + 1),
+                        start_round=start_round,
+                        start_step=start_steps // max(1, num_workers),
+                    ),
+                    init_payload,
                 )
                 with lock:
                     stats["total_bytes"] += rx_b + tx_b
@@ -493,10 +641,10 @@ def run_coordinator(
                 want_r = int(req_meta["round"])
                 with cond:
                     while len(workers_meta) < num_workers or (
-                        current_round < want_r and current_round <= rounds
+                        current_round < want_r and current_round <= end_round
                     ):
                         cond.wait(timeout=0.5)
-                    if current_round > rounds:
+                    if current_round > end_round:
                         done_workers.add(wid)
                         if len(done_workers) >= num_workers:
                             finished.set()
@@ -527,6 +675,7 @@ def run_coordinator(
                         if len(round_deltas) == num_workers:
                             step_counts = [int(round_deltas[i][0]["steps"]) for i in range(num_workers)]
                             sum_steps = sum(step_counts)
+                            stats["total_steps"] += sum_steps
                             stats["total_tokens"] += sum_steps * spec.batch * spec.seq_len
                             for k in weights:
                                 avg_delta = np.zeros_like(weights[k], dtype=np.float32)
@@ -543,21 +692,48 @@ def run_coordinator(
                             sync_s = max(0.0, round_wall - max_gpu_s)
                             stats["total_sync_s"] += sync_s
                             mean_loss = float(np.mean([round_deltas[i][0]["mean_loss"] for i in range(num_workers)]))
-                            round_logs.append(
-                                dict(
-                                    round=current_round,
-                                    steps=sum_steps,
-                                    tokens=sum_steps * spec.batch * spec.seq_len,
-                                    wall_s=round(round_wall, 3),
-                                    max_gpu_s=round(max_gpu_s, 3),
-                                    sync_s=round(sync_s, 3),
-                                    mean_train_loss=round(mean_loss, 4),
+                            val_now = None
+                            if eval_interval > 0 and (
+                                (current_round - start_round + 1) % eval_interval == 0
+                                or current_round == end_round
+                            ):
+                                val_now = eval_val_loss(weights)
+                                if checkpoint_dir is not None and val_now < best_val_loss[0]:
+                                    best_val_loss[0] = val_now
+                                    save_checkpoint(
+                                        Path(checkpoint_dir) / "best.npz",
+                                        weights,
+                                        outer_vel,
+                                        round_num=current_round,
+                                        total_steps=stats["total_steps"],
+                                        val_loss=val_now,
+                                    )
+                            if checkpoint_dir is not None and current_round == end_round:
+                                save_checkpoint(
+                                    Path(checkpoint_dir) / "last.npz",
+                                    weights,
+                                    outer_vel,
+                                    round_num=current_round,
+                                    total_steps=stats["total_steps"],
+                                    val_loss=val_now,
                                 )
+                            rec = dict(
+                                round=current_round,
+                                steps=sum_steps,
+                                tokens=sum_steps * spec.batch * spec.seq_len,
+                                wall_s=round(round_wall, 3),
+                                max_gpu_s=round(max_gpu_s, 3),
+                                sync_s=round(sync_s, 3),
+                                mean_train_loss=round(mean_loss, 4),
                             )
+                            if val_now is not None:
+                                rec["val_nll"] = round(val_now, 4)
+                            round_logs.append(rec)
+                            val_str = f" val_nll={val_now:.4f}" if val_now is not None else ""
                             print(
-                                f"[diloco {spec.name} {num_workers}w] round {current_round}/{rounds}: "
+                                f"[diloco {spec.name} {num_workers}w] round {current_round}/{end_round}: "
                                 f"wall={round_wall:.2f}s max_gpu={max_gpu_s:.2f}s sync={sync_s:.2f}s "
-                                f"loss={mean_loss:.4f}",
+                                f"loss={mean_loss:.4f}{val_str}",
                                 file=sys.stderr,
                                 flush=True,
                             )
@@ -594,7 +770,7 @@ def run_coordinator(
         on_listen(actual_port)
 
     try:
-        if not finished.wait(timeout=300.0):
+        if not finished.wait(timeout=timeout):
             raise TimeoutError("Coordinator timed out waiting for rounds to finish")
         train_wall_s = sum(r["wall_s"] for r in round_logs)
         final_val_loss = eval_val_loss(weights)

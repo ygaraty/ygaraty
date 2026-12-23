@@ -58,6 +58,7 @@ POINT_OPS = {
     "causal_mask": 24,
     "mha_causal_fwd": 25,
     "mha_causal_bwd": 26,
+    "dropout": 27,
 }
 
 CONV_OPS = {
@@ -397,10 +398,13 @@ class MetalTrainingExecutor:
                 if op_code in (14, 15)
                 else attrs.get("scale", 0.0)
                 if op_code in (25, 26)
+                else attrs.get("prob", 0.0)
+                if op_code == 27
                 else attrs.get("learning_rate", 0.0)
             )
             beta1 = float(attrs.get("beta1", 0.0))
             beta2 = float(attrs.get("beta2", 0.0))
+            p1_val = float(attrs.get("weight_decay", 0.0)) if op_code == 13 else beta1
             eps = float(attrs.get("epsilon", 0.0))
             step_num = int(attrs.get("step", 1))
             t_arr = attrs.get("targets")
@@ -408,14 +412,17 @@ class MetalTrainingExecutor:
             ignore_u32 = 0xFFFFFFFF if ignore is None else int(ignore)
             count = int(
                 attrs.get(
-                    "seq_len",
+                    "tag",
                     attrs.get(
-                        "count",
-                        sum(1 for x in t_arr if x != ignore) if t_arr is not None else 0,
+                        "seq_len",
+                        attrs.get(
+                            "count",
+                            sum(1 for x in t_arr if x != ignore) if t_arr is not None else 0,
+                        ),
                     ),
                 )
             )
-            aux_index = int(attrs.get("head_dim", attrs.get("index", 0)))
+            aux_index = int(attrs.get("seed", attrs.get("head_dim", attrs.get("index", 0))))
             dims = YGPointDims(
                 m=dest.shape[0],
                 n=dest.shape[1],
@@ -426,7 +433,7 @@ class MetalTrainingExecutor:
                 c=c.to_c(),
                 dest=dest.to_c(),
                 p0=p0,
-                p1=beta1,
+                p1=p1_val,
                 p2=beta2,
                 p3=eps,
                 p4=float(1.0 - beta1**step_num) if beta1 else 1.0,
@@ -629,6 +636,8 @@ class MetalTrainingExecutor:
         id_slices: list[tuple[int, int]] = []
         target_slices: list[tuple[int, int]] = []
         adam_op_indices: list[tuple[int, float, float]] = []
+        ce_op_indices: list[tuple[int, int]] = []
+        dropout_op_indices: list[tuple[int, float]] = []
         loss_op_count = 0
         matmul_kind = 2 if self.mixed_precision else 1
         matmul_count = 0
@@ -647,10 +656,13 @@ class MetalTrainingExecutor:
                 if op_code in (14, 15)
                 else attrs.get("scale", 0.0)
                 if op_code in (25, 26)
+                else attrs.get("prob", 0.0)
+                if op_code == 27
                 else attrs.get("learning_rate", 0.0)
             )
             beta1 = float(attrs.get("beta1", 0.0))
             beta2 = float(attrs.get("beta2", 0.0))
+            p1_val = float(attrs.get("weight_decay", 0.0)) if op_code == 13 else beta1
             eps = float(attrs.get("epsilon", 0.0))
             step_num = int(attrs.get("step", 1))
             t_arr = attrs.get("targets")
@@ -658,14 +670,17 @@ class MetalTrainingExecutor:
             ignore_u32 = 0xFFFFFFFF if ignore is None else int(ignore)
             count = int(
                 attrs.get(
-                    "seq_len",
+                    "tag",
                     attrs.get(
-                        "count",
-                        sum(1 for x in t_arr if x != ignore) if t_arr is not None else 0,
+                        "seq_len",
+                        attrs.get(
+                            "count",
+                            sum(1 for x in t_arr if x != ignore) if t_arr is not None else 0,
+                        ),
                     ),
                 )
             )
-            aux_index = int(attrs.get("head_dim", attrs.get("index", 0)))
+            aux_index = int(attrs.get("seed", attrs.get("head_dim", attrs.get("index", 0))))
             dims = YGPointDims(
                 m=dest.shape[0],
                 n=dest.shape[1],
@@ -676,7 +691,7 @@ class MetalTrainingExecutor:
                 c=c.to_c(),
                 dest=dest.to_c(),
                 p0=p0,
-                p1=beta1,
+                p1=p1_val,
                 p2=beta2,
                 p3=eps,
                 p4=float(1.0 - beta1**step_num) if beta1 else 1.0,
@@ -690,6 +705,10 @@ class MetalTrainingExecutor:
             op.u.point = dims
             if op_code == 13:
                 adam_op_indices.append((len(ops), beta1, beta2))
+            elif op_code in (14, 15):
+                ce_op_indices.append((len(ops), ignore_u32))
+            elif op_code == 27:
+                dropout_op_indices.append((len(ops), p0))
             ops.append(op)
 
         refs = _state_refs(plan)
@@ -814,6 +833,8 @@ class MetalTrainingExecutor:
             const_views=const_in_views,
             kept_views={tid: values[tid] for tid in (keep_ids or ()) if tid in values},
             adam_op_indices=adam_op_indices,
+            ce_op_indices=ce_op_indices,
+            dropout_op_indices=dropout_op_indices,
         )
 
     def set_compiled_constant(self, compiled: dict, name: str, arr: np.ndarray) -> None:
@@ -845,7 +866,7 @@ class MetalTrainingExecutor:
     def set_compiled_tokens(
         self, compiled: dict, input_ids: np.ndarray, target_ids: np.ndarray
     ) -> None:
-        """Update token/target buffers in-place on GPU with zero recompilation."""
+        """Update token/target buffers and dynamic ignore_index counts in-place on GPU."""
         tnp = compiled["targets_np"]
         inp_u32 = np.asarray(input_ids, dtype=np.uint32).ravel()
         tgt_u32 = np.asarray(target_ids, dtype=np.uint32).ravel()
@@ -853,6 +874,27 @@ class MetalTrainingExecutor:
             tnp[lo:hi] = inp_u32
         for lo, hi in compiled["target_slices"]:
             tnp[lo:hi] = tgt_u32
+        c_ops = compiled["c_ops"]
+        for idx, ignore_u32 in compiled["ce_op_indices"]:
+            valid = int(np.sum(tgt_u32 != np.uint32(ignore_u32)))
+            c_ops[idx].u.point.count = max(1, valid)
+
+    def set_compiled_lr(self, compiled: dict, lr: float) -> None:
+        """Update Adam/AdamW learning rate across all parameter update ops in-place."""
+        c_ops = compiled["c_ops"]
+        lr_f = float(lr)
+        for idx, _, _ in compiled["adam_op_indices"]:
+            c_ops[idx].u.point.p0 = lr_f
+
+    def set_compiled_dropout(
+        self, compiled: dict, *, seed: int = 0, training: bool = True
+    ) -> None:
+        """Toggle dropout on/off and set deterministic step seed across fwd & bwd ops."""
+        c_ops = compiled["c_ops"]
+        seed_u32 = int(seed) & 0xFFFFFFFF
+        for idx, prob in compiled["dropout_op_indices"]:
+            c_ops[idx].u.point.p0 = float(prob) if training else 0.0
+            c_ops[idx].u.point.aux_index = seed_u32
 
     def load_compiled_weights(
         self,
@@ -883,8 +925,9 @@ class MetalTrainingExecutor:
     def eval_compiled_loss(
         self, compiled: dict, input_ids: np.ndarray, target_ids: np.ndarray
     ) -> float:
-        """Run forward-only prefix of compiled schedule (zero weight mutation)."""
+        """Run forward-only prefix of compiled schedule (zero weight mutation, dropout off)."""
         self.set_compiled_tokens(compiled, input_ids, target_ids)
+        self.set_compiled_dropout(compiled, seed=0, training=False)
         rc = self._lib.yg_train_execute_ops(
             self._ctx, compiled["c_ops"], compiled["loss_op_count"]
         )

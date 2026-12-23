@@ -309,6 +309,56 @@ class MetalTrainingParityTests(unittest.TestCase):
         self.assertEqual(len(pipe_out["losses"]), 2)
         self.assertLess(pipe_out["losses"][1], pipe_out["losses"][0])
 
+    def test_adamw_dropout_ignore_index_and_checkpoint_roundtrip(self):
+        import tempfile
+        from pathlib import Path
+        from ygaraty.training.lan_diloco_transformer import (
+            TransformerTierSpec,
+            build_transformer_step_plan,
+            inv_sqrt_lr,
+            load_checkpoint,
+            save_checkpoint,
+        )
+
+        spec = TransformerTierSpec(
+            "MiniReg", 2, 64, 128, 2, 128, 2, 16, 2e-3,
+            label_smoothing=0.1, weight_decay=0.01, dropout=0.2, warmup_steps=4,
+        )
+        plan, weights, moments = build_transformer_step_plan(spec, seed=11)
+        ex = MetalTrainingExecutor(mixed_precision=False)
+        try:
+            compiled = ex.compile_step_schedule(plan, weights, moments)
+            inp = np.tile(np.arange(16, dtype=np.uint32), 2)
+            tgt = np.tile(np.arange(1, 17, dtype=np.uint32), 2)
+            # Mask out first half of each sequence with ignore_index
+            tgt.reshape(2, 16)[:, :8] = 0xFFFFFFFF
+            ex.set_compiled_tokens(compiled, inp, tgt)
+            ex.set_compiled_lr(compiled, inv_sqrt_lr(1, spec.lr, spec.warmup_steps))
+            ex.set_compiled_dropout(compiled, seed=101, training=True)
+            loss1, _ = ex.step_compiled(compiled, 1)
+            # Verify dynamic count was updated to 16 (half of 32 masked)
+            for idx, _ in compiled["ce_op_indices"]:
+                self.assertEqual(compiled["c_ops"][idx].u.point.count, 16)
+            ex.set_compiled_lr(compiled, inv_sqrt_lr(2, spec.lr, spec.warmup_steps))
+            ex.set_compiled_dropout(compiled, seed=102, training=True)
+            loss2, _ = ex.step_compiled(compiled, 2)
+            self.assertTrue(np.isfinite(loss1) and np.isfinite(loss2))
+            eval_loss = ex.eval_compiled_loss(compiled, inp, tgt)
+            self.assertTrue(np.isfinite(eval_loss))
+            w_after = ex.read_compiled_weights(compiled)
+        finally:
+            ex.close()
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "ckpt.npz"
+            save_checkpoint(p, w_after, moments["m"], round_num=3, total_steps=20, val_loss=eval_loss)
+            w_loaded, v_loaded, meta = load_checkpoint(p)
+            self.assertEqual(meta["round_num"], 3)
+            self.assertEqual(meta["total_steps"], 20)
+            for k, arr in w_after.items():
+                np.testing.assert_array_equal(w_loaded[k], arr)
+            self.assertEqual(set(v_loaded), set(moments["m"]))
+
 
 if __name__ == "__main__":
     unittest.main()
