@@ -34,6 +34,8 @@ def main():
     p.add_argument("--next-host", default="", help="Host to connect to for stage+1 (or listen if empty)")
     p.add_argument("--next-port", type=int, default=0)
     p.add_argument("--synthetic", action="store_true", help="Use deterministic synthetic corpus (no repo scan)")
+    p.add_argument("--layer-split", default="", help="Comma-separated uneven layer counts per stage, e.g. 11,6,4")
+    p.add_argument("--wire-dtype", choices=["f32le", "f16le"], default="f32le")
     args = p.parse_args()
 
     spec = PIPELINE_SPECS[args.spec]
@@ -83,6 +85,7 @@ def main():
     prev_chan = chans.get("prev")
     next_chan = chans.get("next")
 
+    layer_split = [int(x) for x in args.layer_split.split(",") if x.strip()] if args.layer_split else None
     try:
         res = run_pipeline_stage(
             spec=spec,
@@ -94,6 +97,8 @@ def main():
             next_chan=next_chan,
             seed=args.seed,
             mixed_precision=not args.fp32,
+            layer_split=layer_split,
+            wire_dtype=args.wire_dtype,
         )
         print(json.dumps(res, indent=2))
     finally:

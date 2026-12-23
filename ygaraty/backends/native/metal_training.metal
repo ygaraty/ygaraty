@@ -935,9 +935,9 @@ kernel void row_fast_f32(
             }
         }
     } else if (op == 26u) {
-        // mha_causal_bwd: 1 threadgroup (4x64) per (b, h), 100% coalesced over Dh <= 64, register accum
-        threadgroup float s_lse[256];
-        threadgroup float s_d[256];
+        // mha_causal_bwd: 1 threadgroup (4x64) per (b, h), T <= 2048, Dh <= 64, register accum
+        threadgroup float s_lse[2048];
+        threadgroup float s_d[2048];
         uint T = d.count;
         uint Dh = d.aux_index;
         uint D = d.b.cols;

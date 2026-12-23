@@ -234,10 +234,14 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
 
 
 def send_chunked_msg(
-    sock: socket.socket, meta: dict, tensors: dict[str, np.ndarray]
+    sock: socket.socket,
+    meta: dict,
+    tensors: dict[str, np.ndarray],
+    *,
+    wire_dtype: str = "f32le",
 ) -> int:
     frames = tensor_transport.encode_chunked(
-        meta, tensors, dtypes={k: "f32le" for k in tensors}
+        meta, tensors, dtypes={k: wire_dtype for k in tensors}
     )
     sock.sendall(struct.pack("!I", len(frames)))
     total = 4
@@ -268,6 +272,7 @@ def _rpc_call(
     req_meta: dict,
     req_tensors: dict[str, np.ndarray],
     *,
+    wire_dtype: str = "f32le",
     timeout: float = 45.0,
     retries: int = 5,
 ) -> tuple[dict, dict[str, np.ndarray], int, int]:
@@ -279,7 +284,7 @@ def _rpc_call(
             sock = socket.create_connection((host, port), timeout=timeout)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.settimeout(timeout)
-            tx = send_chunked_msg(sock, req_meta, req_tensors)
+            tx = send_chunked_msg(sock, req_meta, req_tensors, wire_dtype=wire_dtype)
             resp_meta, resp_tensors, rx = recv_chunked_msg(sock)
             return resp_meta, resp_tensors, tx, rx
         except (OSError, EOFError) as exc:
@@ -302,6 +307,7 @@ def run_worker_node(
     local_steps: int,
     seed: int = 2026,
     mixed_precision: bool = True,
+    wire_dtype: str = "f32le",
 ) -> dict:
     """Connect to the LAN DiLoCo coordinator and execute local GPU rounds."""
     spec = TIERS[tier]
@@ -386,6 +392,7 @@ def run_worker_node(
                     last_loss=float(round_losses[-1]),
                 ),
                 deltas,
+                wire_dtype=wire_dtype,
             )
             total_net_s += time.perf_counter() - t_net1
             total_tx += tx_d
@@ -419,6 +426,7 @@ def run_coordinator(
     outer_lr: float = 0.7,
     outer_momentum: float = 0.9,
     seed: int = 2026,
+    wire_dtype: str = "f32le",
     on_listen=None,
 ) -> dict:
     """Coordinate a live LAN DiLoCo Transformer session over fresh-socket YGT1 TCP."""
@@ -502,7 +510,12 @@ def run_coordinator(
                             local_steps=int(workers_meta[wid]["local_steps"]),
                         )
                         resp_tensors = {k: v.copy() for k, v in weights.items()}
-                tx_b = send_chunked_msg(conn, resp_meta, resp_tensors)
+                tx_b = send_chunked_msg(
+                    conn,
+                    resp_meta,
+                    resp_tensors,
+                    wire_dtype=wire_dtype if resp_tensors else "f32le",
+                )
                 with lock:
                     stats["total_bytes"] += rx_b + tx_b
             elif rtype == "put_delta":

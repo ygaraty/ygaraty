@@ -33,6 +33,7 @@ def _run_session(
     train_tokens,
     val_tokens,
     seed: int,
+    wire_dtype: str = "f32le",
 ) -> dict:
     num_workers = 1 + len(remotes)
     worker_reports: list[dict] = []
@@ -49,6 +50,7 @@ def _run_session(
                     local_steps=local_steps,
                     seed=seed,
                     mixed_precision=True,
+                    wire_dtype=wire_dtype,
                 )
                 worker_reports.append(rep)
             except Exception as exc:
@@ -70,7 +72,7 @@ def _run_session(
                         st,
                         f"cd {rd} && PYTHONPATH=. {pb} tools/run_lan_diloco_transformer.py "
                         f"--worker --host {local_ip} --port {port} --tier {tier} "
-                        f"--local-steps {hs} --seed {seed}",
+                        f"--local-steps {hs} --seed {seed} --wire-dtype {wire_dtype}",
                     ]
                     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
                     if proc.returncode != 0:
@@ -94,6 +96,7 @@ def _run_session(
         bind_host="0.0.0.0",
         port=0,
         seed=seed,
+        wire_dtype=wire_dtype,
         on_listen=on_listen,
     )
     for t in threads:
@@ -121,6 +124,7 @@ def main():
     )
     p.add_argument("--compare-1gpu", action="store_true", help="Also run a 1-GPU M1 baseline on the same corpus")
     p.add_argument("--seed", type=int, default=2026)
+    p.add_argument("--wire-dtype", choices=["f32le", "f16le"], default="f32le")
     args = p.parse_args()
 
     if args.worker:
@@ -131,6 +135,7 @@ def main():
             local_steps=args.local_steps,
             seed=args.seed,
             mixed_precision=True,
+            wire_dtype=args.wire_dtype,
         )
         print(json.dumps(rep))
         return
@@ -161,6 +166,7 @@ def main():
             train_tokens=train_tokens,
             val_tokens=val_tokens,
             seed=args.seed,
+            wire_dtype=args.wire_dtype,
         )
     out["lan_diloco"] = _run_session(
         tier=args.tier,
@@ -171,6 +177,7 @@ def main():
         train_tokens=train_tokens,
         val_tokens=val_tokens,
         seed=args.seed,
+        wire_dtype=args.wire_dtype,
     )
     if "single_gpu" in out:
         s1 = out["single_gpu"]

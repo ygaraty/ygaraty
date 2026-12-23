@@ -38,7 +38,9 @@ PIPELINE_SPECS: dict[str, PipelineModelSpec] = {
     "mini": PipelineModelSpec("Mini-Pipe", 6, 64, 128, 2, 128, 2, 16, 4, lr=3e-3),
     "30m": PipelineModelSpec("30M-Pipe", 6, 512, 2048, 8, 8192, 6, 128, 4, lr=4e-4),
     "100m": PipelineModelSpec("97.6M-Pipe", 12, 768, 3072, 12, 8192, 6, 128, 4, lr=3e-4),
+    "gpt2_1024": PipelineModelSpec("GPT2-T1024", 12, 768, 3072, 12, 8192, 1, 1024, 3, lr=3e-4),
     "160m": PipelineModelSpec("160M-Pipe", 21, 768, 3072, 12, 8192, 4, 128, 6, lr=2e-4),
+    "300m": PipelineModelSpec("319M-Pipe", 24, 1024, 4096, 16, 8192, 2, 128, 6, lr=1.5e-4),
 }
 
 
@@ -67,12 +69,36 @@ def init_full_transformer_weights(
     return weights
 
 
-def partition_layers(total_layers: int, num_stages: int) -> list[tuple[int, int]]:
-    base, rem = divmod(total_layers, num_stages)
+def partition_layers(
+    total_layers: int,
+    num_stages: int,
+    *,
+    stage_counts: list[int] | None = None,
+    stage_capacities: list[float] | None = None,
+) -> list[tuple[int, int]]:
+    """Partition layers equally, by explicit counts, or by Alpa GPU capacity weights."""
+    if stage_counts is not None:
+        if len(stage_counts) != num_stages or sum(stage_counts) != total_layers or any(c < 1 for c in stage_counts):
+            raise ValueError(f"Invalid layer split {stage_counts} for {total_layers} layers / {num_stages} stages")
+        counts = list(stage_counts)
+    elif stage_capacities is not None:
+        if len(stage_capacities) != num_stages or any(c <= 0 for c in stage_capacities):
+            raise ValueError("Invalid stage_capacities")
+        total_cap = sum(stage_capacities)
+        raw = [max(1.0, total_layers * (c / total_cap)) for c in stage_capacities]
+        counts = [max(1, int(round(x))) for x in raw]
+        while sum(counts) > total_layers:
+            idx = max(range(num_stages), key=lambda i: counts[i] - raw[i] if counts[i] > 1 else -1e9)
+            counts[idx] -= 1
+        while sum(counts) < total_layers:
+            idx = max(range(num_stages), key=lambda i: raw[i] - counts[i])
+            counts[idx] += 1
+    else:
+        base, rem = divmod(total_layers, num_stages)
+        counts = [base + (1 if s < rem else 0) for s in range(num_stages)]
     out = []
     cur = 0
-    for s in range(num_stages):
-        n = base + (1 if s < rem else 0)
+    for n in counts:
         out.append((cur, cur + n))
         cur += n
     return out
@@ -243,10 +269,12 @@ def run_pipeline_stage(
     next_chan: P2PChannel | None,
     seed: int = 2026,
     mixed_precision: bool = True,
+    layer_split: list[int] | None = None,
+    wire_dtype: str = "f32le",
 ) -> dict:
     """Execute one stage of an S-stage 1F1B Pipeline Causal Transformer on Metal/Vulkan."""
     full_weights = init_full_transformer_weights(spec, seed=seed)
-    layer_range = partition_layers(spec.layers, num_stages)[stage_id]
+    layer_range = partition_layers(spec.layers, num_stages, stage_counts=layer_split)[stage_id]
     weights = stage_weight_slice(full_weights, stage_id, num_stages, layer_range)
     del full_weights
     param_count = sum(a.size for a in weights.values())
@@ -321,7 +349,7 @@ def run_pipeline_stage(
                         total_gpu_s += ex.run_compiled_prefix(compiled, fwd_ops)
                         h_out = ex.read_compiled_view(compiled, fwd_out_id)
                         tc0 = time.perf_counter()
-                        next_chan.send(h_out, dtype="f32le")
+                        next_chan.send(h_out, dtype=wire_dtype)
                         total_comm_s += time.perf_counter() - tc0
                 else:
                     saved = inflight.pop(mb)
@@ -345,7 +373,7 @@ def run_pipeline_stage(
                     if not is_first:
                         dh_in = ex.read_compiled_view(compiled, dh_in_id)
                         tc0 = time.perf_counter()
-                        prev_chan.send(dh_in, dtype="f32le")
+                        prev_chan.send(dh_in, dtype=wire_dtype)
                         total_comm_s += time.perf_counter() - tc0
 
             # Adam update on accumulated microbatch gradients

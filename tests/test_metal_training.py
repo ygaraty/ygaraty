@@ -248,6 +248,46 @@ class MetalTrainingParityTests(unittest.TestCase):
         for a, b in zip(ref["losses"], out[2]["losses"]):
             self.assertAlmostEqual(a, b, delta=1e-4)
 
+    def test_alpa_uneven_layer_split_and_long_context_mha(self):
+        import math
+        from ygaraty.compiler.tasks import Input, Task
+        from ygaraty.training.lan_1f1b_transformer import partition_layers
+        from ygaraty.training.transformer import StepPlan
+
+        ranges = partition_layers(21, 3, stage_capacities=[3.1, 1.6, 1.0])
+        self.assertEqual([b - a for a, b in ranges], [11, 6, 4])
+        self.assertEqual(ranges[-1][1], 21)
+
+        # Verify T=512 causal MHA (exercises T > 256 path in row_fast_f32)
+        rng = np.random.default_rng(19)
+        B, T, H, Dh = 1, 512, 2, 64
+        D = H * Dh
+        qkv = rng.standard_normal((B * T, 3 * D)) * 0.2
+        dO = rng.standard_normal((B * T, D)) * 0.2
+        scale = 1.0 / math.sqrt(Dh)
+        q = qkv[:, :D].reshape(B, T, H, Dh).transpose(0, 2, 1, 3)
+        k = qkv[:, D : 2 * D].reshape(B, T, H, Dh).transpose(0, 2, 1, 3)
+        v = qkv[:, 2 * D :].reshape(B, T, H, Dh).transpose(0, 2, 1, 3)
+        mask = np.triu(np.ones((T, T), dtype=bool), k=1)
+        scores = np.where(mask, -1e9, np.matmul(q, k.transpose(0, 1, 3, 2)) * scale)
+        scores -= scores.max(axis=-1, keepdims=True)
+        probs = np.exp(scores)
+        probs /= probs.sum(axis=-1, keepdims=True)
+        out_ref = np.matmul(probs, v).transpose(0, 2, 1, 3).reshape(B * T, D)
+
+        tasks = [
+            Task("o", "mha_causal_fwd", [Input("qkv")], (B * T, D), {"seq_len": T, "head_dim": Dh, "scale": scale}),
+            Task("dqkv", "mha_causal_bwd", [Input("qkv"), Input("dO")], (B * T, 3 * D), {"seq_len": T, "head_dim": Dh, "scale": scale}),
+            Task("z", "sum", [Input("o")], (1, 1)),
+        ]
+        plan = StepPlan(tasks, {"dO": dO}, {"qkv": "qkv"}, {"qkv": "dqkv", "m_o": "o"}, "z", 1, {"m": {"o": "m_o"}, "v": {}})
+        ex = MetalTrainingExecutor(mixed_precision=False)
+        try:
+            _, out_m, _, _ = ex.run_round([plan], {"qkv": qkv}, {"m": {"o": np.zeros((B * T, D))}, "v": {}})
+        finally:
+            ex.close()
+        np.testing.assert_allclose(out_m["m"]["o"], out_ref, rtol=1e-5, atol=1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,7 +15,7 @@ MAX_HEADER = 4 * 1024 * 1024
 CONTENT_TYPE = "application/vnd.ygaraty.tensor"
 
 
-_DTYPES = {"f64le": ("<f8", 8), "f32le": ("<f4", 4)}
+_DTYPES = {"f64le": ("<f8", 8), "f32le": ("<f4", 4), "f16le": ("<f2", 2)}
 
 
 def encode(metadata, tensors=None, *, dtypes=None):

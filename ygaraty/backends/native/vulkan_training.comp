@@ -556,8 +556,8 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 shared float s0[256];
 shared float s1[256];
-shared float s_lse[256];
-shared float s_d[256];
+shared float s_lse[2048];
+shared float s_d[2048];
 
 void main() {
     uint tg_id = gl_WorkGroupID.x;

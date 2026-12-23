@@ -693,6 +693,16 @@ if (!dropped) throw Error('Result retry was not exercised');
         for k, expected in tensors.items():
             np.testing.assert_array_equal(out_tensors[k], expected)
 
+        # Verify f16le wire quantization (2x smaller frames, < 1e-3 precision)
+        frames_f16 = tensor_transport.encode_chunked(
+            meta, tensors, dtypes={k: "f16le" for k in tensors}, max_chunk_bytes=2500
+        )
+        self.assertLess(sum(len(f) for f in frames_f16), sum(len(f) for f in frames))
+        m16, t16 = tensor_transport.decode_chunked(frames_f16)
+        self.assertEqual(m16, meta)
+        for k, expected in tensors.items():
+            np.testing.assert_allclose(t16[k], expected, rtol=2e-3, atol=2e-3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -207,7 +207,7 @@ int yg_train_execute_ops(void *raw_ctx, const YGTrainOp *ops, uint32_t num_ops) 
                     fast_groups = op->u.point.m;
                 } else if (op_code == 21u && op->u.point.aux_index == 1u) {
                     fast_groups = (op->u.point.n + 255u) / 256u;
-                } else if ((op_code == 25u || op_code == 26u) && op->u.point.count > 0u && op->u.point.count <= 256u && op->u.point.aux_index > 0u && op->u.point.aux_index <= 64u) {
+                } else if ((op_code == 25u || op_code == 26u) && op->u.point.count > 0u && op->u.point.count <= 2048u && op->u.point.aux_index > 0u && op->u.point.aux_index <= 64u) {
                     uint32_t T = op->u.point.count;
                     uint32_t Dh = op->u.point.aux_index;
                     uint32_t D = (op_code == 25u) ? op->u.point.n : op->u.point.b.cols;
