@@ -64,10 +64,13 @@ typedef struct {
 @property (nonatomic, strong) id<MTLComputePipelineState> psoMatmulF32;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoMatmulF16;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoConv;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoCastF16;
 @property (nonatomic, strong) id<MTLBuffer> arena;
+@property (nonatomic, strong) id<MTLBuffer> f16Scratch;
 @property (nonatomic, strong) id<MTLBuffer> targets;
 @property (nonatomic, strong) id<MTLBuffer> fault;
 @property (nonatomic, assign) size_t arenaCapacity;
+@property (nonatomic, assign) size_t f16ScratchCapacity;
 @property (nonatomic, assign) size_t targetsCapacity;
 @end
 
@@ -116,9 +119,10 @@ void *yg_train_ctx_create(const char *metal_path) {
         ctx.psoMatmulF32 = make_pso(dev, lib, @"matmul_simd_f32");
         ctx.psoMatmulF16 = make_pso(dev, lib, @"matmul_simd_f16_accum_f32");
         ctx.psoConv = make_pso(dev, lib, @"conv_f32");
+        ctx.psoCastF16 = make_pso(dev, lib, @"cast_f32_to_f16");
         ctx.fault = [dev newBufferWithLength:sizeof(uint32_t)
                                      options:MTLResourceStorageModeShared];
-        if (!ctx.psoPoint || !ctx.psoMatmulF32 || !ctx.psoMatmulF16 || !ctx.psoConv || !ctx.fault) {
+        if (!ctx.psoPoint || !ctx.psoMatmulF32 || !ctx.psoMatmulF16 || !ctx.psoConv || !ctx.psoCastF16 || !ctx.fault) {
             return NULL;
         }
         return (__bridge_retained void *)ctx;
@@ -201,12 +205,14 @@ int yg_train_execute_ops(void *raw_ctx, const YGTrainOp *ops, uint32_t num_ops) 
                 [enc dispatchThreads:grid threadsPerThreadgroup:tg];
             } else if (op->kind == 1 || op->kind == 2) {
                 const YGPointDims *d = &op->u.point;
-                // Use Apple MPSMatrixMultiplication for large contiguous FP32 GEMMs (~2+ TFLOP/s on M1).
-                BOOL use_mps = (op->kind == 1 && d->m >= 64 && d->n >= 64 && d->k >= 64 &&
-                                d->a.rows == d->m && d->a.cols == d->k &&
-                                d->b.rows == d->k && d->b.cols == d->n &&
-                                d->dest.rows == d->m && d->dest.cols == d->n);
-                if (use_mps) {
+                // Use Apple MPSMatrixMultiplication for large contiguous GEMMs:
+                // kind==1: FP32 (~1.0 TFLOP/s on M1)
+                // kind==2: FP16 inputs + FP32 output/accum (~1.8-2.2+ TFLOP/s on M1!)
+                BOOL contiguous = (d->m >= 64 && d->n >= 64 && d->k >= 64 &&
+                                   d->a.rows == d->m && d->a.cols == d->k &&
+                                   d->b.rows == d->k && d->b.cols == d->n &&
+                                   d->dest.rows == d->m && d->dest.cols == d->n);
+                if (contiguous && op->kind == 1) {
                     if (enc) { [enc endEncoding]; enc = nil; }
                     MPSMatrixDescriptor *descA = [MPSMatrixDescriptor
                         matrixDescriptorWithRows:d->m columns:d->k
@@ -225,6 +231,59 @@ int yg_train_execute_ops(void *raw_ctx, const YGTrainOp *ops, uint32_t num_ops) 
                                                              descriptor:descA];
                     MPSMatrix *matB = [[MPSMatrix alloc] initWithBuffer:ctx.arena
                                                                  offset:(size_t)d->b.offset * sizeof(float)
+                                                             descriptor:descB];
+                    MPSMatrix *matC = [[MPSMatrix alloc] initWithBuffer:ctx.arena
+                                                                 offset:(size_t)d->dest.offset * sizeof(float)
+                                                             descriptor:descC];
+                    MPSMatrixMultiplication *mm = [[MPSMatrixMultiplication alloc]
+                        initWithDevice:ctx.device
+                         transposeLeft:NO transposeRight:NO
+                            resultRows:d->m resultColumns:d->n interiorColumns:d->k
+                                 alpha:1.0 beta:0.0];
+                    [mm encodeToCommandBuffer:cmd leftMatrix:matA rightMatrix:matB resultMatrix:matC];
+                } else if (contiguous && op->kind == 2 && d->a.stride == d->k && d->b.stride == d->n) {
+                    uint32_t elemsA = d->m * d->k;
+                    uint32_t elemsB = d->k * d->n;
+                    uint32_t offB_h = (elemsA + 15u) & ~15u;
+                    size_t needBytes = (size_t)(offB_h + elemsB) * sizeof(uint16_t);
+                    if (!ctx.f16Scratch || ctx.f16ScratchCapacity < needBytes) {
+                        size_t alloc = needBytes < 4096 ? 4096 : needBytes;
+                        ctx.f16Scratch = [ctx.device newBufferWithLength:alloc
+                                                                 options:MTLResourceStorageModePrivate];
+                        ctx.f16ScratchCapacity = alloc;
+                    }
+                    // Cast A and B to FP16 on GPU in the same command buffer
+                    ENSURE_ENC();
+                    [enc setComputePipelineState:ctx.psoCastF16];
+                    [enc setBuffer:ctx.arena offset:0 atIndex:0];
+                    [enc setBuffer:ctx.f16Scratch offset:0 atIndex:1];
+                    uint32_t cfgA[3] = {d->a.offset, 0u, elemsA};
+                    [enc setBytes:cfgA length:sizeof(cfgA) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(elemsA, 1, 1)
+                   threadsPerThreadgroup:MTLSizeMake(elemsA < 256 ? elemsA : 256, 1, 1)];
+                    uint32_t cfgB[3] = {d->b.offset, offB_h, elemsB};
+                    [enc setBytes:cfgB length:sizeof(cfgB) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(elemsB, 1, 1)
+                   threadsPerThreadgroup:MTLSizeMake(elemsB < 256 ? elemsB : 256, 1, 1)];
+                    [enc endEncoding]; enc = nil;
+
+                    MPSMatrixDescriptor *descA = [MPSMatrixDescriptor
+                        matrixDescriptorWithRows:d->m columns:d->k
+                                        rowBytes:(size_t)d->k * sizeof(uint16_t)
+                                        dataType:MPSDataTypeFloat16];
+                    MPSMatrixDescriptor *descB = [MPSMatrixDescriptor
+                        matrixDescriptorWithRows:d->k columns:d->n
+                                        rowBytes:(size_t)d->n * sizeof(uint16_t)
+                                        dataType:MPSDataTypeFloat16];
+                    MPSMatrixDescriptor *descC = [MPSMatrixDescriptor
+                        matrixDescriptorWithRows:d->m columns:d->n
+                                        rowBytes:(size_t)d->dest.stride * sizeof(float)
+                                        dataType:MPSDataTypeFloat32];
+                    MPSMatrix *matA = [[MPSMatrix alloc] initWithBuffer:ctx.f16Scratch
+                                                                 offset:0
+                                                             descriptor:descA];
+                    MPSMatrix *matB = [[MPSMatrix alloc] initWithBuffer:ctx.f16Scratch
+                                                                 offset:(size_t)offB_h * sizeof(uint16_t)
                                                              descriptor:descB];
                     MPSMatrix *matC = [[MPSMatrix alloc] initWithBuffer:ctx.arena
                                                                  offset:(size_t)d->dest.offset * sizeof(float)

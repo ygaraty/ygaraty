@@ -6,14 +6,14 @@ import numpy as np
 
 from ygaraty.backends.native.metal_training import (
     MetalTrainingExecutor,
-    is_metal_available,
+    is_native_training_available,
 )
 from ygaraty.training.convnet_webgpu import ConvBatch, ConvNetRecipe
 from ygaraty.training.coordinator import Assignment
 from ygaraty.training.trainer import Trainer
 
 
-@unittest.skipUnless(is_metal_available(), "Requires Apple Silicon Metal")
+@unittest.skipUnless(is_native_training_available(), "Requires Apple Metal or Linux Vulkan")
 class MetalTrainingParityTests(unittest.TestCase):
     def _check_parity(self, optimizer_kind, *, steps=4, batch_size=4, tol=5e-5):
         rng = np.random.default_rng(2026)

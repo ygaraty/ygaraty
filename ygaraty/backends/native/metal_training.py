@@ -12,6 +12,7 @@ import ctypes
 import hashlib
 import os
 import platform
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass
@@ -24,6 +25,8 @@ from .native_build import default_cache_root
 NATIVE_DIR = Path(__file__).resolve().parent
 METAL_SRC = NATIVE_DIR / "metal_training.metal"
 OBJC_SRC = NATIVE_DIR / "metal_training.m"
+VULKAN_COMP = NATIVE_DIR / "vulkan_training.comp"
+VULKAN_C = NATIVE_DIR / "vulkan_training.c"
 
 POINT_OPS = {
     "copy": 0,
@@ -125,7 +128,69 @@ class YGTrainOp(ctypes.Structure):
 
 
 def is_metal_available() -> bool:
-    return platform.system() == "Darwin" and platform.machine() == "arm64"
+    return (
+        platform.system() == "Darwin"
+        and platform.machine() == "arm64"
+        and shutil.which("clang") is not None
+    )
+
+
+def is_vulkan_available() -> bool:
+    return (
+        platform.system() == "Linux"
+        and shutil.which("glslc") is not None
+        and shutil.which("gcc") is not None
+    )
+
+
+def is_native_training_available() -> bool:
+    return is_metal_available() or is_vulkan_available()
+
+
+def _build_vulkan_so() -> tuple[Path, Path]:
+    h = hashlib.sha256()
+    for path in (VULKAN_C, VULKAN_COMP):
+        h.update(path.read_bytes())
+    digest = h.hexdigest()[:12]
+    out_dir = default_cache_root() / f"vulkan-training-{digest}"
+    spv_dir = out_dir / "spv"
+    so_path = out_dir / "libvulkan_training.so"
+    if so_path.is_file() and (spv_dir / "point_f32.spv").is_file():
+        return so_path, spv_dir
+    spv_dir.mkdir(parents=True, exist_ok=True)
+    for shader in ("point_f32", "matmul_f32", "matmul_f16", "conv_f32"):
+        subprocess.run(
+            [
+                "glslc",
+                "--target-env=vulkan1.2",
+                "-O",
+                f"-DSHADER_{shader}",
+                str(VULKAN_COMP),
+                "-o",
+                str(spv_dir / f"{shader}.spv"),
+            ],
+            check=True,
+        )
+    tmp = so_path.with_suffix(".tmp.so")
+    subprocess.run(
+        [
+            "gcc",
+            "-O3",
+            "-shared",
+            "-fPIC",
+            "-Wall",
+            "-Wno-unused-function",
+            f"-I{NATIVE_DIR}",
+            str(VULKAN_C),
+            "-o",
+            str(tmp),
+            "-lvulkan",
+            "-lm",
+        ],
+        check=True,
+    )
+    os.replace(tmp, so_path)
+    return so_path, spv_dir
 
 
 def _build_dylib() -> Path:
@@ -238,14 +303,27 @@ def _state_refs(plan):
 
 
 class MetalTrainingExecutor:
-    """Native Metal GPU executor for full-round resident Tape training."""
+    """Native Metal / Vulkan GPU executor for full-round resident Tape training."""
 
-    def __init__(self, *, mixed_precision: bool = False):
-        if not is_metal_available():
-            raise RuntimeError("Apple Silicon Metal is not available")
+    def __init__(self, *, mixed_precision: bool = False, backend: str = "auto"):
+        if backend == "auto":
+            if is_metal_available():
+                backend = "metal"
+            elif is_vulkan_available():
+                backend = "vulkan"
+            else:
+                raise RuntimeError("Neither Apple Metal nor Linux Vulkan toolchain is available")
+        self.backend = backend
         self.mixed_precision = mixed_precision
-        dylib = _build_dylib()
-        self._lib = ctypes.CDLL(str(dylib))
+        if backend == "metal":
+            lib_path = _build_dylib()
+            init_arg = str(METAL_SRC).encode("utf-8")
+        elif backend == "vulkan":
+            lib_path, spv_dir = _build_vulkan_so()
+            init_arg = str(spv_dir).encode("utf-8")
+        else:
+            raise ValueError(f"Unknown backend: {backend}")
+        self._lib = ctypes.CDLL(str(lib_path))
         self._lib.yg_train_ctx_create.argtypes = [ctypes.c_char_p]
         self._lib.yg_train_ctx_create.restype = ctypes.c_void_p
         self._lib.yg_train_ctx_destroy.argtypes = [ctypes.c_void_p]
@@ -263,9 +341,9 @@ class MetalTrainingExecutor:
         ]
         self._lib.yg_train_execute_ops.restype = ctypes.c_int
 
-        self._ctx = self._lib.yg_train_ctx_create(str(METAL_SRC).encode("utf-8"))
+        self._ctx = self._lib.yg_train_ctx_create(init_arg)
         if not self._ctx:
-            raise RuntimeError("Failed to initialize Metal training context")
+            raise RuntimeError(f"Failed to initialize {backend} training context")
         self.device_name = self._lib.yg_train_device_name(self._ctx).decode("utf-8")
 
     def close(self):

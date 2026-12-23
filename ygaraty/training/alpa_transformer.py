@@ -21,7 +21,7 @@ import numpy as np
 
 from ygaraty.backends.native.metal_training import (
     MetalTrainingExecutor,
-    is_metal_available,
+    is_native_training_available,
 )
 from ygaraty.compiler.tasks import Input, Task
 from ygaraty.compiler.training_planner import (
@@ -431,8 +431,8 @@ def run_hybrid_diloco_metal_training(
     outer_momentum: float = 0.9,
 ) -> dict:
     """Train a Causal Transformer across K islands on Native Metal + YGT1 f32le DiLoCo."""
-    if not is_metal_available():
-        raise RuntimeError("Native Metal required")
+    if not is_native_training_available():
+        raise RuntimeError("Native Metal or Vulkan GPU required")
     data = np.frombuffer(corpus_bytes, dtype=np.uint8).astype(np.int64)
     if data.size < cfg.seq_len + 2:
         raise ValueError("Corpus too small for sequence length")

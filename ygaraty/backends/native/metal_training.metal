@@ -217,6 +217,17 @@ kernel void matmul_simd_f16_accum_f32(
     }
 }
 
+// Fast vectorized FP32 -> FP16 conversion for MPS mixed-precision GEMM
+kernel void cast_f32_to_f16(
+    device const float *src [[buffer(0)]],
+    device half *dst [[buffer(1)]],
+    constant uint3 &cfg [[buffer(2)]], // x=src_offset, y=dst_offset, z=count
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= cfg.z) return;
+    dst[cfg.y + gid] = half(src[cfg.x + gid]);
+}
+
 // Pointwise, reduction, loss, norm, softmax, and optimizer kernels (FP32)
 // Op codes match RESIDENT_OPS + Transformer extensions:
 // 0: copy, 1: add, 2: mul, 3: scale, 4: relu, 5: relu_backward,
