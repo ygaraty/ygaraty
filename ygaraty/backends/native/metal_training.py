@@ -56,6 +56,8 @@ POINT_OPS = {
     "embedding": 22,
     "embedding_backward": 23,
     "causal_mask": 24,
+    "mha_causal_fwd": 25,
+    "mha_causal_bwd": 26,
 }
 
 CONV_OPS = {
@@ -155,10 +157,10 @@ def _build_vulkan_so() -> tuple[Path, Path]:
     out_dir = default_cache_root() / f"vulkan-training-{digest}"
     spv_dir = out_dir / "spv"
     so_path = out_dir / "libvulkan_training.so"
-    if so_path.is_file() and (spv_dir / "point_f32.spv").is_file():
+    if so_path.is_file() and (spv_dir / "row_fast_f32.spv").is_file():
         return so_path, spv_dir
     spv_dir.mkdir(parents=True, exist_ok=True)
-    for shader in ("point_f32", "matmul_f32", "matmul_f16", "conv_f32"):
+    for shader in ("point_f32", "row_fast_f32", "matmul_f32", "matmul_f16", "conv_f32"):
         subprocess.run(
             [
                 "glslc",
@@ -393,6 +395,8 @@ class MetalTrainingExecutor:
                 if op_code == 16
                 else attrs.get("label_smoothing", 0.0)
                 if op_code in (14, 15)
+                else attrs.get("scale", 0.0)
+                if op_code in (25, 26)
                 else attrs.get("learning_rate", 0.0)
             )
             beta1 = float(attrs.get("beta1", 0.0))
@@ -404,10 +408,14 @@ class MetalTrainingExecutor:
             ignore_u32 = 0xFFFFFFFF if ignore is None else int(ignore)
             count = int(
                 attrs.get(
-                    "count",
-                    sum(1 for x in t_arr if x != ignore) if t_arr is not None else 0,
+                    "seq_len",
+                    attrs.get(
+                        "count",
+                        sum(1 for x in t_arr if x != ignore) if t_arr is not None else 0,
+                    ),
                 )
             )
+            aux_index = int(attrs.get("head_dim", attrs.get("index", 0)))
             dims = YGPointDims(
                 m=dest.shape[0],
                 n=dest.shape[1],
@@ -426,7 +434,7 @@ class MetalTrainingExecutor:
                 count=count,
                 ignore_index=ignore_u32,
                 targets_offset=targets_offset,
-                aux_index=int(attrs.get("index", 0)),
+                aux_index=aux_index,
             )
             op = YGTrainOp(kind=0)
             op.u.point = dims
@@ -594,6 +602,7 @@ class MetalTrainingExecutor:
         losses = [float(arena_np[v.offset]) for v in loss_views]
         stats = dict(
             device=self.device_name,
+            backend=self.backend,
             mixed_precision=self.mixed_precision,
             gpu_tasks=len(ops),
             matmul_tasks=matmul_count,
@@ -602,3 +611,200 @@ class MetalTrainingExecutor:
             total_seconds=time.perf_counter() - t_start,
         )
         return final_weights, final_moments, losses, stats
+
+    def compile_step_schedule(self, plan, weights, moments):
+        """Compile a single StepPlan once into a reusable YGTrainOp C array + arena layout."""
+        arena = _ArenaAllocator()
+        zero = arena.take((1, 1))
+        ops: list[YGTrainOp] = []
+        weight_in_views = {n: arena.take_fresh(arr.shape) for n, arr in weights.items()}
+        moment_in_views = {
+            kind: {n: arena.take_fresh(arr.shape) for n, arr in moments[kind].items()}
+            for kind in ("m", "v")
+        }
+        const_in_views = {
+            cid: arena.take_fresh(arr.shape) for cid, arr in plan.constants.items()
+        }
+        targets_list: list[int] = []
+        adam_op_indices: list[tuple[int, float, float]] = []
+        matmul_kind = 2 if self.mixed_precision else 1
+        matmul_count = 0
+
+        def emit_point(op_code, args, dest: _View, attrs=None, targets_offset=0):
+            attrs = attrs or {}
+            a = args[0] if len(args) > 0 else zero
+            b = args[1] if len(args) > 1 else zero
+            c = args[2] if len(args) > 2 else zero
+            p0 = float(
+                attrs.get("factor", 0.0)
+                if op_code == 3
+                else attrs.get("clip_norm", 0.0)
+                if op_code == 16
+                else attrs.get("label_smoothing", 0.0)
+                if op_code in (14, 15)
+                else attrs.get("scale", 0.0)
+                if op_code in (25, 26)
+                else attrs.get("learning_rate", 0.0)
+            )
+            beta1 = float(attrs.get("beta1", 0.0))
+            beta2 = float(attrs.get("beta2", 0.0))
+            eps = float(attrs.get("epsilon", 0.0))
+            step_num = int(attrs.get("step", 1))
+            t_arr = attrs.get("targets")
+            ignore = attrs.get("ignore_index")
+            ignore_u32 = 0xFFFFFFFF if ignore is None else int(ignore)
+            count = int(
+                attrs.get(
+                    "seq_len",
+                    attrs.get(
+                        "count",
+                        sum(1 for x in t_arr if x != ignore) if t_arr is not None else 0,
+                    ),
+                )
+            )
+            aux_index = int(attrs.get("head_dim", attrs.get("index", 0)))
+            dims = YGPointDims(
+                m=dest.shape[0],
+                n=dest.shape[1],
+                k=a.shape[1],
+                op=op_code,
+                a=a.to_c(),
+                b=b.to_c(),
+                c=c.to_c(),
+                dest=dest.to_c(),
+                p0=p0,
+                p1=beta1,
+                p2=beta2,
+                p3=eps,
+                p4=float(1.0 - beta1**step_num) if beta1 else 1.0,
+                p5=float(1.0 - beta2**step_num) if beta2 else 1.0,
+                count=count,
+                ignore_index=ignore_u32,
+                targets_offset=targets_offset,
+                aux_index=aux_index,
+            )
+            op = YGTrainOp(kind=0)
+            op.u.point = dims
+            if op_code == 13:
+                adam_op_indices.append((len(ops), beta1, beta2))
+            ops.append(op)
+
+        refs = _state_refs(plan)
+        values: dict[str, _View] = {}
+        for cid, v in const_in_views.items():
+            values[cid] = arena.retain(v)
+        for name, pid in plan.parameters.items():
+            values[pid] = arena.retain(weight_in_views[name])
+        for kind in ("m", "v"):
+            for name, sid in refs[kind].items():
+                values[sid] = arena.retain(moment_in_views[kind][name])
+
+        keep = {plan.loss, *plan.updates.values()}
+        remaining: dict[str, int] = {}
+        for t in plan.tasks:
+            for dep in {inp.value for inp in t.inputs}:
+                remaining[dep] = remaining.get(dep, 0) + 1
+
+        for t in plan.tasks:
+            args = [values[inp.value].portion(inp.region) for inp in t.inputs]
+            shape = (int(t.shape[0]), int(t.shape[1]))
+            if t.op in ("assemble", "add_many") and len(args) == 1 and args[0].shape == shape:
+                out = arena.retain(args[0])
+            elif t.op == "add_many":
+                out = arena.retain(args[0])
+                for arg in args[1:]:
+                    nxt = arena.take(shape)
+                    emit_point(1, [out, arg], nxt)
+                    arena.release(out)
+                    out = nxt
+            elif t.op == "matmul":
+                out = arena.take(shape)
+                dims = YGPointDims(
+                    m=shape[0],
+                    n=shape[1],
+                    k=args[0].shape[1],
+                    op=0,
+                    a=args[0].to_c(),
+                    b=args[1].to_c(),
+                    c=zero.to_c(),
+                    dest=out.to_c(),
+                )
+                op = YGTrainOp(kind=matmul_kind)
+                op.u.point = dims
+                ops.append(op)
+                matmul_count += 1
+            elif t.op in POINT_OPS:
+                out = arena.take(shape)
+                t_offset = 0
+                if "targets" in t.attrs:
+                    t_offset = len(targets_list)
+                    targets_list.extend(int(x) for x in t.attrs["targets"])
+                elif "ids" in t.attrs:
+                    t_offset = len(targets_list)
+                    targets_list.extend(int(x) for x in t.attrs["ids"])
+                emit_point(POINT_OPS[t.op], args, out, t.attrs, t_offset)
+            else:
+                raise NotImplementedError(f"Unsupported op in compiled schedule: {t.op}")
+
+            values[t.id] = out
+            for dep in {inp.value for inp in t.inputs}:
+                remaining[dep] -= 1
+                if remaining[dep] == 0 and dep not in keep:
+                    arena.release(values.pop(dep))
+            if remaining.get(t.id, 0) == 0 and t.id not in keep:
+                arena.release(values.pop(t.id))
+
+        # Copy updated weights & moments back into their in-place input slots so
+        # subsequent steps run 100% resident on GPU with ZERO host weight copies!
+        loss_view = values[plan.loss]
+        for name, pid in plan.parameters.items():
+            emit_point(0, [values[plan.updates[pid]]], weight_in_views[name])
+        for kind in ("m", "v"):
+            for name, sid in refs[kind].items():
+                emit_point(0, [values[plan.updates[sid]]], moment_in_views[kind][name])
+
+        c_ops = (YGTrainOp * len(ops))(*ops)
+        arena_ptr = self._lib.yg_train_ensure_arena(self._ctx, arena.cursor)
+        arena_np = np.ctypeslib.as_array(arena_ptr, shape=(arena.cursor,))
+        arena_np[0] = 0.0
+        for name, v in weight_in_views.items():
+            flat = np.asarray(weights[name], dtype=np.float32).ravel()
+            arena_np[v.offset : v.offset + flat.size] = flat
+        for kind in ("m", "v"):
+            for name, v in moment_in_views[kind].items():
+                flat = np.asarray(moments[kind][name], dtype=np.float32).ravel()
+                arena_np[v.offset : v.offset + flat.size] = flat
+        for cid, v in const_in_views.items():
+            flat = np.asarray(plan.constants[cid], dtype=np.float32).ravel()
+            arena_np[v.offset : v.offset + flat.size] = flat
+
+        t_len = max(1, len(targets_list))
+        targets_ptr = self._lib.yg_train_ensure_targets(self._ctx, t_len)
+        targets_np = np.ctypeslib.as_array(targets_ptr, shape=(t_len,))
+        if targets_list:
+            targets_np[: len(targets_list)] = np.asarray(targets_list, dtype=np.uint32)
+
+        return dict(
+            c_ops=c_ops,
+            num_ops=len(ops),
+            matmul_count=matmul_count,
+            arena_bytes=arena.cursor * 4,
+            arena_np=arena_np,
+            targets_np=targets_np,
+            loss_offset=loss_view.offset,
+            weight_views=weight_in_views,
+            adam_op_indices=adam_op_indices,
+        )
+
+    def step_compiled(self, compiled: dict, step_num: int) -> tuple[float, float]:
+        """Run one compiled step in-place on GPU with zero Python graph overhead."""
+        c_ops = compiled["c_ops"]
+        for idx, b1, b2 in compiled["adam_op_indices"]:
+            c_ops[idx].u.point.p4 = float(1.0 - b1**step_num) if b1 else 1.0
+            c_ops[idx].u.point.p5 = float(1.0 - b2**step_num) if b2 else 1.0
+        t0 = time.perf_counter()
+        rc = self._lib.yg_train_execute_ops(self._ctx, c_ops, compiled["num_ops"])
+        dt = time.perf_counter() - t0
+        if rc != 0:
+            raise RuntimeError(f"Compiled GPU step failed with code {rc}")
+        return float(compiled["arena_np"][compiled["loss_offset"]]), dt

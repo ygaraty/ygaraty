@@ -673,6 +673,26 @@ if (!dropped) throw Error('Result retry was not exercised');
                 session.metrics[-1]["worker_stats"]["worker-0"]["gpu_tasks"], 0
             )
 
+    def test_chunked_ygt1_roundtrip(self):
+        rng = np.random.default_rng(123)
+        tensors = {
+            f"w{i}": rng.standard_normal((16, 16)).astype(np.float32)
+            for i in range(6)
+        }
+        meta = {"tier": "100m", "round": 3}
+        frames = tensor_transport.encode_chunked(
+            meta,
+            tensors,
+            dtypes={k: "f32le" for k in tensors},
+            max_chunk_bytes=2500,
+        )
+        self.assertGreater(len(frames), 1)
+        out_meta, out_tensors = tensor_transport.decode_chunked(frames)
+        self.assertEqual(out_meta, meta)
+        self.assertEqual(set(out_tensors), set(tensors))
+        for k, expected in tensors.items():
+            np.testing.assert_array_equal(out_tensors[k], expected)
+
 
 if __name__ == "__main__":
     unittest.main()

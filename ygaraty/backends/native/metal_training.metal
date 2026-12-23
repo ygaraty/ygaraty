@@ -235,7 +235,8 @@ kernel void cast_f32_to_f16(
 // 11: adam_m, 12: adam_v, 13: adam_update, 14: cross_entropy, 15: ce_backward,
 // 16: clip_gradient, 17: sgd, 18: softmax, 19: softmax_backward,
 // 20: layer_norm, 21: layer_norm_backward, 22: embedding, 23: embedding_backward,
-// 24: causal_mask
+// 24: causal_mask, 25: mha_causal_fwd (a=QKV[BT,3D] -> dest=O[BT,D]),
+// 26: mha_causal_bwd (a=QKV[BT,3D], b=dO[BT,D] -> dest=dQKV[BT,3D])
 kernel void point_f32(
     device float *arena [[buffer(0)]],
     constant PointDims &d [[buffer(1)]],
@@ -385,6 +386,132 @@ kernel void point_f32(
         uint seq_len = d.a.cols;
         uint q_pos = row % seq_len;
         value = (col > q_pos) ? -1e9f : arena[at_view(d.a, row, col)];
+    } else if (op == 25u) {
+        // Fused batched multi-head causal attention forward (zero score VRAM):
+        // a = QKV (B*T, 3*D), dest = O (B*T, D), count = T, aux_index = Dh, p0 = 1/sqrt(Dh)
+        uint T = d.count;
+        uint Dh = d.aux_index;
+        uint D = d.n;
+        uint b_base = (row / T) * T;
+        uint q_pos = row % T;
+        uint h_off = (col / Dh) * Dh;
+        float max_s = -INFINITY;
+        for (uint k_pos = 0u; k_pos <= q_pos; k_pos++) {
+            float dot = 0.0f;
+            uint k_row = b_base + k_pos;
+            for (uint j = 0u; j < Dh; j++) {
+                dot += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
+            }
+            dot *= d.p0;
+            if (dot > max_s) max_s = dot;
+        }
+        float sum_e = 0.0f;
+        float acc = 0.0f;
+        for (uint k_pos = 0u; k_pos <= q_pos; k_pos++) {
+            float dot = 0.0f;
+            uint k_row = b_base + k_pos;
+            for (uint j = 0u; j < Dh; j++) {
+                dot += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
+            }
+            float w = exp(dot * d.p0 - max_s);
+            sum_e += w;
+            acc += w * arena[at_view(d.a, k_row, 2u * D + col)];
+        }
+        value = acc / sum_e;
+    } else if (op == 26u) {
+        // Fused batched multi-head causal attention backward (zero score VRAM):
+        // a = QKV (B*T, 3*D), b = dO (B*T, D), dest = dQKV (B*T, 3*D), count = T, aux_index = Dh, p0 = 1/sqrt(Dh)
+        uint T = d.count;
+        uint Dh = d.aux_index;
+        uint D = d.b.cols;
+        uint part = col / D; // 0=dQ, 1=dK, 2=dV
+        uint c = col % D;
+        uint b_base = (row / T) * T;
+        uint pos = row % T;
+        uint h_off = (c / Dh) * Dh;
+        if (part == 0u) {
+            // dQ[b, pos, c]
+            float max_s = -INFINITY;
+            for (uint k_pos = 0u; k_pos <= pos; k_pos++) {
+                float dot = 0.0f;
+                uint k_row = b_base + k_pos;
+                for (uint j = 0u; j < Dh; j++)
+                    dot += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
+                dot *= d.p0;
+                if (dot > max_s) max_s = dot;
+            }
+            float sum_e = 0.0f;
+            float sum_ep = 0.0f;
+            for (uint k_pos = 0u; k_pos <= pos; k_pos++) {
+                float dot = 0.0f;
+                float dp = 0.0f;
+                uint k_row = b_base + k_pos;
+                for (uint j = 0u; j < Dh; j++) {
+                    dot += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
+                    dp += arena[at_view(d.b, row, h_off + j)] * arena[at_view(d.a, k_row, 2u * D + h_off + j)];
+                }
+                float e = exp(dot * d.p0 - max_s);
+                sum_e += e;
+                sum_ep += e * dp;
+            }
+            float d_mean = sum_ep / sum_e;
+            float acc = 0.0f;
+            for (uint k_pos = 0u; k_pos <= pos; k_pos++) {
+                float dot = 0.0f;
+                float dp = 0.0f;
+                uint k_row = b_base + k_pos;
+                for (uint j = 0u; j < Dh; j++) {
+                    dot += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
+                    dp += arena[at_view(d.b, row, h_off + j)] * arena[at_view(d.a, k_row, 2u * D + h_off + j)];
+                }
+                float p = exp(dot * d.p0 - max_s) / sum_e;
+                float ds = p * (dp - d_mean) * d.p0;
+                acc += ds * arena[at_view(d.a, k_row, D + c)];
+            }
+            value = acc;
+        } else {
+            // dK[b, pos, c] (part==1) or dV[b, pos, c] (part==2): sum over q_pos >= pos
+            float acc = 0.0f;
+            for (uint q_pos = pos; q_pos < T; q_pos++) {
+                uint q_row = b_base + q_pos;
+                float max_s = -INFINITY;
+                for (uint kp = 0u; kp <= q_pos; kp++) {
+                    float dot = 0.0f;
+                    uint kr = b_base + kp;
+                    for (uint j = 0u; j < Dh; j++)
+                        dot += arena[at_view(d.a, q_row, h_off + j)] * arena[at_view(d.a, kr, D + h_off + j)];
+                    dot *= d.p0;
+                    if (dot > max_s) max_s = dot;
+                }
+                float sum_e = 0.0f;
+                float sum_ep = 0.0f;
+                float s_pos = 0.0f;
+                float dp_pos = 0.0f;
+                for (uint kp = 0u; kp <= q_pos; kp++) {
+                    float dot = 0.0f;
+                    float dp = 0.0f;
+                    uint kr = b_base + kp;
+                    for (uint j = 0u; j < Dh; j++) {
+                        dot += arena[at_view(d.a, q_row, h_off + j)] * arena[at_view(d.a, kr, D + h_off + j)];
+                        if (part == 1u)
+                            dp += arena[at_view(d.b, q_row, h_off + j)] * arena[at_view(d.a, kr, 2u * D + h_off + j)];
+                    }
+                    float s = dot * d.p0;
+                    float e = exp(s - max_s);
+                    sum_e += e;
+                    if (part == 1u) sum_ep += e * dp;
+                    if (kp == pos) { s_pos = s; dp_pos = dp; }
+                }
+                float p_pos = exp(s_pos - max_s) / sum_e;
+                if (part == 2u) {
+                    acc += p_pos * arena[at_view(d.b, q_row, c)];
+                } else {
+                    float ds = p_pos * (dp_pos - sum_ep / sum_e) * d.p0;
+                    acc += ds * arena[at_view(d.a, q_row, c)];
+                }
+            }
+            value = acc;
+        }
     } else {
         float x = arena[at_view(d.a, row, col)];
         if (op == 0u) value = x;
@@ -530,4 +657,396 @@ kernel void conv_f32(
         atomic_store_explicit(fault, 1u, memory_order_relaxed);
     }
     arena[d.out_offset + i] = sum;
+}
+
+// Fast 256-thread threadgroup kernels for O(N*D) row reductions and O(B*H*T^2*Dh) causal MHA
+kernel void row_fast_f32(
+    device float *arena [[buffer(0)]],
+    constant PointDims &d [[buffer(1)]],
+    device atomic_uint *fault [[buffer(2)]],
+    device const uint *targets [[buffer(3)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup float s0[256];
+    threadgroup float s1[256];
+    uint op = d.op;
+
+    if (op == 14u) {
+        // cross_entropy: 1 threadgroup of 256 threads
+        float total_loss = 0.0f;
+        uint cols = d.a.cols;
+        for (uint r = 0u; r < d.a.rows; r++) {
+            uint t = targets[d.targets_offset + r];
+            if (t == d.ignore_index) continue;
+            float hi = -INFINITY;
+            for (uint j = tid; j < cols; j += 256u) {
+                float x = arena[at_view(d.a, r, j)];
+                if (x > hi) hi = x;
+            }
+            s0[tid] = hi;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint off = 128u; off > 0u; off >>= 1u) {
+                if (tid < off && s0[tid + off] > s0[tid]) s0[tid] = s0[tid + off];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            float highest = s0[0];
+            float se = 0.0f;
+            float sx = 0.0f;
+            for (uint j = tid; j < cols; j += 256u) {
+                float x = arena[at_view(d.a, r, j)] - highest;
+                se += exp(x);
+                sx += x;
+            }
+            s0[tid] = se;
+            s1[tid] = sx;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint off = 128u; off > 0u; off >>= 1u) {
+                if (tid < off) {
+                    s0[tid] += s0[tid + off];
+                    s1[tid] += s1[tid + off];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (tid == 0u) {
+                float logtotal = log(s0[0]);
+                float target_loss = logtotal - (arena[at_view(d.a, r, t)] - highest);
+                float smooth_loss = logtotal - s1[0] / float(cols);
+                total_loss += (1.0f - d.p0) * target_loss + d.p0 * smooth_loss;
+            }
+        }
+        if (tid == 0u) {
+            store_checked(arena, d.dest, 0u, 0u, total_loss / float(d.count), fault);
+        }
+    } else if (op == 15u) {
+        // ce_backward: 1 threadgroup per row
+        uint r = tg_id;
+        uint cols = d.a.cols;
+        uint t = targets[d.targets_offset + r];
+        if (t == d.ignore_index) {
+            for (uint j = tid; j < cols; j += 256u) {
+                store_checked(arena, d.dest, r, j, 0.0f, fault);
+            }
+            return;
+        }
+        float hi = -INFINITY;
+        for (uint j = tid; j < cols; j += 256u) {
+            float x = arena[at_view(d.a, r, j)];
+            if (x > hi) hi = x;
+        }
+        s0[tid] = hi;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint off = 128u; off > 0u; off >>= 1u) {
+            if (tid < off && s0[tid + off] > s0[tid]) s0[tid] = s0[tid + off];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float highest = s0[0];
+        float se = 0.0f;
+        for (uint j = tid; j < cols; j += 256u) {
+            se += exp(arena[at_view(d.a, r, j)] - highest);
+        }
+        s0[tid] = se;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint off = 128u; off > 0u; off >>= 1u) {
+            if (tid < off) s0[tid] += s0[tid + off];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float inv_se = 1.0f / s0[0];
+        float seed_div = arena[at_view(d.b, 0u, 0u)] / float(d.count);
+        float smooth_term = d.p0 / float(cols);
+        for (uint j = tid; j < cols; j += 256u) {
+            float prob = exp(arena[at_view(d.a, r, j)] - highest) * inv_se;
+            float g = prob - smooth_term;
+            if (j == t) g -= (1.0f - d.p0);
+            store_checked(arena, d.dest, r, j, g * seed_div, fault);
+        }
+    } else if (op == 20u) {
+        // layer_norm: 1 threadgroup per row
+        uint r = tg_id;
+        uint cols = d.a.cols;
+        float sum = 0.0f;
+        for (uint j = tid; j < cols; j += 256u) sum += arena[at_view(d.a, r, j)];
+        s0[tid] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint off = 128u; off > 0u; off >>= 1u) {
+            if (tid < off) s0[tid] += s0[tid + off];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float mean = s0[0] / float(cols);
+        float vsum = 0.0f;
+        for (uint j = tid; j < cols; j += 256u) {
+            float diff = arena[at_view(d.a, r, j)] - mean;
+            vsum += diff * diff;
+        }
+        s0[tid] = vsum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint off = 128u; off > 0u; off >>= 1u) {
+            if (tid < off) s0[tid] += s0[tid + off];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float inv = rsqrt(s0[0] / float(cols) + d.p3);
+        for (uint j = tid; j < cols; j += 256u) {
+            float norm = (arena[at_view(d.a, r, j)] - mean) * inv;
+            float outv = norm * arena[at_view(d.b, 0u, j)] + arena[at_view(d.c, 0u, j)];
+            store_checked(arena, d.dest, r, j, outv, fault);
+        }
+    } else if (op == 21u && d.aux_index == 0u) {
+        // layer_norm_backward dx: 1 threadgroup per row
+        uint r = tg_id;
+        uint cols = d.a.cols;
+        float sum = 0.0f;
+        for (uint j = tid; j < cols; j += 256u) sum += arena[at_view(d.a, r, j)];
+        s0[tid] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint off = 128u; off > 0u; off >>= 1u) {
+            if (tid < off) s0[tid] += s0[tid + off];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float mean = s0[0] / float(cols);
+        float vsum = 0.0f;
+        for (uint j = tid; j < cols; j += 256u) {
+            float diff = arena[at_view(d.a, r, j)] - mean;
+            vsum += diff * diff;
+        }
+        s0[tid] = vsum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint off = 128u; off > 0u; off >>= 1u) {
+            if (tid < off) s0[tid] += s0[tid + off];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float inv = rsqrt(s0[0] / float(cols) + d.p3);
+        float gm = 0.0f;
+        float gnm = 0.0f;
+        for (uint j = tid; j < cols; j += 256u) {
+            float norm_j = (arena[at_view(d.a, r, j)] - mean) * inv;
+            float g_j = arena[at_view(d.c, r, j)] * arena[at_view(d.b, 0u, j)];
+            gm += g_j;
+            gnm += g_j * norm_j;
+        }
+        s0[tid] = gm;
+        s1[tid] = gnm;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint off = 128u; off > 0u; off >>= 1u) {
+            if (tid < off) {
+                s0[tid] += s0[tid + off];
+                s1[tid] += s1[tid + off];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float g_mean = s0[0] / float(cols);
+        float g_norm_mean = s1[0] / float(cols);
+        for (uint j = tid; j < cols; j += 256u) {
+            float norm_c = (arena[at_view(d.a, r, j)] - mean) * inv;
+            float g_c = arena[at_view(d.c, r, j)] * arena[at_view(d.b, 0u, j)];
+            store_checked(arena, d.dest, r, j, inv * (g_c - g_mean - norm_c * g_norm_mean), fault);
+        }
+    } else if (op == 21u && d.aux_index == 1u) {
+        // layer_norm_backward dgamma: ceil(D/256) threadgroups of 256 threads
+        uint cols = d.a.cols;
+        uint col = tg_id * 256u + tid;
+        float acc = 0.0f;
+        for (uint r = 0u; r < d.a.rows; r++) {
+            float sum = 0.0f;
+            for (uint j = tid; j < cols; j += 256u) sum += arena[at_view(d.a, r, j)];
+            s0[tid] = sum;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint off = 128u; off > 0u; off >>= 1u) {
+                if (tid < off) s0[tid] += s0[tid + off];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            float mean = s0[0] / float(cols);
+            float vsum = 0.0f;
+            for (uint j = tid; j < cols; j += 256u) {
+                float diff = arena[at_view(d.a, r, j)] - mean;
+                vsum += diff * diff;
+            }
+            s0[tid] = vsum;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint off = 128u; off > 0u; off >>= 1u) {
+                if (tid < off) s0[tid] += s0[tid + off];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            float inv = rsqrt(s0[0] / float(cols) + d.p3);
+            if (col < cols) {
+                float norm = (arena[at_view(d.a, r, col)] - mean) * inv;
+                acc += arena[at_view(d.c, r, col)] * norm;
+            }
+        }
+        if (col < cols) {
+            store_checked(arena, d.dest, 0u, col, acc, fault);
+        }
+    } else if (op == 25u) {
+        // mha_causal_fwd: 1 threadgroup (4x64) per (b, h), 100% coalesced over Dh <= 64, online softmax
+        uint T = d.count;
+        uint Dh = d.aux_index;
+        uint D = d.n;
+        uint H = D / Dh;
+        uint b = tg_id / H;
+        uint h = tg_id % H;
+        uint b_base = b * T;
+        uint h_off = h * Dh;
+        uint row_lane = tid >> 6u;
+        uint d_lane = tid & 63u;
+        uint r0 = row_lane << 6u;
+        uint steps = (T + 3u) >> 2u;
+        for (uint step = 0u; step < steps; step++) {
+            uint q_pos = (step << 2u) + row_lane;
+            bool q_valid = (q_pos < T);
+            uint q_row = b_base + (q_valid ? q_pos : 0u);
+            float q_val = (q_valid && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : 0.0f;
+            float m_val = -INFINITY;
+            float l_val = 0.0f;
+            float o_acc = 0.0f;
+            uint max_k = min(T - 1u, (step << 2u) + 3u);
+            for (uint k_pos = 0u; k_pos <= max_k; k_pos++) {
+                uint k_row = b_base + k_pos;
+                bool active = q_valid && (k_pos <= q_pos);
+                float k_val = (active && d_lane < Dh) ? arena[at_view(d.a, k_row, D + h_off + d_lane)] : 0.0f;
+                s0[r0 + d_lane] = q_val * k_val;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint off = 32u; off > 0u; off >>= 1u) {
+                    if (d_lane < off) s0[r0 + d_lane] += s0[r0 + d_lane + off];
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                if (active) {
+                    float score = s0[r0] * d.p0;
+                    float m_new = (score > m_val) ? score : m_val;
+                    float alpha = exp(m_val - m_new);
+                    float w = exp(score - m_new);
+                    l_val = l_val * alpha + w;
+                    if (d_lane < Dh) {
+                        float v_val = arena[at_view(d.a, k_row, 2u * D + h_off + d_lane)];
+                        o_acc = o_acc * alpha + w * v_val;
+                    }
+                    m_val = m_new;
+                }
+            }
+            if (q_valid && d_lane < Dh) {
+                store_checked(arena, d.dest, q_row, h_off + d_lane, o_acc / l_val, fault);
+            }
+        }
+    } else if (op == 26u) {
+        // mha_causal_bwd: 1 threadgroup (4x64) per (b, h), 100% coalesced over Dh <= 64, register accum
+        threadgroup float s_lse[256];
+        threadgroup float s_d[256];
+        uint T = d.count;
+        uint Dh = d.aux_index;
+        uint D = d.b.cols;
+        uint H = D / Dh;
+        uint b = tg_id / H;
+        uint h = tg_id % H;
+        uint b_base = b * T;
+        uint h_off = h * Dh;
+        uint row_lane = tid >> 6u;
+        uint d_lane = tid & 63u;
+        uint r0 = row_lane << 6u;
+        uint steps = (T + 3u) >> 2u;
+        // Pass 1: compute lse[q_pos], d_dot[q_pos], and dQ[q_pos]
+        for (uint step = 0u; step < steps; step++) {
+            uint q_pos = (step << 2u) + row_lane;
+            bool q_valid = (q_pos < T);
+            uint q_row = b_base + (q_valid ? q_pos : 0u);
+            float q_val = (q_valid && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : 0.0f;
+            float do_val = (q_valid && d_lane < Dh) ? arena[at_view(d.b, q_row, h_off + d_lane)] : 0.0f;
+            float m_val = -INFINITY;
+            float l_val = 0.0f;
+            float ep_val = 0.0f;
+            uint max_k = min(T - 1u, (step << 2u) + 3u);
+            for (uint k_pos = 0u; k_pos <= max_k; k_pos++) {
+                uint k_row = b_base + k_pos;
+                bool active = q_valid && (k_pos <= q_pos);
+                float k_val = (active && d_lane < Dh) ? arena[at_view(d.a, k_row, D + h_off + d_lane)] : 0.0f;
+                float v_val = (active && d_lane < Dh) ? arena[at_view(d.a, k_row, 2u * D + h_off + d_lane)] : 0.0f;
+                s0[r0 + d_lane] = q_val * k_val;
+                s1[r0 + d_lane] = do_val * v_val;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint off = 32u; off > 0u; off >>= 1u) {
+                    if (d_lane < off) {
+                        s0[r0 + d_lane] += s0[r0 + d_lane + off];
+                        s1[r0 + d_lane] += s1[r0 + d_lane + off];
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                if (active) {
+                    float score = s0[r0] * d.p0;
+                    float dp = s1[r0];
+                    float m_new = (score > m_val) ? score : m_val;
+                    float alpha = exp(m_val - m_new);
+                    float w = exp(score - m_new);
+                    l_val = l_val * alpha + w;
+                    ep_val = ep_val * alpha + w * dp;
+                    m_val = m_new;
+                }
+            }
+            float lse = m_val + log(l_val);
+            float d_mean = ep_val / l_val;
+            if (q_valid && d_lane == 0u) {
+                s_lse[q_pos] = lse;
+                s_d[q_pos] = d_mean;
+            }
+            float dq_acc = 0.0f;
+            for (uint k_pos = 0u; k_pos <= max_k; k_pos++) {
+                uint k_row = b_base + k_pos;
+                bool active = q_valid && (k_pos <= q_pos);
+                float k_val = (active && d_lane < Dh) ? arena[at_view(d.a, k_row, D + h_off + d_lane)] : 0.0f;
+                float v_val = (active && d_lane < Dh) ? arena[at_view(d.a, k_row, 2u * D + h_off + d_lane)] : 0.0f;
+                s0[r0 + d_lane] = q_val * k_val;
+                s1[r0 + d_lane] = do_val * v_val;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint off = 32u; off > 0u; off >>= 1u) {
+                    if (d_lane < off) {
+                        s0[r0 + d_lane] += s0[r0 + d_lane + off];
+                        s1[r0 + d_lane] += s1[r0 + d_lane + off];
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                if (active && d_lane < Dh) {
+                    float p = exp(s0[r0] * d.p0 - lse);
+                    float ds = p * (s1[r0] - d_mean) * d.p0;
+                    dq_acc += ds * k_val;
+                }
+            }
+            if (q_valid && d_lane < Dh) {
+                store_checked(arena, d.dest, q_row, h_off + d_lane, dq_acc, fault);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Pass 2: compute dK[k_pos] and dV[k_pos] in registers
+        for (uint step = 0u; step < steps; step++) {
+            uint k_pos = (step << 2u) + row_lane;
+            bool k_valid = (k_pos < T);
+            uint k_row = b_base + (k_valid ? k_pos : 0u);
+            float k_val = (k_valid && d_lane < Dh) ? arena[at_view(d.a, k_row, D + h_off + d_lane)] : 0.0f;
+            float v_val = (k_valid && d_lane < Dh) ? arena[at_view(d.a, k_row, 2u * D + h_off + d_lane)] : 0.0f;
+            float dk_acc = 0.0f;
+            float dv_acc = 0.0f;
+            uint min_q = step << 2u;
+            for (uint q_pos = min_q; q_pos < T; q_pos++) {
+                uint q_row = b_base + q_pos;
+                bool active = k_valid && (q_pos >= k_pos);
+                float q_val = (active && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : 0.0f;
+                float do_val = (active && d_lane < Dh) ? arena[at_view(d.b, q_row, h_off + d_lane)] : 0.0f;
+                s0[r0 + d_lane] = q_val * k_val;
+                s1[r0 + d_lane] = do_val * v_val;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint off = 32u; off > 0u; off >>= 1u) {
+                    if (d_lane < off) {
+                        s0[r0 + d_lane] += s0[r0 + d_lane + off];
+                        s1[r0 + d_lane] += s1[r0 + d_lane + off];
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                if (active && d_lane < Dh) {
+                    float p = exp(s0[r0] * d.p0 - s_lse[q_pos]);
+                    float ds = p * (s1[r0] - s_d[q_pos]) * d.p0;
+                    dk_acc += ds * q_val;
+                    dv_acc += p * do_val;
+                }
+            }
+            if (k_valid && d_lane < Dh) {
+                store_checked(arena, d.dest, k_row, D + h_off + d_lane, dk_acc, fault);
+                store_checked(arena, d.dest, k_row, 2u * D + h_off + d_lane, dv_acc, fault);
+            }
+        }
+    }
 }

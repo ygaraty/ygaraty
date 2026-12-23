@@ -99,3 +99,44 @@ def decode(frame):
     if offset != len(payload):
         raise ValueError("Trailing tensor bytes")
     return header["metadata"], tensors
+
+
+def encode_chunked(metadata, tensors, *, dtypes=None, max_chunk_bytes=MAX_FRAME - 1024 * 1024):
+    """Split large models (>64 MiB, e.g. 30M-100M+ params) into bounded YGT1 frames."""
+    dtypes = dtypes or {}
+    chunks, cur, cur_bytes = [], {}, 0
+    for name, value in tensors.items():
+        dtype_name = dtypes.get(name, "f64le")
+        _, itemsize = _DTYPES[dtype_name]
+        arr = np.asarray(value)
+        nbytes = arr.size * itemsize
+        if cur and cur_bytes + nbytes > max_chunk_bytes:
+            chunks.append(cur)
+            cur, cur_bytes = {}, 0
+        cur[name] = value
+        cur_bytes += nbytes
+    if cur or not chunks:
+        chunks.append(cur)
+    total = len(chunks)
+    return [
+        encode(
+            dict(metadata, _chunk=i, _chunks=total),
+            chunk,
+            dtypes={k: dtypes.get(k, "f64le") for k in chunk},
+        )
+        for i, chunk in enumerate(chunks)
+    ]
+
+
+def decode_chunked(frames):
+    """Reassemble tensors from a list of chunked YGT1 frames."""
+    merged = {}
+    meta_out = None
+    for idx, frame in enumerate(frames):
+        meta, tensors = decode(frame)
+        if meta.get("_chunk") != idx or meta.get("_chunks") != len(frames):
+            raise ValueError("Chunked YGT1 frame index mismatch")
+        if meta_out is None:
+            meta_out = {k: v for k, v in meta.items() if k not in ("_chunk", "_chunks")}
+        merged.update(tensors)
+    return meta_out or {}, merged

@@ -129,6 +129,7 @@ typedef struct {
     VkFence fence;
 
     VkPipeline psoPoint;
+    VkPipeline psoRowFast;
     VkPipeline psoMatmulF32;
     VkPipeline psoMatmulF16;
     VkPipeline psoConv;
@@ -392,10 +393,11 @@ void *yg_train_ctx_create(const char *spv_dir) {
     if (vkCreateFence(ctx->dev, &fci, NULL, &ctx->fence) != VK_SUCCESS) goto fail;
 
     ctx->psoPoint = load_pipeline(ctx, spv_dir, "point_f32");
+    ctx->psoRowFast = load_pipeline(ctx, spv_dir, "row_fast_f32");
     ctx->psoMatmulF32 = load_pipeline(ctx, spv_dir, "matmul_f32");
     ctx->psoMatmulF16 = load_pipeline(ctx, spv_dir, "matmul_f16");
     ctx->psoConv = load_pipeline(ctx, spv_dir, "conv_f32");
-    if (!ctx->psoPoint || !ctx->psoMatmulF32 || !ctx->psoConv) goto fail;
+    if (!ctx->psoPoint || !ctx->psoRowFast || !ctx->psoMatmulF32 || !ctx->psoConv) goto fail;
     if (!ctx->psoMatmulF16) ctx->psoMatmulF16 = ctx->psoMatmulF32;
 
     if (alloc_buf(ctx, &ctx->fault, 4096) != 0) goto fail;
@@ -414,6 +416,7 @@ void yg_train_ctx_destroy(void *raw_ctx) {
     free_buf(ctx, &ctx->targets);
     free_buf(ctx, &ctx->fault);
     if (ctx->psoPoint) vkDestroyPipeline(ctx->dev, ctx->psoPoint, NULL);
+    if (ctx->psoRowFast) vkDestroyPipeline(ctx->dev, ctx->psoRowFast, NULL);
     if (ctx->psoMatmulF16 && ctx->psoMatmulF16 != ctx->psoMatmulF32)
         vkDestroyPipeline(ctx->dev, ctx->psoMatmulF16, NULL);
     if (ctx->psoMatmulF32) vkDestroyPipeline(ctx->dev, ctx->psoMatmulF32, NULL);
@@ -463,25 +466,30 @@ int yg_train_execute_ops(void *raw_ctx, const YGTrainOp *ops, uint32_t num_ops) 
     uint32_t *fault_ptr = (uint32_t *)ctx->fault.mapped;
     *fault_ptr = 0;
 
-    vkResetCommandBuffer(ctx->cmd, 0);
-    VkCommandBufferBeginInfo bi = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-    };
-    if (vkBeginCommandBuffer(ctx->cmd, &bi) != VK_SUCCESS) return -2;
-
-    vkCmdBindDescriptorSets(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                            ctx->pipeLayout, 0, 1, &ctx->descSet, 0, NULL);
-
     VkMemoryBarrier barrier = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
     };
 
-    for (uint32_t i = 0; i < num_ops; i++) {
-        const YGTrainOp *op = &ops[i];
-        if (i > 0) {
+    const uint32_t CHUNK = 2u;
+    for (uint32_t start = 0; start < num_ops; start += CHUNK) {
+        uint32_t end = start + CHUNK;
+        if (end > num_ops) end = num_ops;
+
+        vkResetCommandBuffer(ctx->cmd, 0);
+        VkCommandBufferBeginInfo bi = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        };
+        if (vkBeginCommandBuffer(ctx->cmd, &bi) != VK_SUCCESS) return -2;
+
+        vkCmdBindDescriptorSets(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                ctx->pipeLayout, 0, 1, &ctx->descSet, 0, NULL);
+
+        for (uint32_t i = start; i < end; i++) {
+            const YGTrainOp *op = &ops[i];
+            if (i > start) {
             vkCmdPipelineBarrier(ctx->cmd,
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -490,10 +498,31 @@ int yg_train_execute_ops(void *raw_ctx, const YGTrainOp *ops, uint32_t num_ops) 
         if (op->kind == 0) {
             uint32_t total = op->u.point.m * op->u.point.n;
             if (total == 0) continue;
-            vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->psoPoint);
-            vkCmdPushConstants(ctx->cmd, ctx->pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
-                               0, sizeof(YGPointDims), &op->u.point);
-            vkCmdDispatch(ctx->cmd, (total + 63u) / 64u, 1, 1);
+            uint32_t op_code = op->u.point.op;
+            uint32_t fast_groups = 0;
+            if (op_code == 14u) {
+                fast_groups = 1u;
+            } else if (op_code == 15u || op_code == 20u || (op_code == 21u && op->u.point.aux_index == 0u)) {
+                fast_groups = op->u.point.m;
+            } else if (op_code == 21u && op->u.point.aux_index == 1u) {
+                fast_groups = (op->u.point.n + 255u) / 256u;
+            } else if ((op_code == 25u || op_code == 26u) && op->u.point.count > 0u && op->u.point.count <= 256u && op->u.point.aux_index > 0u && op->u.point.aux_index <= 64u) {
+                uint32_t T = op->u.point.count;
+                uint32_t Dh = op->u.point.aux_index;
+                uint32_t D = (op_code == 25u) ? op->u.point.n : op->u.point.b.cols;
+                fast_groups = (op->u.point.m / T) * (D / Dh);
+            }
+            if (fast_groups > 0u) {
+                vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->psoRowFast);
+                vkCmdPushConstants(ctx->cmd, ctx->pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                   0, sizeof(YGPointDims), &op->u.point);
+                vkCmdDispatch(ctx->cmd, fast_groups, 1, 1);
+            } else {
+                vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->psoPoint);
+                vkCmdPushConstants(ctx->cmd, ctx->pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                   0, sizeof(YGPointDims), &op->u.point);
+                vkCmdDispatch(ctx->cmd, (total + 63u) / 64u, 1, 1);
+            }
         } else if (op->kind == 1 || op->kind == 2) {
             vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                               op->kind == 2 ? ctx->psoMatmulF16 : ctx->psoMatmulF32);
@@ -512,16 +541,17 @@ int yg_train_execute_ops(void *raw_ctx, const YGTrainOp *ops, uint32_t num_ops) 
         }
     }
 
-    if (vkEndCommandBuffer(ctx->cmd) != VK_SUCCESS) return -2;
+        if (vkEndCommandBuffer(ctx->cmd) != VK_SUCCESS) return -2;
 
-    vkResetFences(ctx->dev, 1, &ctx->fence);
-    VkSubmitInfo si = {
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-        .commandBufferCount = 1,
-        .pCommandBuffers = &ctx->cmd,
-    };
-    if (vkQueueSubmit(ctx->queue, 1, &si, ctx->fence) != VK_SUCCESS) return -2;
-    if (vkWaitForFences(ctx->dev, 1, &ctx->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return -2;
+        vkResetFences(ctx->dev, 1, &ctx->fence);
+        VkSubmitInfo si = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &ctx->cmd,
+        };
+        if (vkQueueSubmit(ctx->queue, 1, &si, ctx->fence) != VK_SUCCESS) return -2;
+        if (vkWaitForFences(ctx->dev, 1, &ctx->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return -2;
+    }
 
     return (*fault_ptr == 0) ? 0 : -3;
 }

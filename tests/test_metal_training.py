@@ -81,6 +81,76 @@ class MetalTrainingParityTests(unittest.TestCase):
         self.assertLess(res["final_round_loss"], res["initial_round_loss"] - 0.5)
         self.assertGreater(res["gpu_tokens_per_sec"], 0.0)
 
+    def test_mha_causal_fwd_bwd_parity(self):
+        import math
+        from ygaraty.compiler.tasks import Input, Task
+        from ygaraty.training.transformer import StepPlan
+
+        rng = np.random.default_rng(7)
+        B, T, H, Dh = 2, 16, 4, 8
+        D = H * Dh
+        qkv = rng.standard_normal((B * T, 3 * D)) * 0.3
+        dO = rng.standard_normal((B * T, D)) * 0.3
+        scale = 1.0 / math.sqrt(Dh)
+
+        q = qkv[:, :D].reshape(B, T, H, Dh).transpose(0, 2, 1, 3)
+        k = qkv[:, D : 2 * D].reshape(B, T, H, Dh).transpose(0, 2, 1, 3)
+        v = qkv[:, 2 * D :].reshape(B, T, H, Dh).transpose(0, 2, 1, 3)
+        mask = np.triu(np.ones((T, T), dtype=bool), k=1)
+        scores = np.matmul(q, k.transpose(0, 1, 3, 2)) * scale
+        scores = np.where(mask, -1e9, scores)
+        scores = scores - scores.max(axis=-1, keepdims=True)
+        probs = np.exp(scores)
+        probs = probs / probs.sum(axis=-1, keepdims=True)
+        out_ref = np.matmul(probs, v).transpose(0, 2, 1, 3).reshape(B * T, D)
+
+        dO_h = dO.reshape(B, T, H, Dh).transpose(0, 2, 1, 3)
+        dv_ref = np.matmul(probs.transpose(0, 1, 3, 2), dO_h)
+        dp = np.matmul(dO_h, v.transpose(0, 1, 3, 2))
+        ds = probs * (dp - (probs * dp).sum(axis=-1, keepdims=True)) * scale
+        dq_ref = np.matmul(ds, k)
+        dk_ref = np.matmul(ds.transpose(0, 1, 3, 2), q)
+        dqkv_ref = np.concatenate(
+            [
+                dq_ref.transpose(0, 2, 1, 3).reshape(B * T, D),
+                dk_ref.transpose(0, 2, 1, 3).reshape(B * T, D),
+                dv_ref.transpose(0, 2, 1, 3).reshape(B * T, D),
+            ],
+            axis=1,
+        )
+
+        tasks = [
+            Task("o", "mha_causal_fwd", [Input("qkv")], (B * T, D), {"seq_len": T, "head_dim": Dh, "scale": scale}),
+            Task("dqkv", "mha_causal_bwd", [Input("qkv"), Input("dO")], (B * T, 3 * D), {"seq_len": T, "head_dim": Dh, "scale": scale}),
+            Task("z", "sum", [Input("o")], (1, 1)),
+        ]
+        plan = StepPlan(
+            tasks, {"dO": dO}, {"qkv": "qkv"}, {"qkv": "dqkv", "m_o": "o"}, "z", 1, {"m": {"o": "m_o"}, "v": {}}
+        )
+        ex = MetalTrainingExecutor(mixed_precision=False)
+        try:
+            dqkv_gpu, out_m, _, _ = ex.run_round([plan], {"qkv": qkv}, {"m": {"o": np.zeros((B * T, D))}, "v": {}})
+        finally:
+            ex.close()
+        np.testing.assert_allclose(out_m["m"]["o"], out_ref, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(dqkv_gpu["qkv"], dqkv_ref, rtol=1e-5, atol=1e-5)
+
+    def test_compile_step_schedule_and_step_compiled(self):
+        from tools.benchmark_transformer_updates import BatchedTransformerSpec, build_batched_step
+
+        spec = BatchedTransformerSpec("Mini", 2, 64, 128, 2, 128, 2, 16)
+        plan, weights, moments = build_batched_step(spec, seed=42)
+        ex = MetalTrainingExecutor(mixed_precision=True)
+        try:
+            compiled = ex.compile_step_schedule(plan, weights, moments)
+            loss1, dt1 = ex.step_compiled(compiled, 1)
+            loss2, dt2 = ex.step_compiled(compiled, 2)
+        finally:
+            ex.close()
+        self.assertGreater(dt1, 0.0)
+        self.assertGreater(dt2, 0.0)
+        self.assertLess(loss2, loss1)
+
 
 if __name__ == "__main__":
     unittest.main()

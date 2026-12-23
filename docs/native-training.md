@@ -289,3 +289,23 @@ PYTHONPATH=. python tools/run_lan_1f1b.py --stage 0 --port 19780 --steps 15
 # Host 1 (e.g. Linux AMD Vulkan)
 PYTHONPATH=. python tools/run_lan_1f1b.py --stage 1 --peer-host <HOST0_IP> --port 19780 --steps 15
 ```
+
+### Batched 3,072-token Causal Transformer updates (Tiny, 30M, 97.6M)
+
+With fused `W_qkv`, coalesced 4×64 register-accumulated zero-score-VRAM causal
+MHA (`mha_causal_fwd` / `mha_causal_bwd`), threadgroup-parallel `cross_entropy`
+/ `layer_norm` (`row_fast_f32`), compile-once GPU schedules
+(`compile_step_schedule` / `step_compiled`), and chunked `YGT1` framing
+(`encode_chunked` / `decode_chunked`), single consumer GPUs outperform the
+earlier 16-CPU DigitalOcean cluster across all three Transformer tiers
+(`B=24, T=128 = 3,072 tokens/update`, mixed FP16-compute / FP32-accum):
+
+| Tier (params) | 16-CPU DO baseline | Apple M1 (Metal) | AMD 680M (Vulkan) | Apple M5 (Metal) | 3-GPU LAN eff. |
+|---|---:|---:|---:|---:|---:|
+| Tiny (3.15M) | ~3.00 s | **0.346 s** (168 GFLOP/s) | **0.161 s** (360 GFLOP/s) | **0.148 s** (391 GFLOP/s) | **0.063 s** (48.6k tok/s) |
+| 30M (27.28M) | 4.64 s (`061`) / 4.43 s (`090`, 51 GFLOP/s) | **1.230 s** (409 GFLOP/s) | **0.760 s** (662 GFLOP/s) | **0.465 s** (1.08 TFLOP/s) | **0.234 s** (2.15 TFLOP/s) |
+| 97.6M (12L×768) | 16.3 s (`038` sim) | **3.390 s** (531 GFLOP/s) | **2.125 s** (846 GFLOP/s) | **1.107 s** (1.63 TFLOP/s) | **0.599 s** (3.00 TFLOP/s) |
+
+```bash
+PYTHONPATH=. python tools/benchmark_transformer_updates.py --tiers tiny 30m 100m --reps 3
+```

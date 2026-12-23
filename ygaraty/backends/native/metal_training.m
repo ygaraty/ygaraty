@@ -61,6 +61,7 @@ typedef struct {
 @property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoPoint;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoRowFast;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoMatmulF32;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoMatmulF16;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoConv;
@@ -116,13 +117,14 @@ void *yg_train_ctx_create(const char *metal_path) {
         ctx.device = dev;
         ctx.queue = [dev newCommandQueue];
         ctx.psoPoint = make_pso(dev, lib, @"point_f32");
+        ctx.psoRowFast = make_pso(dev, lib, @"row_fast_f32");
         ctx.psoMatmulF32 = make_pso(dev, lib, @"matmul_simd_f32");
         ctx.psoMatmulF16 = make_pso(dev, lib, @"matmul_simd_f16_accum_f32");
         ctx.psoConv = make_pso(dev, lib, @"conv_f32");
         ctx.psoCastF16 = make_pso(dev, lib, @"cast_f32_to_f16");
         ctx.fault = [dev newBufferWithLength:sizeof(uint32_t)
                                      options:MTLResourceStorageModeShared];
-        if (!ctx.psoPoint || !ctx.psoMatmulF32 || !ctx.psoMatmulF16 || !ctx.psoConv || !ctx.psoCastF16 || !ctx.fault) {
+        if (!ctx.psoPoint || !ctx.psoRowFast || !ctx.psoMatmulF32 || !ctx.psoMatmulF16 || !ctx.psoConv || !ctx.psoCastF16 || !ctx.fault) {
             return NULL;
         }
         return (__bridge_retained void *)ctx;
@@ -197,12 +199,33 @@ int yg_train_execute_ops(void *raw_ctx, const YGTrainOp *ops, uint32_t num_ops) 
             if (op->kind == 0) {
                 uint32_t total = op->u.point.m * op->u.point.n;
                 if (total == 0) continue;
+                uint32_t op_code = op->u.point.op;
+                uint32_t fast_groups = 0;
+                if (op_code == 14u) {
+                    fast_groups = 1u;
+                } else if (op_code == 15u || op_code == 20u || (op_code == 21u && op->u.point.aux_index == 0u)) {
+                    fast_groups = op->u.point.m;
+                } else if (op_code == 21u && op->u.point.aux_index == 1u) {
+                    fast_groups = (op->u.point.n + 255u) / 256u;
+                } else if ((op_code == 25u || op_code == 26u) && op->u.point.count > 0u && op->u.point.count <= 256u && op->u.point.aux_index > 0u && op->u.point.aux_index <= 64u) {
+                    uint32_t T = op->u.point.count;
+                    uint32_t Dh = op->u.point.aux_index;
+                    uint32_t D = (op_code == 25u) ? op->u.point.n : op->u.point.b.cols;
+                    fast_groups = (op->u.point.m / T) * (D / Dh);
+                }
                 ENSURE_ENC();
-                [enc setComputePipelineState:ctx.psoPoint];
-                [enc setBytes:&op->u.point length:sizeof(YGPointDims) atIndex:1];
-                MTLSize grid = MTLSizeMake(total, 1, 1);
-                MTLSize tg = MTLSizeMake(total < 64 ? total : 64, 1, 1);
-                [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+                if (fast_groups > 0u) {
+                    [enc setComputePipelineState:ctx.psoRowFast];
+                    [enc setBytes:&op->u.point length:sizeof(YGPointDims) atIndex:1];
+                    [enc dispatchThreadgroups:MTLSizeMake(fast_groups, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:ctx.psoPoint];
+                    [enc setBytes:&op->u.point length:sizeof(YGPointDims) atIndex:1];
+                    MTLSize grid = MTLSizeMake(total, 1, 1);
+                    MTLSize tg = MTLSizeMake(total < 64 ? total : 64, 1, 1);
+                    [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+                }
             } else if (op->kind == 1 || op->kind == 2) {
                 const YGPointDims *d = &op->u.point;
                 // Use Apple MPSMatrixMultiplication for large contiguous GEMMs:
