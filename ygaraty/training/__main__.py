@@ -80,6 +80,22 @@ def main(argv=None):
         from .launch import main as serve
 
         return serve(argv[1:])
+    if argv and argv[0] == "contribute":
+        from .native_cli import main_contribute
+
+        return main_contribute(argv[1:])
+    if argv and argv[0] == "diloco":
+        from .native_cli import main_diloco
+
+        return main_diloco(argv[1:])
+    if argv and argv[0] == "pipeline":
+        from .native_cli import main_pipeline
+
+        return main_pipeline(argv[1:])
+    if argv and argv[0] == "plan":
+        from .native_cli import main_plan
+
+        return main_plan(argv[1:])
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.rounds < 1 or args.workers < 1:

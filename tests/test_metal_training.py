@@ -288,6 +288,27 @@ class MetalTrainingParityTests(unittest.TestCase):
             ex.close()
         np.testing.assert_allclose(out_m["m"]["o"], out_ref, rtol=1e-5, atol=1e-5)
 
+    def test_cli_train_plan_and_pipeline_subcommands(self):
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from ygaraty.cli import main as cli_main
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["train", "plan", "--spec", "300m", "--stage-capacities", "3.1,1.6,1.0"])
+        self.assertEqual(rc, 0)
+        plan_out = json.loads(buf.getvalue())
+        self.assertEqual(plan_out["capacity_layer_split"], [13, 7, 4])
+
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = cli_main(["train", "pipeline", "--spec", "mini", "--stage", "0", "--num-stages", "1", "--steps", "2", "--synthetic"])
+        self.assertEqual(rc2, 0)
+        pipe_out = json.loads(buf2.getvalue())
+        self.assertEqual(len(pipe_out["losses"]), 2)
+        self.assertLess(pipe_out["losses"][1], pipe_out["losses"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

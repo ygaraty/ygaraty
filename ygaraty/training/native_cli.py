@@ -1,0 +1,297 @@
+"""Native Metal & Vulkan training CLI subcommands for `ygaraty train`.
+
+Subcommands:
+  ygaraty train contribute  Join an HTTP DiLoCo session on Metal/Vulkan (no Deno)
+  ygaraty train diloco      Run compiled-schedule Transformer DiLoCo over YGT1 TCP
+  ygaraty train pipeline    Run a 1F1B Pipeline Transformer stage (Metal/Vulkan)
+  ygaraty train plan        Emit an Alpa-style (TP, 1F1B, DiLoCo) cluster plan
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import threading
+from pathlib import Path
+
+import numpy as np
+
+
+def main_contribute(argv: list[str] | None = None) -> int:
+    from ygaraty.training.native_client import contribute_native
+
+    p = argparse.ArgumentParser(
+        prog="ygaraty train contribute",
+        description="Join a `ygaraty train serve` DiLoCo session using native Metal/Vulkan.",
+    )
+    p.add_argument("--url", required=True, help="Coordinator URL (e.g. http://192.168.1.10:8000)")
+    p.add_argument("--token", required=True, help="Session join token")
+    p.add_argument("--client-id", default=None, help="Optional stable worker client ID")
+    p.add_argument("--mixed-precision", action="store_true", help="Enable FP16-compute / FP32-accum GEMMs")
+    p.add_argument("--backend", choices=["auto", "metal", "vulkan"], default="auto")
+    args = p.parse_args(argv)
+    report = contribute_native(
+        args.url,
+        args.token,
+        client_id=args.client_id,
+        mixed_precision=args.mixed_precision,
+        backend=args.backend,
+    )
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def main_diloco(argv: list[str] | None = None) -> int:
+    from ygaraty.training.lan_diloco_transformer import (
+        TIERS,
+        load_repo_corpus_tokens,
+        run_coordinator,
+        run_worker_node,
+    )
+
+    p = argparse.ArgumentParser(
+        prog="ygaraty train diloco",
+        description="Run native Metal/Vulkan Transformer DiLoCo over chunked YGT1 TCP.",
+    )
+    p.add_argument("--worker", action="store_true", help="Run as a remote worker connecting to a coordinator")
+    p.add_argument("--tier", choices=list(TIERS), default="tiny")
+    p.add_argument("--host", default="127.0.0.1", help="Coordinator host (worker) or bind address (coordinator)")
+    p.add_argument("--port", type=int, default=19800, help="Coordinator TCP port (0 for ephemeral)")
+    p.add_argument("--workers", type=int, default=1, help="Total workers in the session (coordinator)")
+    p.add_argument("--rounds", type=int, default=4, help="Number of outer DiLoCo rounds")
+    p.add_argument("--local-steps", type=int, default=8, help="Local GPU steps per round for this machine")
+    p.add_argument("--outer-lr", type=float, default=0.7)
+    p.add_argument("--outer-momentum", type=float, default=0.9)
+    p.add_argument("--wire-dtype", choices=["f32le", "f16le"], default="f16le")
+    p.add_argument("--fp32", action="store_true", help="Disable FP16-compute mixed precision")
+    p.add_argument("--corpus", type=Path, default=None, help="Directory of .py/.md text files (defaults to cwd)")
+    p.add_argument("--no-local-worker", action="store_true", help="Coordinator only; wait for external workers")
+    p.add_argument("--seed", type=int, default=2026)
+    args = p.parse_args(argv)
+
+    if args.worker:
+        rep = run_worker_node(
+            args.host,
+            args.port,
+            tier=args.tier,
+            local_steps=args.local_steps,
+            seed=args.seed,
+            mixed_precision=not args.fp32,
+            wire_dtype=args.wire_dtype,
+        )
+        print(json.dumps(rep, indent=2))
+        return 0
+
+    spec = TIERS[args.tier]
+    corpus_root = args.corpus or Path.cwd()
+    train_tokens, val_tokens = load_repo_corpus_tokens(corpus_root, spec.vocab)
+    local_err: list[Exception] = []
+    local_thread: list[threading.Thread] = []
+
+    def on_listen(actual_port: int):
+        print(
+            f"[ygaraty train diloco] listening on {args.host}:{actual_port} "
+            f"(tier={args.tier}, workers={args.workers}, wire={args.wire_dtype})",
+            file=sys.stderr,
+            flush=True,
+        )
+        if not args.no_local_worker:
+            def _run_local():
+                try:
+                    run_worker_node(
+                        "127.0.0.1",
+                        actual_port,
+                        tier=args.tier,
+                        local_steps=args.local_steps,
+                        seed=args.seed,
+                        mixed_precision=not args.fp32,
+                        wire_dtype=args.wire_dtype,
+                    )
+                except Exception as exc:
+                    local_err.append(exc)
+
+            t = threading.Thread(target=_run_local, daemon=True)
+            t.start()
+            local_thread.append(t)
+
+    summary = run_coordinator(
+        tier=args.tier,
+        num_workers=args.workers,
+        rounds=args.rounds,
+        train_tokens=train_tokens,
+        val_tokens=val_tokens,
+        bind_host=args.host,
+        port=args.port,
+        outer_lr=args.outer_lr,
+        outer_momentum=args.outer_momentum,
+        seed=args.seed,
+        wire_dtype=args.wire_dtype,
+        on_listen=on_listen,
+    )
+    for t in local_thread:
+        t.join(15.0)
+    if local_err:
+        raise local_err[0]
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+def main_pipeline(argv: list[str] | None = None) -> int:
+    from ygaraty.training.collectives import P2PChannel
+    from ygaraty.training.lan_1f1b_transformer import PIPELINE_SPECS, run_pipeline_stage
+    from ygaraty.training.lan_diloco_transformer import load_repo_corpus_tokens
+
+    p = argparse.ArgumentParser(
+        prog="ygaraty train pipeline",
+        description="Run one stage of a native Metal/Vulkan 1F1B Pipeline Transformer over YGT1 TCP.",
+    )
+    p.add_argument("--spec", choices=list(PIPELINE_SPECS), default="100m")
+    p.add_argument("--stage", type=int, required=True, help="Zero-based stage index (0 .. num-stages-1)")
+    p.add_argument("--num-stages", type=int, default=3)
+    p.add_argument("--layer-split", default="", help="Comma-separated uneven layer counts, e.g. 11,6,4")
+    p.add_argument("--wire-dtype", choices=["f32le", "f16le"], default="f16le")
+    p.add_argument("--steps", type=int, default=6)
+    p.add_argument("--fp32", action="store_true")
+    p.add_argument("--prev-host", default="", help="Connect to stage-1 host (omit to listen on --prev-port)")
+    p.add_argument("--prev-port", type=int, default=0)
+    p.add_argument("--next-host", default="", help="Connect to stage+1 host (omit to listen on --next-port)")
+    p.add_argument("--next-port", type=int, default=0)
+    p.add_argument("--corpus", type=Path, default=None, help="Directory of .py/.md text files")
+    p.add_argument("--synthetic", action="store_true", help="Use deterministic synthetic token stream")
+    p.add_argument("--seed", type=int, default=2026)
+    args = p.parse_args(argv)
+
+    spec = PIPELINE_SPECS[args.spec]
+    if args.synthetic:
+        rng = np.random.default_rng(args.seed)
+        tokens = np.tile(rng.integers(0, spec.vocab, size=256, dtype=np.uint32), 40)
+    else:
+        tokens, _ = load_repo_corpus_tokens(args.corpus or Path.cwd(), spec.vocab)
+
+    chans: dict[str, P2PChannel] = {}
+    errs: list[Exception] = []
+
+    def _open(side: str, host: str, port: int):
+        try:
+            if port:
+                chans[side] = (
+                    P2PChannel.connect(host, port, timeout=60.0)
+                    if host
+                    else P2PChannel.listen_accept("0.0.0.0", port, timeout=60.0)
+                )
+        except Exception as exc:
+            errs.append(exc)
+
+    t1 = threading.Thread(target=_open, args=("prev", args.prev_host, args.prev_port))
+    t2 = threading.Thread(target=_open, args=("next", args.next_host, args.next_port))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    if errs:
+        raise errs[0]
+
+    layer_split = [int(x) for x in args.layer_split.split(",") if x.strip()] if args.layer_split else None
+    try:
+        res = run_pipeline_stage(
+            spec=spec,
+            stage_id=args.stage,
+            num_stages=args.num_stages,
+            steps=args.steps,
+            tokens=tokens,
+            prev_chan=chans.get("prev"),
+            next_chan=chans.get("next"),
+            seed=args.seed,
+            mixed_precision=not args.fp32,
+            layer_split=layer_split,
+            wire_dtype=args.wire_dtype,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+    finally:
+        for c in chans.values():
+            c.close()
+
+
+def main_plan(argv: list[str] | None = None) -> int:
+    from ygaraty.compiler.training_planner import (
+        DeviceMesh,
+        TrainingModelSpec,
+        plan_hybrid_islands,
+    )
+    from ygaraty.training.lan_1f1b_transformer import PIPELINE_SPECS, partition_layers
+
+    p = argparse.ArgumentParser(
+        prog="ygaraty train plan",
+        description="Emit an Alpa-style (TP, 1F1B stages, DiLoCo islands) training plan.",
+    )
+    p.add_argument("--spec", choices=list(PIPELINE_SPECS), default="160m")
+    p.add_argument("--num-islands", type=int, default=1)
+    p.add_argument("--devices-per-island", type=int, default=3)
+    p.add_argument("--device-tflops", type=float, default=1.0)
+    p.add_argument("--device-vram-gb", type=float, default=16.0)
+    p.add_argument("--lan-gbps", type=float, default=1.0, help="Intra-island LAN bandwidth in Gbps")
+    p.add_argument("--wan-mbps", type=float, default=100.0, help="Inter-island WAN bandwidth in Mbps")
+    p.add_argument("--local-steps", type=int, default=32)
+    p.add_argument(
+        "--stage-capacities",
+        default="",
+        help="Optional comma-separated relative GPU speeds (e.g. 3.1,1.6,1.0) for uneven 1F1B layer split",
+    )
+    args = p.parse_args(argv)
+
+    ps = PIPELINE_SPECS[args.spec]
+    model = TrainingModelSpec(
+        name=ps.name,
+        num_layers=ps.layers,
+        hidden=ps.hidden,
+        ffn_hidden=ps.ffn,
+        heads=ps.heads,
+        vocab=ps.vocab,
+        seq_len=ps.seq_len,
+        global_batch=ps.micro_batch * ps.num_microbatches,
+    )
+    caps = (
+        [float(x) for x in args.stage_capacities.split(",") if x.strip()]
+        if args.stage_capacities
+        else [1.0] * args.devices_per_island
+    )
+    meshes = [
+        DeviceMesh(
+            name=f"gpu-{i}",
+            num_devices=1,
+            vram_bytes=int(args.device_vram_gb * (1024**3)),
+            tflops=args.device_tflops * cap,
+        )
+        for i, cap in enumerate(caps)
+    ]
+    plans = plan_hybrid_islands(
+        model,
+        meshes,
+        num_islands=args.num_islands,
+        local_steps_h=args.local_steps,
+        inter_stage_bw_gb_s=args.lan_gbps / 8.0,
+        wan_bw_mbps=args.wan_mbps,
+    )
+    best = plans[0]
+    out = dict(
+        model=ps.name,
+        strategy=best.strategy,
+        num_islands=best.num_islands,
+        local_steps_h=best.local_steps_h,
+        num_stages=len(best.island_plan.stages),
+        stage_layer_splits=[
+            s.last_layer - s.first_layer for s in best.island_plan.stages
+        ],
+        microbatches=best.island_plan.num_microbatches,
+        peak_vram_gb=round(best.island_plan.peak_vram_bytes / (1024**3), 2),
+        effective_step_s=round(best.effective_step_time_s, 3),
+        estimated_tokens_per_sec=round(best.tokens_per_sec, 1),
+        comm_efficiency=round(best.comm_efficiency, 3),
+    )
+    if args.stage_capacities:
+        ranges = partition_layers(ps.layers, len(caps), stage_capacities=caps)
+        out["capacity_layer_split"] = [b - a for a, b in ranges]
+    print(json.dumps(out, indent=2))
+    return 0

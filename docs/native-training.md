@@ -340,3 +340,24 @@ checkpointing (`0.00e+00` loss diff vs. single-GPU reference on loopback,
 See [research/training-second-season-local.md](https://github.com/ygaraty/ygaraty/blob/main/research/training-second-season-local.md)
 for the full consolidated Season 2 benchmark tables, nanochat KPI comparison,
 and reproduction commands.
+
+### CLI subcommands (`ygaraty train`)
+
+All native Metal/Vulkan training paths are wired directly into the `ygaraty train` CLI:
+
+```bash
+# 1. Join an HTTP DiLoCo session natively on Metal/Vulkan (no Deno/Chromium)
+ygaraty train contribute --url http://192.168.1.10:8000 --token <JOIN_TOKEN> --mixed-precision
+
+# 2. Run compiled-schedule Transformer DiLoCo over chunked f16le YGT1 TCP
+ygaraty train diloco --tier 30m --workers 3 --rounds 4 --local-steps 16 --wire-dtype f16le
+ygaraty train diloco --worker --host 192.168.1.10 --port 19800 --tier 30m --local-steps 40
+
+# 3. Emit an Alpa-style (TP, 1F1B uneven layer split, DiLoCo islands) plan
+ygaraty train plan --spec 300m --stage-capacities 3.1,1.6,1.0
+
+# 4. Run a 3-stage heterogeneous 1F1B Pipeline Transformer (Metal -> Vulkan -> Metal)
+ygaraty train pipeline --spec 300m --stage 0 --num-stages 3 --layer-split 12,7,5 --next-port 19826
+ygaraty train pipeline --spec 300m --stage 2 --num-stages 3 --layer-split 12,7,5 --prev-port 19827
+ygaraty train pipeline --spec 300m --stage 1 --num-stages 3 --layer-split 12,7,5 --prev-host <S0_IP> --prev-port 19826 --next-host <S2_IP> --next-port 19827
+```
