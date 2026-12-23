@@ -107,6 +107,24 @@ def split(
             continue  # an alias of the fused bands' first V columns
         if lowering.lower(node):
             continue
+        if node.op in (
+            "all_reduce",
+            "copy_to_parallel_region",
+            "reduce_scatter",
+            "all_gather",
+            "p2p_send",
+            "p2p_recv",
+        ):
+            tasks.append(
+                Task(
+                    node.id,
+                    node.op,
+                    [Input(x) for x in node.inputs],
+                    node.shape,
+                    dict(node.attrs),
+                )
+            )
+            continue
         if node.op in ("embedding", "embedding_backward", "embed"):
             blocks, positions = [], []
             m, n = node.shape

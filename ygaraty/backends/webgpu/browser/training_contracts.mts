@@ -5,7 +5,7 @@ export type Precision = 'float64' | 'webgpu';
 export type Named<T> = Record<string, T>;
 export type Moments<T> = {m: Named<T>; v: Named<T>};
 export const momentKinds = ['m', 'v'] as const;
-export interface ArrayTensor {shape: number[]; data: number[]}
+export interface ArrayTensor {shape: number[]; data: number[] | Float64Array}
 export type WireTensor = ArrayTensor |
   {shape: number[]; dtype: 'float32'; base64: string} |
   {shape: number[]; dtype: 'uint8'; normalize: 'x/127.5-1'; base64: string};
@@ -148,6 +148,96 @@ export function decodeAssignment(value: unknown): RoundBundle | SessionStatus {
     assignment: {round_id: text(a.round_id), version: integer(a.version), worker: text(a.worker),
       steps: integer(a.steps, 1), weights: named(a.weights, decodeTensor), wire_dtype: a.wire_dtype},
     plans: array(raw.plans, decodeStepPlan)};
+}
+
+export interface PlanTemplate {
+  loss: string; tasks: Task[];
+  constants: Named<WireTensor>; parameters: Named<string>; updates: Named<string>;
+  state_parameters?: Moments<string>;
+}
+export interface BinaryStepMeta {
+  step: number; plan_id: string; targets: number[]; constants: string[];
+}
+export interface BinaryRoundBundle {
+  state: 'assignment'; format: 'ygaraty-diloco-round-v2';
+  optimizer: OptimizerState; assignment: Assignment; steps: BinaryStepMeta[];
+  stepTensors: Named<Tensor>[];
+}
+
+export function decodePlanTemplate(value: unknown): PlanTemplate {
+  const p = object(value);
+  return {loss: text(p.loss), tasks: array(p.tasks, task),
+    constants: named(p.constants, decodeTensor), parameters: named(p.parameters, text), updates: named(p.updates, text),
+    ...(p.state_parameters === undefined ? {} : {state_parameters: {
+      m: named(object(p.state_parameters).m, text), v: named(object(p.state_parameters).v, text)}})};
+}
+
+export function decodeBinaryAssignment(metadata: Record<string, unknown>, tensors: Named<Tensor>): BinaryRoundBundle {
+  if (metadata.state !== 'assignment' || metadata.format !== 'ygaraty-diloco-round-v2')
+    throw Error('Unknown binary round format');
+  const a = object(metadata.assignment);
+  if (a.wire_dtype !== undefined && a.wire_dtype !== 'float32') throw Error('Unknown wire dtype');
+  const opt = object(metadata.optimizer), optStep = integer(opt.step);
+  const weights: Named<WireTensor> = {};
+  for (const [key, value] of Object.entries(tensors)) {
+    if (key.startsWith('w/')) weights[key.slice(2)] = value;
+  }
+  let moments: Moments<WireTensor> | null = null;
+  if (opt.moment_names !== null && opt.moment_names !== undefined) {
+    const names = object(opt.moment_names);
+    const collect = (kind: 'm' | 'v'): Named<WireTensor> => {
+      const out: Named<WireTensor> = {};
+      for (const name of array(names[kind], text)) {
+        const t = tensors[`${kind}/${name}`];
+        if (!t) throw Error(`Missing binary moment tensor: ${kind}/${name}`);
+        out[name] = t;
+      }
+      return out;
+    };
+    moments = {m: collect('m'), v: collect('v')};
+  } else if (optStep !== 0) {
+    throw Error('Incomplete binary optimizer checkpoint');
+  }
+  const rawSteps = array(metadata.steps, item => {
+    const s = object(item);
+    return {step: integer(s.step, 1), plan_id: text(s.plan_id),
+      targets: array(s.targets, n => integer(n, 0)), constants: array(s.constants, text)};
+  });
+  const stepTensors = rawSteps.map((s, i) => {
+    const out: Named<Tensor> = {};
+    for (const key of s.constants) {
+      const t = tensors[`s/${i}/${key}`];
+      if (!t) throw Error(`Missing binary step tensor: s/${i}/${key}`);
+      out[key] = t;
+    }
+    return out;
+  });
+  return {state: 'assignment', format: 'ygaraty-diloco-round-v2',
+    optimizer: {step: optStep, moments},
+    assignment: {round_id: text(a.round_id), version: integer(a.version), worker: text(a.worker),
+      steps: integer(a.steps, 1), weights, wire_dtype: a.wire_dtype},
+    steps: rawSteps, stepTensors};
+}
+
+export function materializeStepPlan(template: PlanTemplate, meta: BinaryStepMeta, stepTensors: Named<Tensor>): StepPlan {
+  const tasks = template.tasks.map(t => {
+    if (t.op === 'cross_entropy' || t.op === 'ce_backward') {
+      const attrs: Record<string, unknown> = {...t.attrs, targets: meta.targets};
+      if ('count' in attrs) {
+        const ignore = attrs.ignore_index;
+        attrs.count = meta.targets.filter(x => x !== ignore).length;
+      }
+      return {...t, attrs};
+    }
+    if (t.op === 'adam_update' || t.op === 'adam_step') {
+      return {...t, attrs: {...t.attrs, step: meta.step}};
+    }
+    return t;
+  });
+  return {step: meta.step, loss: template.loss, tasks,
+    constants: {...template.constants, ...stepTensors},
+    parameters: template.parameters, updates: template.updates,
+    ...(template.state_parameters ? {state_parameters: template.state_parameters} : {})};
 }
 
 export function decodeStepPlan(value: unknown): StepPlan {

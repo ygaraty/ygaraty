@@ -5,6 +5,7 @@ import json
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
+from . import tensor_transport
 from .recovery import LIMIT
 
 
@@ -68,12 +69,16 @@ def create_app(session):
             else "text/javascript",
         )
 
-    async def body(request):
+    async def raw_body(request, limit=LIMIT):
         data = bytearray()
         async for chunk in request.stream():
             data.extend(chunk)
-            if len(data) > LIMIT:
-                raise ValueError("Request exceeds 16 MiB")
+            if len(data) > limit:
+                raise ValueError(f"Request exceeds {limit} bytes")
+        return bytes(data)
+
+    async def body(request):
+        data = await raw_body(request, LIMIT)
         value = json.loads(data)
         if not isinstance(value, dict):
             raise ValueError("Expected JSON object")
@@ -103,16 +108,42 @@ def create_app(session):
         except (KeyError, ValueError, TypeError) as error:
             return JSONResponse({"error": str(error)}, status_code=409)
 
+    @app.get("/api/workers/{worker}/plan/{plan_id}")
+    async def worker_plan(worker: str, plan_id: str, request: Request):
+        try:
+            content = await asyncio.to_thread(
+                session.plan_template_bytes, worker, token(request), plan_id
+            )
+            return Response(content, media_type="application/json")
+        except PermissionError as error:
+            return JSONResponse({"error": str(error)}, status_code=401)
+        except KeyError as error:
+            return JSONResponse({"error": str(error)}, status_code=404)
+
     @app.post("/api/workers/{worker}/{action}")
     async def worker_action(worker: str, action: str, request: Request):
         try:
             auth = token(request)
             if action == "assignment":
+                wait_param = request.query_params.get("wait")
+                wait_s = float(wait_param) if wait_param is not None else 20.0
+                accept = request.headers.get("Accept", "")
+                if tensor_transport.CONTENT_TYPE in accept:
+                    media_type, content = await asyncio.to_thread(
+                        session.assignment_frame, worker, auth, wait_seconds=wait_s
+                    )
+                    return Response(content, media_type=media_type)
                 content = await asyncio.to_thread(
-                    session.assignment_bytes, worker, auth
+                    session.assignment_bytes, worker, auth, wait_seconds=wait_s
                 )
                 return Response(content, media_type="application/json")
             if action == "result":
+                content_type = request.headers.get("Content-Type", "")
+                if content_type.startswith(tensor_transport.CONTENT_TYPE):
+                    frame = await raw_body(request, tensor_transport.MAX_FRAME)
+                    return await respond(
+                        session.submit_frame, worker, auth, frame
+                    )
                 data = await body(request)
                 return await respond(session.submit, worker, auth, data)
             if action == "heartbeat":

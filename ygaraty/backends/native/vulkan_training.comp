@@ -1,0 +1,950 @@
+#version 450
+#ifdef SHADER_matmul_f16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#endif
+
+layout(std430, set = 0, binding = 0) buffer ArenaBuf { float arena[]; };
+layout(std430, set = 0, binding = 1) buffer FaultBuf { uint fault; };
+layout(std430, set = 0, binding = 2) readonly buffer TargetsBuf { uint targets[]; };
+
+struct ViewDesc {
+    uint rows;
+    uint cols;
+    uint offset;
+    uint stride;
+};
+
+#if defined(SHADER_conv_f32)
+layout(push_constant) uniform ConvDims {
+    uint n;
+    uint ci;
+    uint h;
+    uint w;
+    uint co;
+    uint k;
+    uint op;
+    uint total;
+    uint a_offset;
+    uint b_offset;
+    uint bias_offset;
+    uint out_offset;
+} d;
+#else
+layout(push_constant) uniform PointDims {
+    uint m;
+    uint n;
+    uint k;
+    uint op;
+    ViewDesc a;
+    ViewDesc b;
+    ViewDesc c;
+    ViewDesc dest;
+    float p0;
+    float p1;
+    float p2;
+    float p3;
+    float p4;
+    float p5;
+    uint count;
+    uint ignore_index;
+    uint targets_offset;
+    uint aux_index;
+} d;
+
+uint at_view(ViewDesc v, uint r, uint col) {
+    uint rr = (v.rows == 1u) ? 0u : r;
+    uint cc = (v.cols == 1u) ? 0u : col;
+    return v.offset + rr * v.stride + cc;
+}
+
+void store_checked(ViewDesc dest, uint r, uint col, float val) {
+    if (isnan(val) || isinf(val)) {
+        atomicExchange(fault, 1u);
+    }
+    arena[dest.offset + r * dest.stride + col] = val;
+}
+#endif
+
+#if defined(SHADER_point_f32)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint total = d.m * d.n;
+    if (gid >= total) return;
+    uint row = gid / d.n;
+    uint col = gid % d.n;
+    float value = 0.0;
+    uint op = d.op;
+
+    if (op == 6u) {
+        value = arena[at_view(d.a, col, row)];
+    } else if (op == 7u || op == 8u) {
+        for (uint r = 0u; r < d.a.rows; r++) {
+            for (uint j = 0u; j < d.a.cols; j++) {
+                float x = arena[at_view(d.a, r, j)];
+                value += (op == 8u) ? (x * x) : x;
+            }
+        }
+    } else if (op == 9u) {
+        for (uint r = 0u; r < d.a.rows; r++) {
+            value += arena[at_view(d.a, r, col)];
+        }
+    } else if (op == 14u || op == 15u) {
+        uint first = (op == 15u) ? row : 0u;
+        uint last = (op == 15u) ? (row + 1u) : d.a.rows;
+        for (uint r = first; r < last; r++) {
+            uint t = targets[d.targets_offset + r];
+            if (t == d.ignore_index) continue;
+            float highest = arena[at_view(d.a, r, 0u)];
+            for (uint j = 1u; j < d.a.cols; j++) {
+                float x = arena[at_view(d.a, r, j)];
+                if (x > highest) highest = x;
+            }
+            float sum_exp = 0.0;
+            float sum_x = 0.0;
+            for (uint j = 0u; j < d.a.cols; j++) {
+                float x = arena[at_view(d.a, r, j)] - highest;
+                sum_exp += exp(x);
+                sum_x += x;
+            }
+            if (op == 14u) {
+                float logtotal = log(sum_exp);
+                float target_loss = logtotal - (arena[at_view(d.a, r, t)] - highest);
+                float smooth_loss = logtotal - sum_x / float(d.a.cols);
+                value += (1.0 - d.p0) * target_loss + d.p0 * smooth_loss;
+            } else {
+                float prob = exp(arena[at_view(d.a, r, col)] - highest) / sum_exp;
+                float g = prob - d.p0 / float(d.a.cols);
+                if (col == t) g -= (1.0 - d.p0);
+                value = g * arena[at_view(d.b, 0u, 0u)];
+            }
+        }
+        value /= float(d.count);
+    } else if (op == 18u) {
+        float highest = -3.402823466e38;
+        for (uint j = 0u; j < d.a.cols; j++) {
+            float x = arena[at_view(d.a, row, j)];
+            if (x > highest) highest = x;
+        }
+        float sum_exp = 0.0;
+        for (uint j = 0u; j < d.a.cols; j++) {
+            sum_exp += exp(arena[at_view(d.a, row, j)] - highest);
+        }
+        value = exp(arena[at_view(d.a, row, col)] - highest) / sum_exp;
+    } else if (op == 19u) {
+        float dotv = 0.0;
+        for (uint j = 0u; j < d.a.cols; j++) {
+            dotv += arena[at_view(d.a, row, j)] * arena[at_view(d.b, row, j)];
+        }
+        value = arena[at_view(d.a, row, col)] * (arena[at_view(d.b, row, col)] - dotv);
+    } else if (op == 20u) {
+        float mean = 0.0;
+        for (uint j = 0u; j < d.a.cols; j++) mean += arena[at_view(d.a, row, j)];
+        mean /= float(d.a.cols);
+        float var = 0.0;
+        for (uint j = 0u; j < d.a.cols; j++) {
+            float diff = arena[at_view(d.a, row, j)] - mean;
+            var += diff * diff;
+        }
+        float inv = inversesqrt(var / float(d.a.cols) + d.p3);
+        float norm = (arena[at_view(d.a, row, col)] - mean) * inv;
+        value = norm * arena[at_view(d.b, 0u, col)] + arena[at_view(d.c, 0u, col)];
+    } else if (op == 21u) {
+        if (d.aux_index == 2u) {
+            for (uint r = 0u; r < d.c.rows; r++) value += arena[at_view(d.c, r, col)];
+        } else if (d.aux_index == 1u) {
+            for (uint r = 0u; r < d.a.rows; r++) {
+                float mean = 0.0;
+                for (uint j = 0u; j < d.a.cols; j++) mean += arena[at_view(d.a, r, j)];
+                mean /= float(d.a.cols);
+                float var = 0.0;
+                for (uint j = 0u; j < d.a.cols; j++) {
+                    float diff = arena[at_view(d.a, r, j)] - mean;
+                    var += diff * diff;
+                }
+                float inv = inversesqrt(var / float(d.a.cols) + d.p3);
+                float norm = (arena[at_view(d.a, r, col)] - mean) * inv;
+                value += arena[at_view(d.c, r, col)] * norm;
+            }
+        } else {
+            float mean = 0.0;
+            for (uint j = 0u; j < d.a.cols; j++) mean += arena[at_view(d.a, row, j)];
+            mean /= float(d.a.cols);
+            float var = 0.0;
+            for (uint j = 0u; j < d.a.cols; j++) {
+                float diff = arena[at_view(d.a, row, j)] - mean;
+                var += diff * diff;
+            }
+            float inv = inversesqrt(var / float(d.a.cols) + d.p3);
+            float g_mean = 0.0;
+            float g_norm_mean = 0.0;
+            for (uint j = 0u; j < d.a.cols; j++) {
+                float norm_j = (arena[at_view(d.a, row, j)] - mean) * inv;
+                float g_j = arena[at_view(d.c, row, j)] * arena[at_view(d.b, 0u, j)];
+                g_mean += g_j;
+                g_norm_mean += g_j * norm_j;
+            }
+            g_mean /= float(d.a.cols);
+            g_norm_mean /= float(d.a.cols);
+            float norm_c = (arena[at_view(d.a, row, col)] - mean) * inv;
+            float g_c = arena[at_view(d.c, row, col)] * arena[at_view(d.b, 0u, col)];
+            value = inv * (g_c - g_mean - norm_c * g_norm_mean);
+        }
+    } else if (op == 22u) {
+        uint tok = targets[d.targets_offset + row];
+        value = arena[at_view(d.a, tok, col)];
+    } else if (op == 23u) {
+        for (uint r = 0u; r < d.a.rows; r++) {
+            if (targets[d.targets_offset + r] == row) {
+                value += arena[at_view(d.a, r, col)];
+            }
+        }
+    } else if (op == 24u) {
+        uint seq_len = d.a.cols;
+        uint q_pos = row % seq_len;
+        value = (col > q_pos) ? -1e9 : arena[at_view(d.a, row, col)];
+    } else if (op == 25u) {
+        uint T = d.count;
+        uint Dh = d.aux_index;
+        uint D = d.n;
+        uint b_base = (row / T) * T;
+        uint q_pos = row % T;
+        uint h_off = (col / Dh) * Dh;
+        float max_s = -3.402823466e38;
+        for (uint k_pos = 0u; k_pos <= q_pos; k_pos++) {
+            float dot = 0.0;
+            uint k_row = b_base + k_pos;
+            for (uint j = 0u; j < Dh; j++)
+                dot += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
+            dot *= d.p0;
+            if (dot > max_s) max_s = dot;
+        }
+        float sum_e = 0.0;
+        float acc = 0.0;
+        for (uint k_pos = 0u; k_pos <= q_pos; k_pos++) {
+            float dot = 0.0;
+            uint k_row = b_base + k_pos;
+            for (uint j = 0u; j < Dh; j++)
+                dot += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
+            float w = exp(dot * d.p0 - max_s);
+            sum_e += w;
+            acc += w * arena[at_view(d.a, k_row, 2u * D + col)];
+        }
+        value = acc / sum_e;
+    } else if (op == 26u) {
+        uint T = d.count;
+        uint Dh = d.aux_index;
+        uint D = d.b.cols;
+        uint part = col / D;
+        uint c = col % D;
+        uint b_base = (row / T) * T;
+        uint pos = row % T;
+        uint h_off = (c / Dh) * Dh;
+        if (part == 0u) {
+            float max_s = -3.402823466e38;
+            for (uint k_pos = 0u; k_pos <= pos; k_pos++) {
+                float dot = 0.0;
+                uint k_row = b_base + k_pos;
+                for (uint j = 0u; j < Dh; j++)
+                    dot += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
+                dot *= d.p0;
+                if (dot > max_s) max_s = dot;
+            }
+            float sum_e = 0.0;
+            float sum_ep = 0.0;
+            for (uint k_pos = 0u; k_pos <= pos; k_pos++) {
+                float dot = 0.0;
+                float dp = 0.0;
+                uint k_row = b_base + k_pos;
+                for (uint j = 0u; j < Dh; j++) {
+                    dot += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
+                    dp += arena[at_view(d.b, row, h_off + j)] * arena[at_view(d.a, k_row, 2u * D + h_off + j)];
+                }
+                float e = exp(dot * d.p0 - max_s);
+                sum_e += e;
+                sum_ep += e * dp;
+            }
+            float d_mean = sum_ep / sum_e;
+            float acc = 0.0;
+            for (uint k_pos = 0u; k_pos <= pos; k_pos++) {
+                float dot = 0.0;
+                float dp = 0.0;
+                uint k_row = b_base + k_pos;
+                for (uint j = 0u; j < Dh; j++) {
+                    dot += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
+                    dp += arena[at_view(d.b, row, h_off + j)] * arena[at_view(d.a, k_row, 2u * D + h_off + j)];
+                }
+                float p = exp(dot * d.p0 - max_s) / sum_e;
+                float ds = p * (dp - d_mean) * d.p0;
+                acc += ds * arena[at_view(d.a, k_row, D + c)];
+            }
+            value = acc;
+        } else {
+            float acc = 0.0;
+            for (uint q_pos = pos; q_pos < T; q_pos++) {
+                uint q_row = b_base + q_pos;
+                float max_s = -3.402823466e38;
+                for (uint kp = 0u; kp <= q_pos; kp++) {
+                    float dot = 0.0;
+                    uint kr = b_base + kp;
+                    for (uint j = 0u; j < Dh; j++)
+                        dot += arena[at_view(d.a, q_row, h_off + j)] * arena[at_view(d.a, kr, D + h_off + j)];
+                    dot *= d.p0;
+                    if (dot > max_s) max_s = dot;
+                }
+                float sum_e = 0.0;
+                float sum_ep = 0.0;
+                float s_pos = 0.0;
+                float dp_pos = 0.0;
+                for (uint kp = 0u; kp <= q_pos; kp++) {
+                    float dot = 0.0;
+                    float dp = 0.0;
+                    uint kr = b_base + kp;
+                    for (uint j = 0u; j < Dh; j++) {
+                        dot += arena[at_view(d.a, q_row, h_off + j)] * arena[at_view(d.a, kr, D + h_off + j)];
+                        if (part == 1u)
+                            dp += arena[at_view(d.b, q_row, h_off + j)] * arena[at_view(d.a, kr, 2u * D + h_off + j)];
+                    }
+                    float s = dot * d.p0;
+                    float e = exp(s - max_s);
+                    sum_e += e;
+                    if (part == 1u) sum_ep += e * dp;
+                    if (kp == pos) { s_pos = s; dp_pos = dp; }
+                }
+                float p_pos = exp(s_pos - max_s) / sum_e;
+                if (part == 2u) {
+                    acc += p_pos * arena[at_view(d.b, q_row, c)];
+                } else {
+                    float ds = p_pos * (dp_pos - sum_ep / sum_e) * d.p0;
+                    acc += ds * arena[at_view(d.a, q_row, c)];
+                }
+            }
+            value = acc;
+        }
+    } else {
+        float x = arena[at_view(d.a, row, col)];
+        if (op == 0u) value = x;
+        else if (op == 1u) value = x + arena[at_view(d.b, row, col)];
+        else if (op == 2u) value = x * arena[at_view(d.b, row, col)];
+        else if (op == 3u) value = x * d.p0;
+        else if (op == 4u) value = (x > 0.0) ? x : 0.0;
+        else if (op == 5u) value = (x > 0.0) ? arena[at_view(d.b, row, col)] : 0.0;
+        else if (op == 10u) value = 1.0 / (sqrt(x) + d.p3);
+        else if (op == 11u) value = d.p1 * x + (1.0 - d.p1) * arena[at_view(d.b, row, col)];
+        else if (op == 12u) {
+            float y = arena[at_view(d.b, row, col)];
+            value = d.p2 * x + (1.0 - d.p2) * y * y;
+        } else if (op == 13u) {
+            float mean = arena[at_view(d.b, row, col)] / d.p4;
+            float variance = arena[at_view(d.c, row, col)] / d.p5;
+            value = x - (d.p0 * mean) / (sqrt(variance) + d.p3);
+        } else if (op == 16u) {
+            float norm = sqrt(arena[at_view(d.b, 0u, 0u)]);
+            float factor = (norm > d.p0) ? (d.p0 / norm) : 1.0;
+            value = x * factor;
+        } else if (op == 17u) {
+            value = x - d.p0 * arena[at_view(d.b, row, col)];
+        }
+    }
+    store_checked(d.dest, row, col, value);
+}
+
+#elif defined(SHADER_matmul_f32) || defined(SHADER_matmul_f16)
+// 64x64x16 register-tiled GEMM: 16x16 threads (256 threads/WG), each thread computes 4x4 output tile
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+#ifdef SHADER_matmul_f16
+shared float16_t As[64][17];
+shared float16_t Bs[16][65];
+#else
+shared float As[64][17];
+shared float Bs[16][65];
+#endif
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint block_row = gl_WorkGroupID.y * 64u;
+    uint block_col = gl_WorkGroupID.x * 64u;
+
+    float acc[4][4];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++)
+            acc[i][j] = 0.0;
+
+    for (uint k0 = 0u; k0 < d.k; k0 += 16u) {
+        // Load 64x16 tile of A (1024 elems / 256 threads = 4 elems/thread)
+        for (uint e = 0u; e < 4u; e++) {
+            uint idx = tid + e * 256u;
+            uint r = idx >> 4u;
+            uint c = idx & 15u;
+            uint gr = block_row + r;
+            uint gc = k0 + c;
+            float val = (gr < d.m && gc < d.k) ? arena[at_view(d.a, gr, gc)] : 0.0;
+#ifdef SHADER_matmul_f16
+            As[r][c] = float16_t(val);
+#else
+            As[r][c] = val;
+#endif
+        }
+        // Load 16x64 tile of B (1024 elems / 256 threads = 4 elems/thread)
+        for (uint e = 0u; e < 4u; e++) {
+            uint idx = tid + e * 256u;
+            uint r = idx >> 6u;
+            uint c = idx & 63u;
+            uint gr = k0 + r;
+            uint gc = block_col + c;
+            float val = (gr < d.k && gc < d.n) ? arena[at_view(d.b, gr, gc)] : 0.0;
+#ifdef SHADER_matmul_f16
+            Bs[r][c] = float16_t(val);
+#else
+            Bs[r][c] = val;
+#endif
+        }
+        barrier();
+
+        for (uint kk = 0u; kk < 16u; kk++) {
+            float av[4];
+            float bv[4];
+            for (int i = 0; i < 4; i++) {
+                av[i] = float(As[ty * 4u + uint(i)][kk]);
+                bv[i] = float(Bs[kk][tx * 4u + uint(i)]);
+            }
+            for (int i = 0; i < 4; i++) {
+                for (int j = 0; j < 4; j++) {
+                    acc[i][j] = fma(av[i], bv[j], acc[i][j]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    for (int i = 0; i < 4; i++) {
+        uint gr = block_row + ty * 4u + uint(i);
+        if (gr >= d.m) continue;
+        for (int j = 0; j < 4; j++) {
+            uint gc = block_col + tx * 4u + uint(j);
+            if (gc < d.n) {
+                store_checked(d.dest, gr, gc, acc[i][j]);
+            }
+        }
+    }
+}
+
+#elif defined(SHADER_conv_f32)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+uint conv_xi(uint n, uint c, uint y, uint x) {
+    return d.a_offset + ((n * d.ci + c) * d.h + y) * d.w + x;
+}
+uint conv_yi(uint base, uint n, uint c, uint y, uint x) {
+    return base + ((n * d.co + c) * d.h + y) * d.w + x;
+}
+uint conv_wi(uint o, uint c, uint y, uint x) {
+    return d.b_offset + ((o * d.ci + c) * d.k + y) * d.k + x;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= d.total) return;
+    int p = int(d.k / 2u);
+    float sum = 0.0;
+
+    if (d.op == 0u) {
+        uint x = i % d.w;
+        uint y = (i / d.w) % d.h;
+        uint o = (i / (d.w * d.h)) % d.co;
+        uint n = i / (d.w * d.h * d.co);
+        sum = arena[d.bias_offset + o];
+        for (uint c = 0u; c < d.ci; c++) {
+            for (uint ky = 0u; ky < d.k; ky++) {
+                for (uint kx = 0u; kx < d.k; kx++) {
+                    int yy = int(y) + int(ky) - p;
+                    int xx = int(x) + int(kx) - p;
+                    if (yy >= 0 && yy < int(d.h) && xx >= 0 && xx < int(d.w)) {
+                        sum += arena[conv_xi(n, c, uint(yy), uint(xx))] * arena[conv_wi(o, c, ky, kx)];
+                    }
+                }
+            }
+        }
+    } else if (d.op == 1u) {
+        uint x = i % d.w;
+        uint y = (i / d.w) % d.h;
+        uint c = (i / (d.w * d.h)) % d.ci;
+        uint n = i / (d.w * d.h * d.ci);
+        for (uint o = 0u; o < d.co; o++) {
+            for (uint ky = 0u; ky < d.k; ky++) {
+                for (uint kx = 0u; kx < d.k; kx++) {
+                    int yy = int(y) + p - int(ky);
+                    int xx = int(x) + p - int(kx);
+                    if (yy >= 0 && yy < int(d.h) && xx >= 0 && xx < int(d.w)) {
+                        sum += arena[conv_yi(d.a_offset, n, o, uint(yy), uint(xx))] * arena[conv_wi(o, c, ky, kx)];
+                    }
+                }
+            }
+        }
+    } else if (d.op == 2u) {
+        uint kx = i % d.k;
+        uint ky = (i / d.k) % d.k;
+        uint c = (i / (d.k * d.k)) % d.ci;
+        uint o = i / (d.k * d.k * d.ci);
+        for (uint n = 0u; n < d.n; n++) {
+            for (uint y = 0u; y < d.h; y++) {
+                for (uint x = 0u; x < d.w; x++) {
+                    int yy = int(y) + int(ky) - p;
+                    int xx = int(x) + int(kx) - p;
+                    if (yy >= 0 && yy < int(d.h) && xx >= 0 && xx < int(d.w)) {
+                        sum += arena[conv_xi(n, c, uint(yy), uint(xx))] * arena[conv_yi(d.b_offset, n, o, y, x)];
+                    }
+                }
+            }
+        }
+    } else if (d.op == 3u) {
+        for (uint n = 0u; n < d.n; n++) {
+            for (uint y = 0u; y < d.h; y++) {
+                for (uint x = 0u; x < d.w; x++) {
+                    sum += arena[conv_yi(d.a_offset, n, i, y, x)];
+                }
+            }
+        }
+    } else if (d.op == 4u || d.op == 5u) {
+        uint width = (d.op == 4u) ? (d.w / 2u) : d.w;
+        uint height = (d.op == 4u) ? (d.h / 2u) : d.h;
+        uint x = i % width;
+        uint y = (i / width) % height;
+        uint c = (i / (width * height)) % d.ci;
+        uint n = i / (width * height * d.ci);
+        uint px = (d.op == 4u) ? x : (x / 2u);
+        uint py = (d.op == 4u) ? y : (y / 2u);
+        uint winner = ((n * d.ci + c) * d.h + py * 2u) * d.w + px * 2u;
+        float best = arena[d.a_offset + winner];
+        for (uint t = 1u; t < 4u; t++) {
+            uint at = ((n * d.ci + c) * d.h + py * 2u + t / 2u) * d.w + px * 2u + (t % 2u);
+            if (arena[d.a_offset + at] > best) {
+                best = arena[d.a_offset + at];
+                winner = at;
+            }
+        }
+        if (d.op == 4u) {
+            sum = best;
+        } else if (i == winner) {
+            sum = arena[d.b_offset + ((n * d.ci + c) * (d.h / 2u) + py) * (d.w / 2u) + px];
+        }
+    } else if (d.op == 6u) {
+        uint n = i / d.ci;
+        uint c = i % d.ci;
+        for (uint y = 0u; y < d.h; y++) {
+            for (uint x = 0u; x < d.w; x++) {
+                sum += arena[conv_xi(n, c, y, x)];
+            }
+        }
+        sum /= float(d.h * d.w);
+    } else {
+        sum = arena[d.a_offset + i / (d.h * d.w)] / float(d.h * d.w);
+    }
+
+    if (isnan(sum) || isinf(sum)) {
+        atomicExchange(fault, 1u);
+    }
+    arena[d.out_offset + i] = sum;
+}
+#endif
+
+#if defined(SHADER_row_fast_f32)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+shared float s0[256];
+shared float s1[256];
+shared float s_lse[2048];
+shared float s_d[2048];
+
+void main() {
+    uint tg_id = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint op = d.op;
+
+    if (op == 14u) {
+        float total_loss = 0.0;
+        uint cols = d.a.cols;
+        for (uint r = 0u; r < d.a.rows; r++) {
+            uint t = targets[d.targets_offset + r];
+            if (t == d.ignore_index) continue;
+            float hi = -3.402823466e+38;
+            for (uint j = tid; j < cols; j += 256u) {
+                float x = arena[at_view(d.a, r, j)];
+                if (x > hi) hi = x;
+            }
+            s0[tid] = hi;
+            barrier();
+            for (uint off = 128u; off > 0u; off >>= 1u) {
+                if (tid < off && s0[tid + off] > s0[tid]) s0[tid] = s0[tid + off];
+                barrier();
+            }
+            float highest = s0[0];
+            barrier();
+            float se = 0.0;
+            float sx = 0.0;
+            for (uint j = tid; j < cols; j += 256u) {
+                float x = arena[at_view(d.a, r, j)] - highest;
+                se += exp(x);
+                sx += x;
+            }
+            s0[tid] = se;
+            s1[tid] = sx;
+            barrier();
+            for (uint off = 128u; off > 0u; off >>= 1u) {
+                if (tid < off) {
+                    s0[tid] += s0[tid + off];
+                    s1[tid] += s1[tid + off];
+                }
+                barrier();
+            }
+            if (tid == 0u) {
+                float logtotal = log(s0[0]);
+                float target_loss = logtotal - (arena[at_view(d.a, r, t)] - highest);
+                float smooth_loss = logtotal - s1[0] / float(cols);
+                total_loss += (1.0 - d.p0) * target_loss + d.p0 * smooth_loss;
+            }
+            barrier();
+        }
+        if (tid == 0u) {
+            store_checked(d.dest, 0u, 0u, total_loss / float(d.count));
+        }
+    } else if (op == 15u) {
+        uint r = tg_id;
+        uint cols = d.a.cols;
+        uint t = targets[d.targets_offset + r];
+        if (t == d.ignore_index) {
+            for (uint j = tid; j < cols; j += 256u) {
+                store_checked(d.dest, r, j, 0.0);
+            }
+            return;
+        }
+        float hi = -3.402823466e+38;
+        for (uint j = tid; j < cols; j += 256u) {
+            float x = arena[at_view(d.a, r, j)];
+            if (x > hi) hi = x;
+        }
+        s0[tid] = hi;
+        barrier();
+        for (uint off = 128u; off > 0u; off >>= 1u) {
+            if (tid < off && s0[tid + off] > s0[tid]) s0[tid] = s0[tid + off];
+            barrier();
+        }
+        float highest = s0[0];
+        barrier();
+        float se = 0.0;
+        for (uint j = tid; j < cols; j += 256u) {
+            se += exp(arena[at_view(d.a, r, j)] - highest);
+        }
+        s0[tid] = se;
+        barrier();
+        for (uint off = 128u; off > 0u; off >>= 1u) {
+            if (tid < off) s0[tid] += s0[tid + off];
+            barrier();
+        }
+        float inv_se = 1.0 / s0[0];
+        float seed_div = arena[at_view(d.b, 0u, 0u)] / float(d.count);
+        float smooth_term = d.p0 / float(cols);
+        for (uint j = tid; j < cols; j += 256u) {
+            float prob = exp(arena[at_view(d.a, r, j)] - highest) * inv_se;
+            float g = prob - smooth_term;
+            if (j == t) g -= (1.0 - d.p0);
+            store_checked(d.dest, r, j, g * seed_div);
+        }
+    } else if (op == 20u) {
+        uint r = tg_id;
+        uint cols = d.a.cols;
+        float sum = 0.0;
+        for (uint j = tid; j < cols; j += 256u) sum += arena[at_view(d.a, r, j)];
+        s0[tid] = sum;
+        barrier();
+        for (uint off = 128u; off > 0u; off >>= 1u) {
+            if (tid < off) s0[tid] += s0[tid + off];
+            barrier();
+        }
+        float mean = s0[0] / float(cols);
+        barrier();
+        float vsum = 0.0;
+        for (uint j = tid; j < cols; j += 256u) {
+            float diff = arena[at_view(d.a, r, j)] - mean;
+            vsum += diff * diff;
+        }
+        s0[tid] = vsum;
+        barrier();
+        for (uint off = 128u; off > 0u; off >>= 1u) {
+            if (tid < off) s0[tid] += s0[tid + off];
+            barrier();
+        }
+        float inv = inversesqrt(s0[0] / float(cols) + d.p3);
+        for (uint j = tid; j < cols; j += 256u) {
+            float norm = (arena[at_view(d.a, r, j)] - mean) * inv;
+            float outv = norm * arena[at_view(d.b, 0u, j)] + arena[at_view(d.c, 0u, j)];
+            store_checked(d.dest, r, j, outv);
+        }
+    } else if (op == 21u && d.aux_index == 0u) {
+        uint r = tg_id;
+        uint cols = d.a.cols;
+        float sum = 0.0;
+        for (uint j = tid; j < cols; j += 256u) sum += arena[at_view(d.a, r, j)];
+        s0[tid] = sum;
+        barrier();
+        for (uint off = 128u; off > 0u; off >>= 1u) {
+            if (tid < off) s0[tid] += s0[tid + off];
+            barrier();
+        }
+        float mean = s0[0] / float(cols);
+        barrier();
+        float vsum = 0.0;
+        for (uint j = tid; j < cols; j += 256u) {
+            float diff = arena[at_view(d.a, r, j)] - mean;
+            vsum += diff * diff;
+        }
+        s0[tid] = vsum;
+        barrier();
+        for (uint off = 128u; off > 0u; off >>= 1u) {
+            if (tid < off) s0[tid] += s0[tid + off];
+            barrier();
+        }
+        float inv = inversesqrt(s0[0] / float(cols) + d.p3);
+        barrier();
+        float gm = 0.0;
+        float gnm = 0.0;
+        for (uint j = tid; j < cols; j += 256u) {
+            float norm_j = (arena[at_view(d.a, r, j)] - mean) * inv;
+            float g_j = arena[at_view(d.c, r, j)] * arena[at_view(d.b, 0u, j)];
+            gm += g_j;
+            gnm += g_j * norm_j;
+        }
+        s0[tid] = gm;
+        s1[tid] = gnm;
+        barrier();
+        for (uint off = 128u; off > 0u; off >>= 1u) {
+            if (tid < off) {
+                s0[tid] += s0[tid + off];
+                s1[tid] += s1[tid + off];
+            }
+            barrier();
+        }
+        float g_mean = s0[0] / float(cols);
+        float g_norm_mean = s1[0] / float(cols);
+        for (uint j = tid; j < cols; j += 256u) {
+            float norm_c = (arena[at_view(d.a, r, j)] - mean) * inv;
+            float g_c = arena[at_view(d.c, r, j)] * arena[at_view(d.b, 0u, j)];
+            store_checked(d.dest, r, j, inv * (g_c - g_mean - norm_c * g_norm_mean));
+        }
+    } else if (op == 21u && d.aux_index == 1u) {
+        uint cols = d.a.cols;
+        uint col = tg_id * 256u + tid;
+        float acc = 0.0;
+        for (uint r = 0u; r < d.a.rows; r++) {
+            float sum = 0.0;
+            for (uint j = tid; j < cols; j += 256u) sum += arena[at_view(d.a, r, j)];
+            s0[tid] = sum;
+            barrier();
+            for (uint off = 128u; off > 0u; off >>= 1u) {
+                if (tid < off) s0[tid] += s0[tid + off];
+                barrier();
+            }
+            float mean = s0[0] / float(cols);
+            barrier();
+            float vsum = 0.0;
+            for (uint j = tid; j < cols; j += 256u) {
+                float diff = arena[at_view(d.a, r, j)] - mean;
+                vsum += diff * diff;
+            }
+            s0[tid] = vsum;
+            barrier();
+            for (uint off = 128u; off > 0u; off >>= 1u) {
+                if (tid < off) s0[tid] += s0[tid + off];
+                barrier();
+            }
+            float inv = inversesqrt(s0[0] / float(cols) + d.p3);
+            barrier();
+            if (col < cols) {
+                float norm = (arena[at_view(d.a, r, col)] - mean) * inv;
+                acc += arena[at_view(d.c, r, col)] * norm;
+            }
+        }
+        if (col < cols) {
+            store_checked(d.dest, 0u, col, acc);
+        }
+    } else if (op == 25u) {
+        uint T = d.count;
+        uint Dh = d.aux_index;
+        uint D = d.n;
+        uint H = D / Dh;
+        uint b = tg_id / H;
+        uint h = tg_id % H;
+        uint b_base = b * T;
+        uint h_off = h * Dh;
+        uint row_lane = tid >> 6u;
+        uint d_lane = tid & 63u;
+        uint r0 = row_lane << 6u;
+        uint steps = (T + 3u) >> 2u;
+        for (uint step = 0u; step < steps; step++) {
+            uint q_pos = (step << 2u) + row_lane;
+            bool q_valid = (q_pos < T);
+            uint q_row = b_base + (q_valid ? q_pos : 0u);
+            float q_val = (q_valid && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : 0.0;
+            float m_val = -3.402823466e+38;
+            float l_val = 0.0;
+            float o_acc = 0.0;
+            uint max_k = min(T - 1u, (step << 2u) + 3u);
+            for (uint k_pos = 0u; k_pos <= max_k; k_pos++) {
+                uint k_row = b_base + k_pos;
+                bool is_act = q_valid && (k_pos <= q_pos);
+                float k_val = (is_act && d_lane < Dh) ? arena[at_view(d.a, k_row, D + h_off + d_lane)] : 0.0;
+                s0[r0 + d_lane] = q_val * k_val;
+                barrier();
+                for (uint off = 32u; off > 0u; off >>= 1u) {
+                    if (d_lane < off) s0[r0 + d_lane] += s0[r0 + d_lane + off];
+                    barrier();
+                }
+                float score = s0[r0] * d.p0;
+                barrier();
+                if (is_act) {
+                    float m_new = (score > m_val) ? score : m_val;
+                    float alpha = exp(m_val - m_new);
+                    float w = exp(score - m_new);
+                    l_val = l_val * alpha + w;
+                    if (d_lane < Dh) {
+                        float v_val = arena[at_view(d.a, k_row, 2u * D + h_off + d_lane)];
+                        o_acc = o_acc * alpha + w * v_val;
+                    }
+                    m_val = m_new;
+                }
+            }
+            if (q_valid && d_lane < Dh) {
+                store_checked(d.dest, q_row, h_off + d_lane, o_acc / l_val);
+            }
+        }
+    } else if (op == 26u) {
+        uint T = d.count;
+        uint Dh = d.aux_index;
+        uint D = d.b.cols;
+        uint H = D / Dh;
+        uint b = tg_id / H;
+        uint h = tg_id % H;
+        uint b_base = b * T;
+        uint h_off = h * Dh;
+        uint row_lane = tid >> 6u;
+        uint d_lane = tid & 63u;
+        uint r0 = row_lane << 6u;
+        uint steps = (T + 3u) >> 2u;
+        for (uint step = 0u; step < steps; step++) {
+            uint q_pos = (step << 2u) + row_lane;
+            bool q_valid = (q_pos < T);
+            uint q_row = b_base + (q_valid ? q_pos : 0u);
+            float q_val = (q_valid && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : 0.0;
+            float do_val = (q_valid && d_lane < Dh) ? arena[at_view(d.b, q_row, h_off + d_lane)] : 0.0;
+            float m_val = -3.402823466e+38;
+            float l_val = 0.0;
+            float ep_val = 0.0;
+            uint max_k = min(T - 1u, (step << 2u) + 3u);
+            for (uint k_pos = 0u; k_pos <= max_k; k_pos++) {
+                uint k_row = b_base + k_pos;
+                bool is_act = q_valid && (k_pos <= q_pos);
+                float k_val = (is_act && d_lane < Dh) ? arena[at_view(d.a, k_row, D + h_off + d_lane)] : 0.0;
+                float v_val = (is_act && d_lane < Dh) ? arena[at_view(d.a, k_row, 2u * D + h_off + d_lane)] : 0.0;
+                s0[r0 + d_lane] = q_val * k_val;
+                s1[r0 + d_lane] = do_val * v_val;
+                barrier();
+                for (uint off = 32u; off > 0u; off >>= 1u) {
+                    if (d_lane < off) {
+                        s0[r0 + d_lane] += s0[r0 + d_lane + off];
+                        s1[r0 + d_lane] += s1[r0 + d_lane + off];
+                    }
+                    barrier();
+                }
+                float score = s0[r0] * d.p0;
+                float dp = s1[r0];
+                barrier();
+                if (is_act) {
+                    float m_new = (score > m_val) ? score : m_val;
+                    float alpha = exp(m_val - m_new);
+                    float w = exp(score - m_new);
+                    l_val = l_val * alpha + w;
+                    ep_val = ep_val * alpha + w * dp;
+                    m_val = m_new;
+                }
+            }
+            float lse = m_val + log(l_val);
+            float d_mean = ep_val / l_val;
+            if (q_valid && d_lane == 0u) {
+                s_lse[q_pos] = lse;
+                s_d[q_pos] = d_mean;
+            }
+            float dq_acc = 0.0;
+            for (uint k_pos = 0u; k_pos <= max_k; k_pos++) {
+                uint k_row = b_base + k_pos;
+                bool is_act = q_valid && (k_pos <= q_pos);
+                float k_val = (is_act && d_lane < Dh) ? arena[at_view(d.a, k_row, D + h_off + d_lane)] : 0.0;
+                float v_val = (is_act && d_lane < Dh) ? arena[at_view(d.a, k_row, 2u * D + h_off + d_lane)] : 0.0;
+                s0[r0 + d_lane] = q_val * k_val;
+                s1[r0 + d_lane] = do_val * v_val;
+                barrier();
+                for (uint off = 32u; off > 0u; off >>= 1u) {
+                    if (d_lane < off) {
+                        s0[r0 + d_lane] += s0[r0 + d_lane + off];
+                        s1[r0 + d_lane] += s1[r0 + d_lane + off];
+                    }
+                    barrier();
+                }
+                float sc_val = s0[r0];
+                float dp_val = s1[r0];
+                barrier();
+                if (is_act && d_lane < Dh) {
+                    float p = exp(sc_val * d.p0 - lse);
+                    float ds = p * (dp_val - d_mean) * d.p0;
+                    dq_acc += ds * k_val;
+                }
+            }
+            if (q_valid && d_lane < Dh) {
+                store_checked(d.dest, q_row, h_off + d_lane, dq_acc);
+            }
+        }
+        barrier();
+        for (uint step = 0u; step < steps; step++) {
+            uint k_pos = (step << 2u) + row_lane;
+            bool k_valid = (k_pos < T);
+            uint k_row = b_base + (k_valid ? k_pos : 0u);
+            float k_val = (k_valid && d_lane < Dh) ? arena[at_view(d.a, k_row, D + h_off + d_lane)] : 0.0;
+            float v_val = (k_valid && d_lane < Dh) ? arena[at_view(d.a, k_row, 2u * D + h_off + d_lane)] : 0.0;
+            float dk_acc = 0.0;
+            float dv_acc = 0.0;
+            uint min_q = step << 2u;
+            for (uint q_pos = min_q; q_pos < T; q_pos++) {
+                uint q_row = b_base + q_pos;
+                bool is_act = k_valid && (q_pos >= k_pos);
+                float q_val = (is_act && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : 0.0;
+                float do_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, q_row, h_off + d_lane)] : 0.0;
+                s0[r0 + d_lane] = q_val * k_val;
+                s1[r0 + d_lane] = do_val * v_val;
+                barrier();
+                for (uint off = 32u; off > 0u; off >>= 1u) {
+                    if (d_lane < off) {
+                        s0[r0 + d_lane] += s0[r0 + d_lane + off];
+                        s1[r0 + d_lane] += s1[r0 + d_lane + off];
+                    }
+                    barrier();
+                }
+                float sc_val = s0[r0];
+                float dp_val = s1[r0];
+                barrier();
+                if (is_act && d_lane < Dh) {
+                    float p = exp(sc_val * d.p0 - s_lse[q_pos]);
+                    float ds = p * (dp_val - s_d[q_pos]) * d.p0;
+                    dk_acc += ds * q_val;
+                    dv_acc += p * do_val;
+                }
+            }
+            if (k_valid && d_lane < Dh) {
+                store_checked(d.dest, k_row, D + h_off + d_lane, dk_acc);
+                store_checked(d.dest, k_row, 2u * D + h_off + d_lane, dv_acc);
+            }
+        }
+    }
+}
+#endif

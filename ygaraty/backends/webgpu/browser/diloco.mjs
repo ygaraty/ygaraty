@@ -154,6 +154,7 @@ export class DiLoCoTrainer {
     step = 0;
     weights = null;
     moments = null;
+    lastPseudoGradient = null;
     seenRounds = new Set();
     version = -1;
     busy = false;
@@ -291,11 +292,13 @@ export class DiLoCoTrainer {
                     throw Error('Invalid local state output');
             }
         }
+        const raw_pseudo_gradient = {};
         const pseudo_gradient = Object.fromEntries(Object.keys(base).map(name => {
             const before = base[name], after = weights[name];
             const data = Float64Array.from(before.data, (x, i) => x - after.data[i]);
             if (!data.every(Number.isFinite))
                 throw Error('Nonfinite pseudo-gradient');
+            raw_pseudo_gradient[name] = { shape: [...before.shape], data };
             return [name, assignment.wire_dtype === 'float32'
                     ? { shape: [...before.shape], dtype: 'float32', base64: float32Base64(data) }
                     : { shape: [...before.shape], data: Array.from(data) }];
@@ -303,6 +306,7 @@ export class DiLoCoTrainer {
         this.signal?.throwIfAborted();
         this.weights = weights;
         this.moments = moments;
+        this.lastPseudoGradient = raw_pseudo_gradient;
         this.step += assignment.steps;
         this.seenRounds.add(assignment.round_id);
         this.version = assignment.version;

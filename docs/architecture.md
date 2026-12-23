@@ -105,3 +105,11 @@ for st, target in zip(plan.stages, ("vulkan", "metal")):
 ## 6. How Everything Converges Going Forward
 
 Right now `ygaraty-qwen4-worker` runs the hand-tuned Qwen4 Metal/Vulkan stages directly for maximum throughput (**44.9 tok/s** on M5, **14.8 tok/s** on AMD 680M), while `ShapeTape` → `tape_inference.py` → `stage_ir.py` → `kernel_registry.py` → `agent.c` provides the general compiled-IR path. Because both share the same GGUF planner, the same kernel library, the same `qwen4_sampler.h`, and the same C `libcurl` + `json-c` worker shell, new model families only need a `ShapeTape` recipe to run natively across Metal, Vulkan, and browser WebGPU without writing new C/ObjC host loops.
+
+## 7. Distributed Training Stack (`training_second_season`)
+
+The training stack mirrors the same separation between compiler/planner and native GPU execution:
+
+- **Alpa-style hierarchical training planner (`ygaraty/compiler/training_planner.py`):** Converts `gguf_planner.ModelProfile` / `WorkerProfile` or `TrainingModelSpec` + `ClusterTopology` into a JSON plan (`emit_training_plan()`) combining Level-1 intra-op `(TP, DP, ZeRO-0/1/2)`, Level-2 exact-DP heterogeneous 1F1B pipeline stages, and Level-3 outer DiLoCo Hybrid Islands (blocking DO-12 and eager DO-13).
+- **First-class Tape collectives (`tape.py`, `plan.py`, `cost.py`, `collectives.py`):** `all_reduce`, `copy_to_parallel_region`, `reduce_scatter`, `all_gather`, `p2p_send`, and `p2p_recv` differentiate automatically in `Tape.backward()` and execute over persistent TCP `YGT1` sockets (`P2PChannel`, `NetworkCollectiveGroup`).
+- **Native Metal & Vulkan single-command-buffer training (`metal_training.{m,metal,py}`, `vulkan_training.{c,comp}`):** Shared `yg_train_*` C ABI running ConvNet and Causal Transformer forward/backward/optimizer rounds natively on Apple Metal (`MPSMatrixMultiplication` FP32/FP16-accum-FP32) and Linux Vulkan 1.2 (RADV). See [distributed-training.md](distributed-training.md) and [native-training.md](native-training.md).

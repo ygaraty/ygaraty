@@ -140,7 +140,7 @@ printing chat links and credentials.
 | `ygaraty join [URL]` | Alias for `ygaraty contribute`. |
 | `ygaraty update` | Update the installation and keep workspaces. |
 | `ygaraty compile` | Export a saved Tape plan. |
-| `ygaraty train` | Run DiLoCo training. |
+| `ygaraty train` | Run DiLoCo training (`serve`, `lan`, `contribute`, `diloco`, `pipeline`, `plan`). See [Distributed training](distributed-training.md) and [Native training](native-training.md). |
 | `ygaraty models` or `ygaraty models list` | Model names and their default GGUF quantization. |
 | `ygaraty models info NAME` | Hugging Face repository, default quantization and validation evidence. |
 | `ygaraty launch` | Everything for a session in one command: model, keys, server, sharing, a live console and a chat prompt. |

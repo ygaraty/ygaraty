@@ -246,3 +246,136 @@ Use `tools/profile_training_coordinator.py` for phase timers or its separate
 with a baseline checkout for unprofiled comparisons. The
 [local report and reproduction commands](https://github.com/ygaraty/ygaraty/blob/main/research/coordinator-overhead-local.md)
 include source hashes, retry/recovery checks and all three-seed measurements.
+
+## Native Metal and Vulkan training
+
+For single-GPU and heterogeneous LAN training without Deno or PyTorch,
+`ygaraty/backends/native/metal_training.py` auto-selects **Apple Metal**
+(`metal_training.m` + `metal_training.metal` + `MPSMatrixMultiplication`) on
+Apple Silicon or **Vulkan 1.2** (`vulkan_training.c` + `vulkan_training.comp`,
+zero `vulkan-headers` required) on Linux GPUs. Both share the exact same
+`yg_train_*` C ABI and encode an entire $H$-step local round into a single
+command buffer over a unified/host-visible arena.
+
+### Measured Metal vs. Vulkan single-GPU results
+
+| Benchmark | `450b147` Deno/wgpu (M1) | Native Metal (Apple M1) | Native Vulkan (AMD 680M RADV) |
+|---|---:|---:|---:|
+| ConvNet 8/16/16 Muon (3,072 samples) | 6.88 s | **1.921 s** (1.30 s GPU, 3.58× faster) | **1.497 s** (1.06 s GPU, 4.60× faster) |
+| GEMM `1024³` (FP32 / FP16-accum-FP32) | — | 0.66 / **1.03 TFLOP/s** | 1.54 / **1.56 TFLOP/s** |
+| GEMM `2048³` (FP32 / FP16-accum-FP32) | — | 1.30 / **1.44 TFLOP/s** | 1.60 / **1.68 TFLOP/s** |
+| 2.25M Causal Transformer (2 islands, 15,360 tok) | — | **1,413.7 GPU tok/s** (loss 5.28 → 3.54) | **1,799.8 GPU tok/s** (loss 5.28 → 3.57) |
+
+Run parity tests and benchmarks locally on Metal or Linux Vulkan:
+
+```bash
+PYTHONPATH=. python -m unittest -v tests/test_metal_training.py
+PYTHONPATH=. python tools/benchmark_metal_training.py
+```
+
+### Heterogeneous LAN 1F1B pipeline (Metal ↔ Vulkan)
+
+`tools/run_lan_1f1b.py` splits a model across two hosts over persistent TCP
+`YGT1` sockets (`P2PChannel`) executing `schedule_1f1b`. On a live LAN test
+between an Apple M1 (Stage 0, Metal) and an AMD Radeon 680M (Stage 1, Vulkan),
+15 steps × 4 microbatches × batch 64 (`hidden=512`, `YGT1 f32le`) ran in
+**1.92 s** (**~2,000 samples/s**, 7.51 MB/direction) with smooth loss drop from
+`2.8147 → 1.9622`.
+
+```bash
+# Host 0 (e.g. Mac Metal)
+PYTHONPATH=. python tools/run_lan_1f1b.py --stage 0 --port 19780 --steps 15
+
+# Host 1 (e.g. Linux AMD Vulkan)
+PYTHONPATH=. python tools/run_lan_1f1b.py --stage 1 --peer-host <HOST0_IP> --port 19780 --steps 15
+```
+
+### Batched 3,072-token Causal Transformer updates (Tiny, 30M, 97.6M)
+
+With fused `W_qkv`, coalesced 4×64 register-accumulated zero-score-VRAM causal
+MHA (`mha_causal_fwd` / `mha_causal_bwd`), threadgroup-parallel `cross_entropy`
+/ `layer_norm` (`row_fast_f32`), compile-once GPU schedules
+(`compile_step_schedule` / `step_compiled`), and chunked `YGT1` framing
+(`encode_chunked` / `decode_chunked`), single consumer GPUs outperform the
+earlier 16-CPU DigitalOcean cluster across all three Transformer tiers
+(`B=24, T=128 = 3,072 tokens/update`, mixed FP16-compute / FP32-accum):
+
+| Tier (params) | 16-CPU DO baseline | Apple M1 (Metal) | AMD 680M (Vulkan) | Apple M5 (Metal) | 3-GPU LAN eff. |
+|---|---:|---:|---:|---:|---:|
+| Tiny (3.15M) | ~3.00 s | **0.346 s** (168 GFLOP/s) | **0.161 s** (360 GFLOP/s) | **0.148 s** (391 GFLOP/s) | **0.063 s** (48.6k tok/s) |
+| 30M (27.28M) | 4.64 s (`061`) / 4.43 s (`090`, 51 GFLOP/s) | **1.230 s** (409 GFLOP/s) | **0.760 s** (662 GFLOP/s) | **0.465 s** (1.08 TFLOP/s) | **0.234 s** (2.15 TFLOP/s) |
+| 97.6M (12L×768) | 16.3 s (`038` sim) | **3.390 s** (531 GFLOP/s) | **2.125 s** (846 GFLOP/s) | **1.107 s** (1.63 TFLOP/s) | **0.599 s** (3.00 TFLOP/s) |
+
+```bash
+PYTHONPATH=. python tools/benchmark_transformer_updates.py --tiers tiny 30m 100m --reps 3
+```
+
+### Live 3-GPU heterogeneous LAN DiLoCo Transformer runs (M1 + M5 + AMD 680M)
+
+`tools/run_lan_diloco_transformer.py` runs token-weighted heterogeneous DiLoCo
+over fresh-socket chunked `YGT1 f32le` TCP using compile-once GPU schedules with
+in-place token injection on real repository text (`1.21M` train / `134k` val
+tokens for Tiny; `902k` / `100k` for 30M):
+
+| Tier | Setup | Wall time | Tokens | Live tok/s | Useful GFLOP/s | Sync % | Held-out val loss |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Tiny (3.15M) | 1× Apple M1 (Metal) | 36.65 s | 245,760 | 6,706 | 126.8 | 0.5% | `8.3247 → 4.1852` |
+| **Tiny (3.15M)** | **3-GPU LAN** (M1 `H=20` + AMD `H=42` + M5 `H=46`) | **39.83 s** | **1,327,104** | **33,323** (**4.97×**) | **629.9** | **13.6%** | **`8.3247 → 3.7944`** |
+| 30M (27.3M) | 1× Apple M1 (Metal) | 33.50 s | 61,440 | 1,834 | 300.2 | 5.3% | `9.7737 → 5.8864` |
+| **30M (27.3M)** | **3-GPU LAN `f32le`** (M1 `H=8` + AMD `H=12` + M5 `H=20`) | 106.09 s | 368,640 | 3,475 (1.89×) | 568.7 (11.1× vs DO `061`) | 63.4% | `9.7737 → 5.3038` |
+| **30M (27.3M)** | **3-GPU LAN `f16le`** (M1 `H=16` + AMD `H=24` + M5 `H=40`) | **65.60 s** | **491,520** | **7,493** (**4.09×**) | **1,226.3** (**23.9×** vs DO `061`) | **7.8%** | **`9.7958 → 5.1113`** |
+
+### Live 3-stage heterogeneous 1F1B Pipeline Transformer (Metal → Vulkan → Metal)
+
+**1F1B (One Forward, One Backward)** splits a model's layers across $S$ GPUs and
+splits each global batch into $M$ microbatches. After filling the pipeline during
+warmup, each stage alternates **1 forward (`F`)** and **1 backward (`B`)**,
+immediately freeing activations as each backward completes:
+
+```text
+Stage 0 (M5,  L0..11): F0 F1 F2 | F3 B0 F4 B1 F5 B2 | B3 B4 B5
+Stage 1 (AMD, L12..18):   F0 F1 | F2 B0 F3 B1 F4 B2 | F5 B3 B4 B5
+Stage 2 (M1,  L19..23):      F0 | B0 F1 B1 F2 B2 F3 | B3 F4 B4 F5 B5
+```
+
+Unlike naive GPipe (which buffers all $M$ microbatches before starting backward),
+1F1B caps in-flight activations per GPU at `num_stages` (`[3, 2, 1]` on 3 GPUs).
+Combined with activation checkpointing (storing only `h_in`), a **318.8M**
+model trains in `< 2.1 GB` per GPU with **`0.00e+00`** loss diff vs. single-GPU
+reference on loopback:
+
+| Model (layers) | Stage split (M5 → AMD → M1) | Arena/GPU | Wall time | Live tok/s | Useful GFLOP/s | Loss trajectory |
+|---|---|---:|---:|---:|---:|---|
+| **97.6M** (`12L×768`, `f32le`) | `4 + 4 + 4` (equal) | **494 / 398 / 518 MB** *(7.1×–9.2× less)* | 24.1–25.2 s (6 steps) | 733–765 | ~448 | `9.61 → 1.56` |
+| **161.3M** (`21L×768`, `f32le`) | `7 + 7 + 7` (equal) | 864 / 768 / 896 MB | 31.4–32.8 s (5 steps) | 469–489 | ~474 | `9.61 → 3.28` |
+| **161.3M** (`21L×768`, `f16le`) | **`11 + 6 + 4`** *(Alpa-balanced)* | **1,284 / 663 / 581 MB** | **23.0–24.0 s** (**1.37×** faster) | **641–669** | **~647** | **`9.61 → 3.28`** |
+| **318.8M** (`24L×1024`, `f16le`) | **`12 + 7 + 5`** *(Alpa-balanced)* | **2,039 / 1,130 / 962 MB** | **22.2–23.6 s** (4 steps) | **261–277** | **~530** | **`9.55 → 4.02`** |
+
+`row_fast_f32` causal MHA supports sequence lengths up to `T <= 2048` on both
+Metal and Vulkan with zero materialized score VRAM (`T=1024, Dh=64` parity:
+`fwd_err = 5.17e-8`, `bwd_err = 1.57e-6`).
+
+See [research/training-second-season-local.md](https://github.com/ygaraty/ygaraty/blob/main/research/training-second-season-local.md)
+for the full consolidated Season 2 benchmark tables, nanochat KPI comparison,
+and reproduction commands.
+
+### CLI subcommands (`ygaraty train`)
+
+All native Metal/Vulkan training paths are wired directly into the `ygaraty train` CLI:
+
+```bash
+# 1. Join an HTTP DiLoCo session natively on Metal/Vulkan (no Deno/Chromium)
+ygaraty train contribute --url http://192.168.1.10:8000 --token <JOIN_TOKEN> --mixed-precision
+
+# 2. Run compiled-schedule Transformer DiLoCo over chunked f16le YGT1 TCP
+ygaraty train diloco --tier 30m --workers 3 --rounds 4 --local-steps 16 --wire-dtype f16le
+ygaraty train diloco --worker --host 192.168.1.10 --port 19800 --tier 30m --local-steps 40
+
+# 3. Emit an Alpa-style (TP, 1F1B uneven layer split, DiLoCo islands) plan
+ygaraty train plan --spec 300m --stage-capacities 3.1,1.6,1.0
+
+# 4. Run a 3-stage heterogeneous 1F1B Pipeline Transformer (Metal -> Vulkan -> Metal)
+ygaraty train pipeline --spec 300m --stage 0 --num-stages 3 --layer-split 12,7,5 --next-port 19826
+ygaraty train pipeline --spec 300m --stage 2 --num-stages 3 --layer-split 12,7,5 --prev-port 19827
+ygaraty train pipeline --spec 300m --stage 1 --num-stages 3 --layer-split 12,7,5 --prev-host <S0_IP> --prev-port 19826 --next-host <S2_IP> --next-port 19827
+```

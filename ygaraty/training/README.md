@@ -104,3 +104,32 @@ checkouts with `tools/benchmark_training_coordinator.py`. See the
 [subsequent local coordinator result](../../research/coordinator-overhead-local.md).
 Their hardware, sample budgets and implementation revisions differ; local
 speedups cannot be multiplied into the earlier NVIDIA timings.
+
+## Native Metal/Vulkan, Collectives, and Alpa Planning
+
+- `tensor_transport.py` / `session.py` / `server.py` / `convnet_webgpu.py`:
+  compile-once plan template caching (`GET /api/workers/{worker}/plan/{plan_id}`)
+  and content-negotiated binary `YGT1` (`f64le`, `f32le`, `f16le` +
+  `encode_chunked` / `decode_chunked`) DiLoCo rounds.
+- `native_client.py`: native Metal/Vulkan HTTP contributor (`ygaraty train contribute`)
+  with `?wait=` long-poll control and `Connection: close` Wi-Fi resilience.
+- `lan_diloco_transformer.py`: compiled-schedule Transformer DiLoCo over
+  fresh-socket chunked `YGT1` TCP (`ygaraty train diloco`) with proportional
+  local steps $H_k$ and token-weighted outer Nesterov momentum.
+- `lan_1f1b_transformer.py`: multi-stage 1F1B Pipeline Causal Transformer
+  (`ygaraty train pipeline`) with activation checkpointing and Alpa
+  capacity-weighted uneven layer partitioning across heterogeneous Metal and
+  Vulkan GPUs.
+- `native_cli.py`: CLI entrypoints for `ygaraty train contribute`, `diloco`,
+  `pipeline`, and `plan`.
+- `collectives.py`: `CollectiveGroup`, `TensorParallelMLP`, `ZeRO1Adam`,
+  `schedule_1f1b` / `run_1f1b_step`, and TCP `YGT1` `P2PChannel` /
+  `NetworkCollectiveGroup` ring collectives.
+- `alpa_transformer.py`: end-to-end Causal Transformer training combining
+  `ygaraty/compiler/training_planner.py`, native Metal/Vulkan execution, and
+  `YGT1` Hybrid DiLoCo.
+- `../backends/native/metal_training.{metal,m,py}` and
+  `../backends/native/vulkan_training.{comp,c}`: shared `yg_train_*` C ABI
+  GPU training runtimes with compile-once schedules, FP16-compute / FP32-accum
+  GEMMs, coalesced zero-score-VRAM causal MHA (`T <= 2048`), and 256-threadgroup
+  `row_fast_f32` reductions.
