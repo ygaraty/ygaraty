@@ -71,6 +71,7 @@ def stage_recipe(engine, backend="metal"):
                 geometry = (config["layers"], config["hidden"], config["intermediate"])
                 targets = {
                     (24, 1024, 3584): ("dense", 4096),
+                    (24, 2048, 6144): ("tape", WINDOW),
                     (32, 4096, 12288): ("packed", 512),
                     (32, 2560, 9216): ("packed", 16384),
                     (64, 5120, 17408): ("tape", 16384),
@@ -81,6 +82,13 @@ def stage_recipe(engine, backend="metal"):
                     reason = f"Unsupported {runtime} model geometry {geometry}"
                     continue
                 target, capacity = targets[geometry]
+                if (
+                    target == "packed"
+                    and backend in ("metal", "vulkan")
+                    and len(stages) == 1
+                    and (config.get("vocab") == 248320 or getattr(engine, "mmproj_path", None) is not None)
+                ):
+                    target, capacity = "tape", WINDOW
             if f["max_positions"] > capacity and backend == "metal" and len(stages) == 1:
                 pieces = {n: [engine.files[n][2], engine.hashes[n]] for n in stage["names"]}
                 if stage_identity(m, pieces) in VERIFIED.values():
@@ -128,3 +136,23 @@ def stage_recipe(engine, backend="metal"):
                         files={n: dict(length=engine.files[n][2], sha256=engine.hashes[n]) for n in stage["names"]},
                         cases=engine.selftest["cases"], f16=half, half_bytes=len(engine.test_files[half]))
     raise ValueError(reason)
+
+
+def vision_stage_recipe(engine, backend="metal"):
+    """Build a version-1 native StageImageV2 recipe for a dedicated `role="vision"` contributor."""
+    if backend not in ("metal", "vulkan"):
+        raise ValueError(f"Vision stages require a native Metal or Vulkan worker, got {backend!r}")
+    mmproj = getattr(engine, "mmproj_path", None)
+    if mmproj is None:
+        raise ValueError("This session has no mmproj vision encoder configured")
+    from ygaraty.models.qwen import compile_qwen_vision_stage
+
+    stage_img = compile_qwen_vision_stage(mmproj, target=backend)
+    return dict(
+        version=1,
+        target="vision",
+        stageRole="vision",
+        backend=backend,
+        mmproj=str(mmproj),
+        image=stage_img,
+    )

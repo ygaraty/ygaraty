@@ -204,6 +204,7 @@ class Bootstrap:
         # If preparation fails, keep the workspace for inspection; never serve.
         BundleBuilder(
             checkpoint,
+            share_pieces=True,
             splits=self.profile.splits,
             context_tokens=self.context,
             max_output_tokens=self.generate,

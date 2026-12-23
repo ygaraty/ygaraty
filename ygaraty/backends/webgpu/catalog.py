@@ -17,6 +17,8 @@ def catalog(include_experimental=False):
             support="supported" if hf else "experimental",
             hf_repo=hf.repo if hf else None,
             hf_quant=hf.quant if hf else None,
+            mmproj=hf.mmproj if hf else None,
+            modalities=list(record.modalities),
             default_splits=list(record.splits),
             validation=record.validation, evidence=record.evidence,
         ))
@@ -74,18 +76,19 @@ def show(include_experimental=False, as_json=False, out=None):
         return 0
     memory = f"{ram:.1f} GiB RAM" if ram else "RAM unknown"
     print(f"Models from Hugging Face · {detect_backend()} · {memory}\n", file=out)
-    table = [("MODEL", "QUANT", "DOWNLOAD", "EST. RAM", "RAM FIT")]
+    table = [("MODEL", "QUANT", "MODALITIES", "DOWNLOAD", "EST. RAM", "RAM FIT")]
     for row in rows:
         name = row["model"]
         if row["support"] == "experimental":
             name += " (experimental)"
-        table.append((name, row["hf_quant"] or "local",
+        mods = "+".join(row.get("modalities") or ("text",))
+        table.append((name, row["hf_quant"] or "local", mods,
                       _size(row["download_bytes"], "GB"),
                       _size(row["estimated_ram_bytes"], "GiB"), row["ram_fit"]))
     widths = [max(map(len, col)) for col in zip(*table)]
-    for name, quant, size, memory, fit in table:
-        print(f"  {name:<{widths[0]}}  {quant:<{widths[1]}}  "
-              f"{size:>{widths[2]}}  {memory:>{widths[3]}}  {fit}", file=out)
+    for name, quant, mods, size, memory, fit in table:
+        print(f"  {name:<{widths[0]}}  {quant:<{widths[1]}}  {mods:<{widths[2]}}  "
+              f"{size:>{widths[3]}}  {memory:>{widths[4]}}  {fit}", file=out)
     print("\nOne worker at default context. GPU memory and free RAM may vary.", file=out)
     if best:
         print(f"Suggested by RAM: ygaraty run {best['model']}", file=out)
@@ -125,6 +128,7 @@ def model_info(name, context=None, slots=1, opener=None):
     return dict(model=name, family=record.family, layers=record.layers,
                 **estimate(record, _system_ram_gib(), context, slots),
                 hf_repo=record.hf.repo, hf_quant=record.hf.quant,
+                mmproj=record.hf.mmproj, modalities=list(record.modalities),
                 validation=record.validation, evidence=record.evidence,
                 configurations=[])
 
@@ -138,6 +142,10 @@ def show_info(args, out=None, opener=None):
     print(f"{info['model']} ({info['family']}, {info['layers']} layers)", file=out)
     quant = f":{info['hf_quant']}" if info['hf_quant'] else ""
     print(f"  Hugging Face GGUF: {info['hf_repo']}{quant}", file=out)
+    mods = ", ".join(info.get("modalities") or ("text",))
+    if info.get("mmproj"):
+        mods += f" ({info['mmproj']})"
+    print(f"  Modalities: {mods}", file=out)
     print(f"  {info['validation']}", file=out)
     print(f"  GGUF download: {_size(info['download_bytes'], 'GB')}", file=out)
     print(f"  One worker · {info['context']:,} tokens · {info['slots']} slot(s)", file=out)

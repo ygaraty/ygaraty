@@ -2,7 +2,7 @@
 
 > **Branches:** `feat/multimodal-vision-qwen` (merged in PR #34), `native_vision_encoder` (live Metal vision encoder + Qwen4 `prefill-hidden`)
 
-This document summarizes the initial vision-input architecture for **Qwen3.5 (`0.8B`, `9B`)** and **Qwen4 (`qwen4-35b-a3b`)**, along with shared Metal/Stage-IR speedups that accelerate **Qwen3-Coder-30B (`qwen3moe`)** and **Qwen3.5**.
+This document summarizes the initial vision-input architecture for **Qwen3.5 (`0.8B`, `2B`, `4B`, `9B`)** and **Qwen4 (`qwen4-35b-a3b`)**, along with shared Metal/Stage-IR speedups that accelerate **Qwen3-Coder-30B (`qwen3moe`)** and **Qwen3.5**.
 
 ---
 
@@ -11,6 +11,8 @@ This document summarizes the initial vision-input architecture for **Qwen3.5 (`0
 | Model | Family | Modalities | Sidecar | Notes |
 | --- | --- | --- | --- | --- |
 | `qwen3.5-0.8b` | `qwen35` | `text`, `image` | `mmproj-BF16.gguf` | End-to-end coordinator → Stage-0 `prompt_hidden` wired |
+| `qwen3.5-2b` | `qwen35` | `text`, `image` | `mmproj-BF16.gguf` | 24-layer hybrid `qwen35` + 24-layer 1024d `qwen3vl_merger` ViT (`proj=2048`) |
+| `qwen3.5-4b` | `qwen35` | `text`, `image` | `mmproj-BF16.gguf` | 32-layer hybrid `qwen35` + 24-layer 1024d `qwen3vl_merger` ViT (`proj=2560`) |
 | `qwen3.5-9b` | `qwen35` | `text`, `image` | `mmproj-BF16.gguf` | Same `qwen35` pipeline as `0.8b` |
 | `qwen4-35b-a3b` | `qwen4` | `text`, `image` | `mmproj-BF16.gguf` | End-to-end `NativeMetalVisionEncoder` + Stage-0 `prefill-hidden` wired in `qwen4_worker.c`, `qwen4_metal_stage.m`, `qwen4_vulkan_stage.c`, `qwen4_native_host.py`, and `qwen4_session.py` |
 | `qwen3-coder-30b` | `qwen3moe` | `text` | — | Prefill tile `512`, `gridXActiveTiles` clamping, single-tile attention merge fast path, hardware `sincos` |
@@ -29,7 +31,7 @@ Audio inputs are validated in the OpenAI request schema (`input_audio`) and clea
    - `image.py`: decodes `data:image/...;base64,...` URIs and local files (Pillow when installed, pure-Python PNG fallback), applies Qwen-VL `smart_resize`, normalizes, and extracts spatial-merge patches.
    - `qwen_vision.py`: CPU/NumPy reference `QwenVisionEncoder` (patch embed + split `v.patch_embd.weight.1`, 2D interpolated `v.position_embd.weight`, 2D RoPE ViT, spatial 2×2 merger), 3D MRoPE `(t, h, w)` position generator (`compute_mrope_positions`), and `[T, hidden]` embedding merger (`merge_multimodal_embeddings`).
    - `ygaraty/models/qwen/qwen_vision_tape.py` + `ygaraty/compiler/metal_kernels/qwen_vision.metal`: compiles `mmproj-*.gguf` via `build_qwen_vision_tape()` → `compile_qwen_vision_stage()` into a distributable **StageImageV2** (`stageRole="vision"`, direct GGUF `pread()` slices) with native Metal kernels (`vision_layernorm`, `vision_bf16_gemm`, `vision_f32_gemm`, `vision_add_pos_embd`, `vision_2d_rope`, `vision_bidir_attn`, `vision_gelu`).
-   - `ygaraty/compiler/gguf_planner.py` (`plan_vision_placement`) & `--vision-placement {auto,coordinator,stage0,worker}`: selects co-location on native Stage 0 (when VRAM headroom permits), offload to a dedicated vision contributor, or coordinator CPU fallback.
+   - `ygaraty/compiler/gguf_planner.py` (`plan_vision_placement`, `plan_execution_dag`, `ExecutionDAG`) & `--vision-placement {auto,coordinator,stage0,worker}`: selects co-location on native Stage 0 (when VRAM headroom permits), offload to a dedicated vision contributor (`RemoteVisionClient` + `/api/native-stage?role=vision`), or coordinator CPU fallback. See [docs/heterogeneous-dag.md](heterogeneous-dag.md) for the full multi-role DAG architecture and wire protocol.
 3. **Stage-0 Hidden Prefill (`prompt_hidden`)**
    - `ygaraty/compiler/tape_inference.py` emits companion `prefillHiddenTiles` / `prefillHiddenFour` / `prefillHiddenSingle` programs on Stage 0 (with `embed_q4k` / `embed_q6k` stripped).
    - `ygaraty/backends/webgpu/factory.py` discovers sibling `mmproj*.gguf` (or `YGARATY_MMPROJ`) and attaches lazy `get_vision_encoder()` + row-level `embed_tokens()` lookup.

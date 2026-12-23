@@ -58,6 +58,9 @@ def roots():
         "models": base / "models",
         "hf-internal": base / "hf-internal",
         "stages": base / "stages",
+        "blobs": Path(
+            os.getenv("YGARATY_BLOB_CACHE_DIR") or base / "blobs"
+        ).expanduser(),
         "native": Path(
             os.getenv("YGARATY_NATIVE_CACHE_DIR") or base / "native"
         ).expanduser(),
@@ -69,6 +72,10 @@ def eligible(kind, relative):
     if kind == "stages":
         return len(relative.parts) == 1 and re.fullmatch(
             r"[a-f0-9]{64}\.(?:gguf|part)", name
+        )
+    if kind == "blobs":
+        return len(relative.parts) == 1 and re.fullmatch(
+            r"[a-f0-9]{64}\.(?:bin|part)|[a-f0-9]{64}\.[0-9]+\.part", name
         )
     if kind == "native":
         if len(relative.parts) == 1:

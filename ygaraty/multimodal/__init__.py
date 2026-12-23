@@ -8,17 +8,25 @@ from .qwen_vision import (
     compute_mrope_positions,
     merge_multimodal_embeddings,
 )
+from .remote_vision import (
+    RemoteVisionClient,
+    pack_vision_patches_packet,
+    unpack_vision_embeddings_reply,
+)
 
 __all__ = [
     "MmprojConfig",
     "MmprojModel",
     "NativeMetalVisionEncoder",
     "QwenVisionEncoder",
+    "RemoteVisionClient",
     "compute_mrope_positions",
     "decode_image_source",
     "extract_qwen_patches",
     "inspect_mmproj_gguf",
     "load_mmproj",
     "merge_multimodal_embeddings",
+    "pack_vision_patches_packet",
     "smart_resize",
+    "unpack_vision_embeddings_reply",
 ]

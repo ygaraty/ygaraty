@@ -103,11 +103,15 @@ def _synthetic_mmproj(
 class MultimodalSupportTests(unittest.TestCase):
     def test_registry_modalities_and_mmproj(self):
         reg = model_registry.load()
-        for mid in ("qwen3.5-0.8b", "qwen3.5-9b", "qwen4-35b-a3b"):
+        for mid in ("qwen3.5-0.8b", "qwen3.5-2b", "qwen3.5-4b", "qwen3.5-9b", "qwen4-35b-a3b"):
             rec = reg.models[mid]
             self.assertEqual(rec.modalities, ("text", "image"))
             self.assertIsNotNone(rec.hf)
             self.assertEqual(rec.hf.mmproj, "mmproj-BF16.gguf")
+        self.assertEqual(reg.models["qwen3.5-2b"].layers, 24)
+        self.assertEqual(reg.models["qwen3.5-2b"].hf.repo, "unsloth/Qwen3.5-2B-GGUF")
+        self.assertEqual(reg.models["qwen3.5-4b"].layers, 32)
+        self.assertEqual(reg.models["qwen3.5-4b"].hf.repo, "unsloth/Qwen3.5-4B-GGUF")
         self.assertEqual(reg.models["qwen3-coder-30b"].modalities, ("text",))
 
     def test_find_mmproj_gguf_prefers_bf16_and_stays_sidecar(self):
@@ -702,6 +706,80 @@ class MultimodalSupportTests(unittest.TestCase):
             self.assertEqual(out_body, b"")
             self.assertIsNotNone(fake_stage.captured)
             self.assertEqual(fake_stage.captured[1].shape[1], hidden)
+
+    def test_qwen35_2b_and_4b_presets_and_vision_tapes(self):
+        from ygaraty.compiler.model_audit import audit_qwen35_preset
+        from ygaraty.models.qwen import build_qwen_vision_tape, preset_manifest
+
+        for name, expected_layers, expected_hidden in (
+            ("qwen3.5-2b", 24, 2048),
+            ("qwen3.5-4b", 32, 2560),
+        ):
+            manifest = preset_manifest(name, context=512)
+            self.assertEqual(manifest["config"]["layers"], expected_layers)
+            self.assertEqual(manifest["config"]["hidden"], expected_hidden)
+            tape_llm = build_qwen35_tape(
+                manifest, 0, expected_layers, context=512, fuse_projections=True, fold_rms_norm=True
+            )
+            stage_img = lower_tape_to_stage_ir(
+                tape_llm, manifest, first=0, last=expected_layers, context=512, tile_attention=True, projection_tile=64, tensor_prefill=True
+            )
+            self.assertIn("prefillHiddenTiles", stage_img)
+            self.assertIn("prefillHiddenSingle", stage_img)
+            self.assertIn("mropePos", stage_img)
+            report = audit_qwen35_preset(name, context=4096)
+            self.assertEqual(report.layers, expected_layers)
+            self.assertGreater(report.m5_ceiling_tok_s, 0)
+
+            # Verify 24-layer 1024d qwen3vl_merger ViT tape matches HF mmproj-BF16.gguf geometry
+            cfg = MmprojConfig(
+                projector_type="qwen3vl_merger",
+                has_vision=True,
+                has_audio=False,
+                patch_size=16,
+                spatial_merge_size=2,
+                temporal_patch_size=2,
+                hidden_size=1024,
+                intermediate_size=4096,
+                num_layers=2,
+                num_heads=16,
+                projection_dim=expected_hidden,
+                eps=1e-6,
+                image_mean=(0.5, 0.5, 0.5),
+                image_std=(0.5, 0.5, 0.5),
+                min_pixels=3136,
+                max_pixels=1003520,
+                use_gelu=True,
+                use_rms_norm=False,
+            )
+            tensors = {
+                "v.patch_embd.weight": {"offset": 0, "nbytes": 1024 * 3 * 16 * 16 * 4, "shape": (1024, 3, 16, 16), "kind": "F32"},
+                "v.patch_embd.weight.1": {"offset": 0, "nbytes": 1024 * 3 * 16 * 16 * 4, "shape": (1024, 3, 16, 16), "kind": "F32"},
+                "v.patch_embd.bias": {"offset": 0, "nbytes": 1024 * 4, "shape": (1024,), "kind": "F32"},
+                "v.position_embd.weight": {"offset": 0, "nbytes": 2304 * 1024 * 4, "shape": (2304, 1024), "kind": "F32"},
+                "v.post_ln.weight": {"offset": 0, "nbytes": 1024 * 4, "shape": (1024,), "kind": "F32"},
+                "v.post_ln.bias": {"offset": 0, "nbytes": 1024 * 4, "shape": (1024,), "kind": "F32"},
+                "mm.0.weight": {"offset": 0, "nbytes": 4096 * 4096 * 2, "shape": (4096, 4096), "kind": "BF16"},
+                "mm.0.bias": {"offset": 0, "nbytes": 4096 * 4, "shape": (4096,), "kind": "F32"},
+                "mm.2.weight": {"offset": 0, "nbytes": expected_hidden * 4096 * 2, "shape": (expected_hidden, 4096), "kind": "BF16"},
+                "mm.2.bias": {"offset": 0, "nbytes": expected_hidden * 4, "shape": (expected_hidden,), "kind": "F32"},
+            }
+            for i in range(2):
+                p = f"v.blk.{i}."
+                tensors[p + "ln1.weight"] = {"offset": 0, "nbytes": 1024 * 4, "shape": (1024,), "kind": "F32"}
+                tensors[p + "ln1.bias"] = {"offset": 0, "nbytes": 1024 * 4, "shape": (1024,), "kind": "F32"}
+                tensors[p + "ln2.weight"] = {"offset": 0, "nbytes": 1024 * 4, "shape": (1024,), "kind": "F32"}
+                tensors[p + "ln2.bias"] = {"offset": 0, "nbytes": 1024 * 4, "shape": (1024,), "kind": "F32"}
+                tensors[p + "attn_qkv.weight"] = {"offset": 0, "nbytes": 3072 * 1024 * 2, "shape": (3072, 1024), "kind": "BF16"}
+                tensors[p + "attn_qkv.bias"] = {"offset": 0, "nbytes": 3072 * 4, "shape": (3072,), "kind": "F32"}
+                tensors[p + "attn_out.weight"] = {"offset": 0, "nbytes": 1024 * 1024 * 2, "shape": (1024, 1024), "kind": "BF16"}
+                tensors[p + "attn_out.bias"] = {"offset": 0, "nbytes": 1024 * 4, "shape": (1024,), "kind": "F32"}
+                tensors[p + "ffn_up.weight"] = {"offset": 0, "nbytes": 4096 * 1024 * 2, "shape": (4096, 1024), "kind": "BF16"}
+                tensors[p + "ffn_up.bias"] = {"offset": 0, "nbytes": 4096 * 4, "shape": (4096,), "kind": "F32"}
+                tensors[p + "ffn_down.weight"] = {"offset": 0, "nbytes": 1024 * 4096 * 2, "shape": (1024, 4096), "kind": "BF16"}
+                tensors[p + "ffn_down.bias"] = {"offset": 0, "nbytes": 1024 * 4, "shape": (1024,), "kind": "F32"}
+            tape = build_qwen_vision_tape({"path": "/tmp/fake-mmproj.gguf", "config": cfg, "tensors": tensors}, max_patches=256)
+            self.assertEqual(tape.nodes[-1].shape[-1], expected_hidden)
 
 
 if __name__ == "__main__":

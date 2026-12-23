@@ -1,6 +1,7 @@
 """Declarative ShapeTape inference recipes for Qwen3.5 & S5 dense/hybrid models.
 
-Covers ``qwen3.5-0.8b``, ``s5-nano``, ``qwen3.5-9b``, and ``qwen3.8-27b`` using
+Covers ``qwen3.5-0.8b``, ``qwen3.5-2b``, ``qwen3.5-4b``, ``s5-nano``,
+``qwen3.5-9b``, and ``qwen3.8-27b`` using
 the unified ``ygaraty.compiler.shapes.ShapeTape``, with optional operator fusion
 (``fused_qkv_gate_ab``, ``fused_gate_up_swiglu``, ``down_residual_add``) to
 maximize single-worker GPU utilization on Apple Metal and Linux Vulkan.
@@ -38,6 +39,42 @@ QWEN35_PRESETS: dict[str, dict[str, Any]] = {
         "context": 16384,
         "default_quant": "Q4_K_M",
         "approx_weight_bytes": 550 * 1024 * 1024,
+    },
+    "qwen3.5-2b": {
+        "family": "qwen35",
+        "layers": 24,
+        "hidden": 2048,
+        "intermediate": 6144,
+        "heads": 8,
+        "kv_heads": 2,
+        "head_dim": 256,
+        "kh": 16,
+        "vh": 16,
+        "dh": 128,
+        "kernel": 4,
+        "tied_embeddings": True,
+        "vocab": 248320,
+        "context": 16384,
+        "default_quant": "Q4_K_M",
+        "approx_weight_bytes": 1280 * 1024 * 1024,
+    },
+    "qwen3.5-4b": {
+        "family": "qwen35",
+        "layers": 32,
+        "hidden": 2560,
+        "intermediate": 9216,
+        "heads": 16,
+        "kv_heads": 4,
+        "head_dim": 256,
+        "kh": 16,
+        "vh": 32,
+        "dh": 128,
+        "kernel": 4,
+        "tied_embeddings": True,
+        "vocab": 248320,
+        "context": 16384,
+        "default_quant": "Q4_K_M",
+        "approx_weight_bytes": 2740 * 1024 * 1024,
     },
     "s5-nano": {
         "family": "qwen35",

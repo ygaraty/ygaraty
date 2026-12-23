@@ -325,7 +325,7 @@ for entry, threads, bindings, push in (
     ("vision_f32_gemm", 128, 4, 16),
     ("vision_add_pos_embd", 256, 2, 32),
     ("vision_2d_rope", 128, 1, 32),
-    ("vision_bidir_attn", 32, 2, 16),
+    ("vision_bidir_attn", 128, 2, 16),
     ("vision_gelu", 128, 1, 16),
 ):
     KERNEL_REGISTRY[entry] = KernelSpec(

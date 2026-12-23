@@ -22,4 +22,6 @@ uint32_t yg_bind(Stage *, uint32_t pipeline, const uint32_t *triples, uint32_t c
 int yg_wait(Stage *);
 int yg_map(Stage *, uint32_t id, void *out, uint32_t bytes);
 int yg_execute(Stage *, const uint32_t *commands, uint32_t count, int timed, double *ms);
+int yg_execute_profiled(Stage *, const uint32_t *commands, uint32_t count,
+                        double *out_ms, uint32_t max_dispatches, uint32_t *out_dispatches);
 #endif

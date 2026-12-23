@@ -97,6 +97,40 @@ def list_cached_models() -> list[dict]:
 
 
 def run_pull(args) -> int:
+    remote_name = getattr(args, "remote", None)
+    if remote_name:
+        import shlex
+        import subprocess
+        from . import remotes
+
+        profile = remotes.lookup(remote_name)
+        pull_args = ["pull", args.model]
+        if getattr(args, "quant", None):
+            pull_args.extend(["--quant", args.quant])
+        remote_cmd = (
+            'export PATH="$HOME/.local/share/ygaraty/venv/bin:/opt/homebrew/bin:$PATH"; '
+            "py=$(command -v python3); yg=$(command -v ygaraty); "
+            'if [ -n "$yg" ] && [ -x "$(dirname "$yg")/python" ]; then '
+            'py="$(dirname "$yg")/python"; fi; '
+            'exec "$py" -m ygaraty ' + shlex.join(pull_args)
+        )
+        ssh_opts = [
+            "ssh",
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=8",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "ControlMaster=no",
+            "-S",
+            "none",
+        ]
+        if profile.get("port"):
+            ssh_opts.extend(["-p", str(profile["port"])])
+        return subprocess.call([*ssh_opts, profile["destination"], remote_cmd])
     if getattr(args, "quant", None) == "auto":
         from .catalog import auto_quant
 
@@ -261,6 +295,7 @@ def add_parsers(commands):
     pull = commands.add_parser("pull", help="Download a Hugging Face GGUF model into the local cache")
     pull.add_argument("model", help="HF repo (org/repo[:QUANT]) or registry alias")
     pull.add_argument("--quant", help="Quantization selector (e.g. IQ2_S, Q4_K_M)")
+    pull.add_argument("--remote", metavar="NAME", help="Download directly onto a configured SSH worker")
 
     ls = commands.add_parser("ls", help="List locally cached GGUF models across Ygaraty and HF_HOME")
     ls.add_argument("--json", action="store_true", help="Output as JSON")

@@ -108,7 +108,8 @@ class SelectionTests(unittest.TestCase):
         ):
             rows = json.loads(self.invoke("models", "--fits", "one", "--json"))
             self.assertEqual(
-                [r["model"] for r in rows], ["s5-nano", "qwen3.5-0.8b"]
+                [r["model"] for r in rows],
+                ["s5-nano", "qwen3.5-0.8b", "qwen3.5-2b", "qwen3.5-4b"],
             )
             self.assertIn("projector missing", rows[1]["workers"][0]["vision"])
             rows = json.loads(

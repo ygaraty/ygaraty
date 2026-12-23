@@ -256,7 +256,12 @@ kernel void vision_2d_rope(device float *qkv [[buffer(0)]],
     qkv[base + tid + half_d] = x1 * cs + x0 * sn;
 }
 
-// 5. Non-Causal Bidirectional Multi-Head Self-Attention (4 query rows per SIMD group, reusing each K/V load 4x)
+// 5. Non-Causal Bidirectional Multi-Head FlashAttention (32x32 simdgroup_float8x8 MMA tiles)
+//    4 SIMD groups (128 threads) process 32 query rows per threadgroup against 32-key tiles:
+//    - Q * K^T via simdgroup_float8x8 (in 32-dim chunks)
+//    - Online row-wise softmax once per 32 keys (32x fewer rescales)
+//    - P * V via simdgroup_float8x8 accumulated into threadgroup Os[32][128]
+//    Handles any head_dim <= 128 (64 for 0.8B/2B/4B, 72 for 9B/Qwen4) in full FP32.
 struct VisionAttnParams {
     uint nPatches, heads, headDim;
     float scale;
@@ -266,61 +271,156 @@ kernel void vision_bidir_attn(device const float *qkv [[buffer(0)]],
                               device float *out [[buffer(1)]],
                               constant VisionAttnParams &p [[buffer(2)]],
                               uint2 tg [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint simd [[simdgroup_index_in_threadgroup]],
                               uint lane [[thread_index_in_simdgroup]]) {
     uint head = tg.x;
-    uint q0 = tg.y * 4u;
+    uint q0 = tg.y * 32u;
     if (head >= p.heads || q0 >= p.nPatches) return;
-    uint nq = min(4u, p.nPatches - q0);
     uint d = p.headDim;
-    uint n_elem = (d + 31u) >> 5u;
 
-    float ql[4][4];
-    float acc[4][4];
-    float high[4];
-    float den[4];
-    for (uint r = 0u; r < nq; ++r) {
-        ulong qb = ((ulong(q0 + r) * 3u) * p.heads + head) * d;
-        high[r] = 0.0f;
-        den[r] = 0.0f;
-        for (uint e = 0u; e < n_elem; ++e) {
-            uint idx = lane + e * 32u;
-            ql[r][e] = (idx < d) ? qkv[qb + idx] : 0.0f;
-            acc[r][e] = 0.0f;
-        }
+    threadgroup float As[32][32];   // 4 KB: Q chunk or PV staging
+    threadgroup float Bs[32][32];   // 4 KB: K^T chunk or V chunk
+    threadgroup float Ss[32][32];   // 4 KB: S = Q*K^T then P = softmax(S)
+    threadgroup float Os[32][128];  // 16 KB: running output accumulator [32, headDim]
+    threadgroup float Highs[32];
+    threadgroup float Dens[32];
+    threadgroup float Alphas[32];
+
+    // Zero Os and init Highs/Dens
+    for (uint idx = tid; idx < 32u * d; idx += 128u) {
+        uint r = idx / d;
+        uint c = idx - r * d;
+        Os[r][c] = 0.0f;
     }
-    for (uint k_idx = 0u; k_idx < p.nPatches; ++k_idx) {
-        ulong k_base = ((ulong(k_idx) * 3u + 1u) * p.heads + head) * d;
-        ulong v_base = ((ulong(k_idx) * 3u + 2u) * p.heads + head) * d;
-        float kv[4], vv[4];
-        for (uint e = 0u; e < n_elem; ++e) {
-            uint idx = lane + e * 32u;
-            kv[e] = (idx < d) ? qkv[k_base + idx] : 0.0f;
-            vv[e] = (idx < d) ? qkv[v_base + idx] : 0.0f;
+    if (tid < 32u) {
+        Highs[tid] = -INFINITY;
+        Dens[tid] = 0.0f;
+        Alphas[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sg_m = (simd >> 1u) * 16u;
+    uint sg_n = (simd & 1u) * 16u;
+
+    for (uint k0 = 0u; k0 < p.nPatches; k0 += 32u) {
+        // --- Step A: S[32, 32] = Q[q0..q0+31, 0..d-1] * K[k0..k0+31, 0..d-1]^T ---
+        simdgroup_float8x8 S00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 S01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 S10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 S11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        for (uint kd = 0u; kd < d; kd += 32u) {
+            for (uint e = 0u; e < 8u; ++e) {
+                uint idx = tid + e * 128u;
+                uint r = idx >> 5u;
+                uint c = idx & 31u;
+                uint gq = q0 + r;
+                uint gd = kd + c;
+                ulong qb = ((ulong(gq) * 3u) * p.heads + head) * d;
+                As[r][c] = (gq < p.nPatches && gd < d) ? qkv[qb + gd] : 0.0f;
+
+                uint gk = k0 + r;
+                ulong kb = ((ulong(gk) * 3u + 1u) * p.heads + head) * d;
+                Bs[c][r] = (gk < p.nPatches && gd < d) ? qkv[kb + gd] : 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_float8x8 A0, A1, B0, B1;
+                simdgroup_load(A0, &As[sg_m][kk], 32);
+                simdgroup_load(A1, &As[sg_m + 8u][kk], 32);
+                simdgroup_load(B0, &Bs[kk][sg_n], 32);
+                simdgroup_load(B1, &Bs[kk][sg_n + 8u], 32);
+                simdgroup_multiply_accumulate(S00, A0, B0, S00);
+                simdgroup_multiply_accumulate(S01, A0, B1, S01);
+                simdgroup_multiply_accumulate(S10, A1, B0, S10);
+                simdgroup_multiply_accumulate(S11, A1, B1, S11);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        for (uint r = 0u; r < nq; ++r) {
-            float dp = 0.0f;
-            for (uint e = 0u; e < n_elem; ++e) dp += ql[r][e] * kv[e];
-            float score = simd_sum(dp) * p.scale;
-            if (k_idx == 0u) {
-                high[r] = score;
-                den[r] = 1.0f;
-                for (uint e = 0u; e < n_elem; ++e) acc[r][e] = vv[e];
-            } else {
-                float next = max(high[r], score);
-                float prev = exp(high[r] - next);
-                float w = exp(score - next);
-                for (uint e = 0u; e < n_elem; ++e) acc[r][e] = acc[r][e] * prev + w * vv[e];
-                den[r] = den[r] * prev + w;
-                high[r] = next;
+
+        simdgroup_store(S00, &Ss[sg_m][sg_n], 32);
+        simdgroup_store(S01, &Ss[sg_m][sg_n + 8u], 32);
+        simdgroup_store(S10, &Ss[sg_m + 8u][sg_n], 32);
+        simdgroup_store(S11, &Ss[sg_m + 8u][sg_n + 8u], 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // --- Step B: Online softmax over the 32 keys (each SIMD group handles 8 rows, 32 lanes = 32 keys) ---
+        bool valid_k = (k0 + lane) < p.nPatches;
+        for (uint rr = 0u; rr < 8u; ++rr) {
+            uint r = simd * 8u + rr;
+            float val = valid_k ? (Ss[r][lane] * p.scale) : -1e30f;
+            float row_max = simd_max(val);
+            float prev_high = Highs[r];
+            float new_high = (k0 == 0u) ? row_max : max(prev_high, row_max);
+            float alpha = (k0 == 0u) ? 0.0f : exp(prev_high - new_high);
+            float pv = valid_k ? exp(val - new_high) : 0.0f;
+            float row_sum = simd_sum(pv);
+            Ss[r][lane] = pv;
+            if (lane == 0u) {
+                Highs[r] = new_high;
+                Dens[r] = Dens[r] * alpha + row_sum;
+                Alphas[r] = alpha;
             }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // --- Step C: O[32, d] = O[32, d] * alpha + P[32, 32] * V[k0..k0+31, 0..d-1] ---
+        for (uint kd = 0u; kd < d; kd += 32u) {
+            for (uint e = 0u; e < 8u; ++e) {
+                uint idx = tid + e * 128u;
+                uint r = idx >> 5u;
+                uint c = idx & 31u;
+                uint gk = k0 + r;
+                uint gd = kd + c;
+                ulong vb = ((ulong(gk) * 3u + 2u) * p.heads + head) * d;
+                Bs[r][c] = (gk < p.nPatches && gd < d) ? qkv[vb + gd] : 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            simdgroup_float8x8 O00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 O01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 O10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 O11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_float8x8 P0, P1, V0, V1;
+                simdgroup_load(P0, &Ss[sg_m][kk], 32);
+                simdgroup_load(P1, &Ss[sg_m + 8u][kk], 32);
+                simdgroup_load(V0, &Bs[kk][sg_n], 32);
+                simdgroup_load(V1, &Bs[kk][sg_n + 8u], 32);
+                simdgroup_multiply_accumulate(O00, P0, V0, O00);
+                simdgroup_multiply_accumulate(O01, P0, V1, O01);
+                simdgroup_multiply_accumulate(O10, P1, V0, O10);
+                simdgroup_multiply_accumulate(O11, P1, V1, O11);
+            }
+            simdgroup_store(O00, &As[sg_m][sg_n], 32);
+            simdgroup_store(O01, &As[sg_m][sg_n + 8u], 32);
+            simdgroup_store(O10, &As[sg_m + 8u][sg_n], 32);
+            simdgroup_store(O11, &As[sg_m + 8u][sg_n + 8u], 32);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint e = 0u; e < 8u; ++e) {
+                uint idx = tid + e * 128u;
+                uint r = idx >> 5u;
+                uint c = idx & 31u;
+                uint gd = kd + c;
+                if (gd < d) {
+                    Os[r][gd] = Os[r][gd] * Alphas[r] + As[r][c];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
-    for (uint r = 0u; r < nq; ++r) {
-        ulong out_base = (ulong(q0 + r) * p.heads + head) * d;
-        float inv_den = 1.0f / den[r];
-        for (uint e = 0u; e < n_elem; ++e) {
-            uint idx = lane + e * 32u;
-            if (idx < d) out[out_base + idx] = acc[r][e] * inv_den;
+
+    // --- Step D: Final normalize & write out ---
+    for (uint idx = tid; idx < 32u * d; idx += 128u) {
+        uint r = idx / d;
+        uint c = idx - r * d;
+        uint gq = q0 + r;
+        if (gq < p.nPatches) {
+            ulong out_base = (ulong(gq) * p.heads + head) * d;
+            out[out_base + c] = Os[r][c] / Dens[r];
         }
     }
 }
