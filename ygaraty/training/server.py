@@ -125,14 +125,16 @@ def create_app(session):
         try:
             auth = token(request)
             if action == "assignment":
+                wait_param = request.query_params.get("wait")
+                wait_s = float(wait_param) if wait_param is not None else 20.0
                 accept = request.headers.get("Accept", "")
                 if tensor_transport.CONTENT_TYPE in accept:
                     media_type, content = await asyncio.to_thread(
-                        session.assignment_frame, worker, auth
+                        session.assignment_frame, worker, auth, wait_seconds=wait_s
                     )
                     return Response(content, media_type=media_type)
                 content = await asyncio.to_thread(
-                    session.assignment_bytes, worker, auth
+                    session.assignment_bytes, worker, auth, wait_seconds=wait_s
                 )
                 return Response(content, media_type="application/json")
             if action == "result":

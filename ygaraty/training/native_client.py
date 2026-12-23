@@ -7,11 +7,11 @@ command buffer via MetalTrainingExecutor (zero Deno, zero PyTorch).
 
 from __future__ import annotations
 
+import http.client
 import json
 import secrets
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 
 import numpy as np
 
@@ -53,22 +53,69 @@ def _materialize_step_plan(template: dict, meta: dict, step_tensors: dict[str, n
     )
 
 
-def _http_call(
-    url: str,
-    *,
-    method: str = "POST",
-    token: str,
-    body: bytes | None = None,
-    content_type: str = "application/json",
-    accept: str = "application/json",
-    timeout: float = 30.0,
-) -> tuple[str, bytes]:
-    headers = {"Authorization": f"Bearer {token}", "Accept": accept}
-    if body is not None:
-        headers["Content-Type"] = content_type
-    req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.headers.get("Content-Type", ""), resp.read()
+class _KeepAliveClient:
+    """Persistent HTTP/1.1 client with automatic reconnect on transient drops."""
+
+    def __init__(self, base_url: str, timeout: float = 30.0):
+        parsed = urllib.parse.urlparse(base_url)
+        self.scheme = parsed.scheme
+        self.host = parsed.hostname or "127.0.0.1"
+        self.port = parsed.port or (443 if self.scheme == "https" else 80)
+        self.timeout = timeout
+        self.conn: http.client.HTTPConnection | None = None
+
+    def _connect(self):
+        self.close()
+        if self.scheme == "https":
+            self.conn = http.client.HTTPSConnection(self.host, self.port, timeout=self.timeout)
+        else:
+            self.conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+
+    def request(
+        self,
+        path: str,
+        *,
+        method: str = "POST",
+        token: str,
+        body: bytes | None = None,
+        content_type: str = "application/json",
+        accept: str = "application/json",
+    ) -> tuple[int, str, bytes]:
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": accept,
+            "Connection": "close",
+        }
+        if body is not None:
+            headers["Content-Type"] = content_type
+        req_timeout = 5.0
+        last_err: Exception | None = None
+        for attempt in range(8):
+            try:
+                self.close()
+                if self.scheme == "https":
+                    self.conn = http.client.HTTPSConnection(self.host, self.port, timeout=req_timeout)
+                else:
+                    self.conn = http.client.HTTPConnection(self.host, self.port, timeout=req_timeout)
+                self.conn.request(method, path, body=body, headers=headers)
+                resp = self.conn.getresponse()
+                data = resp.read()
+                status, ctype = resp.status, resp.getheader("Content-Type", "")
+                self.close()
+                return status, ctype, data
+            except (OSError, http.client.HTTPException) as exc:
+                last_err = exc
+                self.close()
+                time.sleep(0.1 * (attempt + 1))
+        raise ConnectionError(f"HTTP {method} {path} failed: {last_err}")
+
+    def close(self):
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except OSError:
+                pass
+            self.conn = None
 
 
 def contribute_native(
@@ -80,9 +127,9 @@ def contribute_native(
     backend: str = "auto",
 ) -> dict:
     """Join a TrainingSession over HTTP and train until completion on Metal/Vulkan."""
-    base = base_url.rstrip("/")
     cid = client_id or f"native-{secrets.token_hex(12)}"
     ex = MetalTrainingExecutor(mixed_precision=mixed_precision, backend=backend)
+    http_client = _KeepAliveClient(base_url, timeout=30.0)
     plan_cache: dict[str, dict] = {}
     worker = None
     worker_token = None
@@ -94,12 +141,14 @@ def contribute_native(
     try:
         while True:
             if worker is None:
-                _, raw = _http_call(
-                    f"{base}/api/join",
+                status_code, _, raw = http_client.request(
+                    "/api/join",
                     token=join_token,
                     body=json.dumps({"client_id": cid}).encode(),
                 )
                 total_http_bytes += len(raw)
+                if status_code >= 400:
+                    raise RuntimeError(f"Join failed ({status_code}): {raw.decode(errors='replace')}")
                 joined = json.loads(raw)
                 if "state" in joined:
                     return dict(
@@ -115,26 +164,46 @@ def contribute_native(
 
             if pending_frame is not None:
                 total_http_bytes += len(pending_frame)
-                _, raw = _http_call(
-                    f"{base}/api/workers/{worker}/result",
+                status_code, _, raw = http_client.request(
+                    f"/api/workers/{worker}/result",
                     token=worker_token,
                     body=pending_frame,
                     content_type=tensor_transport.CONTENT_TYPE,
                 )
                 total_http_bytes += len(raw)
+                if status_code == 401:
+                    worker = None
+                    pending_frame = None
+                    continue
+                if status_code == 409:
+                    import sys
+                    print(f"[native_client {worker}] 409 on result: {raw.decode(errors='replace')}", file=sys.stderr, flush=True)
+                    pending_frame = None
+                    continue
+                if status_code >= 400:
+                    raise RuntimeError(f"Result failed ({status_code}): {raw.decode(errors='replace')}")
                 receipt = json.loads(raw)
                 if receipt.get("accepted") is not True:
                     raise RuntimeError(f"Result rejected: {receipt}")
                 pending_frame = None
                 rounds_completed += 1
 
-            ctype, raw = _http_call(
-                f"{base}/api/workers/{worker}/assignment",
+            status_code, ctype, raw = http_client.request(
+                f"/api/workers/{worker}/assignment?wait=2",
                 token=worker_token,
                 body=b"{}",
                 accept=f"{tensor_transport.CONTENT_TYPE}, application/json",
             )
             total_http_bytes += len(raw)
+            if status_code == 401:
+                worker = None
+                pending_frame = None
+                continue
+            if status_code >= 400:
+                import sys
+                print(f"[native_client {worker}] {status_code} on assignment: {raw.decode(errors='replace')}", file=sys.stderr, flush=True)
+                time.sleep(0.2)
+                continue
             if not ctype.startswith(tensor_transport.CONTENT_TYPE):
                 status = json.loads(raw)
                 if status.get("state") in ("complete", "failed"):
@@ -159,11 +228,13 @@ def contribute_native(
             for i, step_meta in enumerate(meta["steps"]):
                 pid = step_meta["plan_id"]
                 if pid not in plan_cache:
-                    _, tpl_raw = _http_call(
-                        f"{base}/api/workers/{worker}/plan/{pid}",
+                    st_code, _, tpl_raw = http_client.request(
+                        f"/api/workers/{worker}/plan/{pid}",
                         method="GET",
                         token=worker_token,
                     )
+                    if st_code >= 400:
+                        raise RuntimeError(f"Plan fetch failed ({st_code})")
                     total_http_bytes += len(tpl_raw)
                     plan_cache[pid] = json.loads(tpl_raw)
                 step_tensors = {
@@ -227,4 +298,29 @@ def contribute_native(
                 dtypes=out_dtypes,
             )
     finally:
+        http_client.close()
         ex.close()
+
+
+def main():
+    import argparse
+
+    p = argparse.ArgumentParser(description="Native Metal/Vulkan YGT1 DiLoCo contributor")
+    p.add_argument("--url", required=True)
+    p.add_argument("--token", required=True)
+    p.add_argument("--client-id", default=None)
+    p.add_argument("--backend", choices=("auto", "metal", "vulkan"), default="auto")
+    p.add_argument("--mixed-precision", action="store_true")
+    args = p.parse_args()
+    rep = contribute_native(
+        args.url,
+        args.token,
+        client_id=args.client_id,
+        mixed_precision=args.mixed_precision,
+        backend=args.backend,
+    )
+    print(json.dumps(rep))
+
+
+if __name__ == "__main__":
+    main()
