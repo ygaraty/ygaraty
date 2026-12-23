@@ -397,3 +397,9 @@ parallelism compiler have been upgraded for Transformer-scale training:
   islands)` plan directly from a `ModelProfile` / `TrainingModelSpec` and
   `ClusterTopology` via `emit_training_plan()`. Benchmark cluster scenarios with
   `PYTHONPATH=. python tools/benchmark_alpa_planner.py`.
+
+See [research/training-second-season-local.md](https://github.com/ygaraty/ygaraty/blob/main/research/training-second-season-local.md)
+for the complete local 3-GPU (Apple M1 + Apple M5 + AMD Radeon 680M) benchmark
+report covering ConvNet Test A/B, 3,072-token Transformer updates (Tiny / 30M /
+97.6M), live 3-GPU LAN DiLoCo, and live 3-stage Metal → Vulkan → Metal 1F1B
+pipeline runs (97.6M and 161.3M).

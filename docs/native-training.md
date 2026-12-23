@@ -336,3 +336,7 @@ checkpointing (`0.00e+00` loss diff vs. single-GPU reference on loopback,
 |---|---|---:|---:|---:|---:|---|
 | **97.6M** (12L×768) | 4 + 4 + 4 layers | **494 / 398 / 518 MB** *(7.1×–9.2× less)* | 24.1–25.2 s (6 steps) | 733–765 | ~448 | `9.61 → 1.56` |
 | **161.3M** (21L×768) | 7 + 7 + 7 layers | **864 / 768 / 896 MB** | 31.4–32.8 s (5 steps) | 469–489 | ~474 | `9.61 → 3.28` |
+
+See [research/training-second-season-local.md](https://github.com/ygaraty/ygaraty/blob/main/research/training-second-season-local.md)
+for the full consolidated Season 2 benchmark tables, nanochat KPI comparison,
+and reproduction commands.
