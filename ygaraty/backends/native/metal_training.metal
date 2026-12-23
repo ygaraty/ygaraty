@@ -691,6 +691,7 @@ kernel void row_fast_f32(
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             float highest = s0[0];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             float se = 0.0f;
             float sx = 0.0f;
             for (uint j = tid; j < cols; j += 256u) {
@@ -714,6 +715,7 @@ kernel void row_fast_f32(
                 float smooth_loss = logtotal - s1[0] / float(cols);
                 total_loss += (1.0f - d.p0) * target_loss + d.p0 * smooth_loss;
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         if (tid == 0u) {
             store_checked(arena, d.dest, 0u, 0u, total_loss / float(d.count), fault);
@@ -741,6 +743,7 @@ kernel void row_fast_f32(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         float highest = s0[0];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         float se = 0.0f;
         for (uint j = tid; j < cols; j += 256u) {
             se += exp(arena[at_view(d.a, r, j)] - highest);
@@ -773,6 +776,7 @@ kernel void row_fast_f32(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         float mean = s0[0] / float(cols);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         float vsum = 0.0f;
         for (uint j = tid; j < cols; j += 256u) {
             float diff = arena[at_view(d.a, r, j)] - mean;
@@ -803,6 +807,7 @@ kernel void row_fast_f32(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         float mean = s0[0] / float(cols);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         float vsum = 0.0f;
         for (uint j = tid; j < cols; j += 256u) {
             float diff = arena[at_view(d.a, r, j)] - mean;
@@ -815,6 +820,7 @@ kernel void row_fast_f32(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         float inv = rsqrt(s0[0] / float(cols) + d.p3);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         float gm = 0.0f;
         float gnm = 0.0f;
         for (uint j = tid; j < cols; j += 256u) {
@@ -855,6 +861,7 @@ kernel void row_fast_f32(
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             float mean = s0[0] / float(cols);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             float vsum = 0.0f;
             for (uint j = tid; j < cols; j += 256u) {
                 float diff = arena[at_view(d.a, r, j)] - mean;
@@ -867,6 +874,7 @@ kernel void row_fast_f32(
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             float inv = rsqrt(s0[0] / float(cols) + d.p3);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             if (col < cols) {
                 float norm = (arena[at_view(d.a, r, col)] - mean) * inv;
                 acc += arena[at_view(d.c, r, col)] * norm;
@@ -908,8 +916,9 @@ kernel void row_fast_f32(
                     if (d_lane < off) s0[r0 + d_lane] += s0[r0 + d_lane + off];
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
+                float score = s0[r0] * d.p0;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (active) {
-                    float score = s0[r0] * d.p0;
                     float m_new = (score > m_val) ? score : m_val;
                     float alpha = exp(m_val - m_new);
                     float w = exp(score - m_new);
@@ -967,9 +976,10 @@ kernel void row_fast_f32(
                     }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
+                float score = s0[r0] * d.p0;
+                float dp = s1[r0];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (active) {
-                    float score = s0[r0] * d.p0;
-                    float dp = s1[r0];
                     float m_new = (score > m_val) ? score : m_val;
                     float alpha = exp(m_val - m_new);
                     float w = exp(score - m_new);
@@ -1000,9 +1010,12 @@ kernel void row_fast_f32(
                     }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
+                float sc_val = s0[r0];
+                float dp_val = s1[r0];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (active && d_lane < Dh) {
-                    float p = exp(s0[r0] * d.p0 - lse);
-                    float ds = p * (s1[r0] - d_mean) * d.p0;
+                    float p = exp(sc_val * d.p0 - lse);
+                    float ds = p * (dp_val - d_mean) * d.p0;
                     dq_acc += ds * k_val;
                 }
             }
@@ -1036,9 +1049,12 @@ kernel void row_fast_f32(
                     }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
+                float sc_val = s0[r0];
+                float dp_val = s1[r0];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (active && d_lane < Dh) {
-                    float p = exp(s0[r0] * d.p0 - s_lse[q_pos]);
-                    float ds = p * (s1[r0] - s_d[q_pos]) * d.p0;
+                    float p = exp(sc_val * d.p0 - s_lse[q_pos]);
+                    float ds = p * (dp_val - s_d[q_pos]) * d.p0;
                     dk_acc += ds * q_val;
                     dv_acc += p * do_val;
                 }

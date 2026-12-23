@@ -309,3 +309,17 @@ earlier 16-CPU DigitalOcean cluster across all three Transformer tiers
 ```bash
 PYTHONPATH=. python tools/benchmark_transformer_updates.py --tiers tiny 30m 100m --reps 3
 ```
+
+### Live 3-GPU heterogeneous LAN DiLoCo Transformer runs (M1 + M5 + AMD 680M)
+
+`tools/run_lan_diloco_transformer.py` runs token-weighted heterogeneous DiLoCo
+over fresh-socket chunked `YGT1 f32le` TCP using compile-once GPU schedules with
+in-place token injection on real repository text (`1.21M` train / `134k` val
+tokens for Tiny; `902k` / `100k` for 30M):
+
+| Tier | Setup | Wall time | Tokens | Live tok/s | Useful GFLOP/s | Sync % | Held-out val loss |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Tiny (3.15M) | 1× Apple M1 (Metal) | 36.65 s | 245,760 | 6,706 | 126.8 | 0.5% | `8.3247 → 4.1852` |
+| **Tiny (3.15M)** | **3-GPU LAN** (M1 `H=20` + AMD `H=42` + M5 `H=46`) | **39.83 s** | **1,327,104** | **33,323** (**4.97×**) | **629.9** | **13.6%** | **`8.3247 → 3.7944`** |
+| 30M (27.3M) | 1× Apple M1 (Metal) | 33.50 s | 61,440 | 1,834 | 300.2 | 5.3% | `9.7737 → 5.8864` |
+| **30M (27.3M)** | **3-GPU LAN** (M1 `H=8` + AMD `H=12` + M5 `H=20`) | **106.09 s** | **368,640** | **3,475** (**1.89×**) | **568.7** (**11.1×** vs DO `061`) | 63.4% | **`9.7737 → 5.3038`** |

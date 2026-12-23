@@ -626,7 +626,10 @@ class MetalTrainingExecutor:
             cid: arena.take_fresh(arr.shape) for cid, arr in plan.constants.items()
         }
         targets_list: list[int] = []
+        id_slices: list[tuple[int, int]] = []
+        target_slices: list[tuple[int, int]] = []
         adam_op_indices: list[tuple[int, float, float]] = []
+        loss_op_count = 0
         matmul_kind = 2 if self.mixed_precision else 1
         matmul_count = 0
 
@@ -738,14 +741,20 @@ class MetalTrainingExecutor:
                 t_offset = 0
                 if "targets" in t.attrs:
                     t_offset = len(targets_list)
-                    targets_list.extend(int(x) for x in t.attrs["targets"])
+                    vals = [int(x) for x in t.attrs["targets"]]
+                    targets_list.extend(vals)
+                    target_slices.append((t_offset, t_offset + len(vals)))
                 elif "ids" in t.attrs:
                     t_offset = len(targets_list)
-                    targets_list.extend(int(x) for x in t.attrs["ids"])
+                    vals = [int(x) for x in t.attrs["ids"]]
+                    targets_list.extend(vals)
+                    id_slices.append((t_offset, t_offset + len(vals)))
                 emit_point(POINT_OPS[t.op], args, out, t.attrs, t_offset)
             else:
                 raise NotImplementedError(f"Unsupported op in compiled schedule: {t.op}")
 
+            if t.id == plan.loss:
+                loss_op_count = len(ops)
             values[t.id] = out
             for dep in {inp.value for inp in t.inputs}:
                 remaining[dep] -= 1
@@ -787,14 +796,68 @@ class MetalTrainingExecutor:
         return dict(
             c_ops=c_ops,
             num_ops=len(ops),
+            loss_op_count=loss_op_count,
             matmul_count=matmul_count,
             arena_bytes=arena.cursor * 4,
             arena_np=arena_np,
             targets_np=targets_np,
+            id_slices=id_slices,
+            target_slices=target_slices,
             loss_offset=loss_view.offset,
             weight_views=weight_in_views,
+            moment_views=moment_in_views,
             adam_op_indices=adam_op_indices,
         )
+
+    def set_compiled_tokens(
+        self, compiled: dict, input_ids: np.ndarray, target_ids: np.ndarray
+    ) -> None:
+        """Update token/target buffers in-place on GPU with zero recompilation."""
+        tnp = compiled["targets_np"]
+        inp_u32 = np.asarray(input_ids, dtype=np.uint32).ravel()
+        tgt_u32 = np.asarray(target_ids, dtype=np.uint32).ravel()
+        for lo, hi in compiled["id_slices"]:
+            tnp[lo:hi] = inp_u32
+        for lo, hi in compiled["target_slices"]:
+            tnp[lo:hi] = tgt_u32
+
+    def load_compiled_weights(
+        self,
+        compiled: dict,
+        weights: dict[str, np.ndarray],
+        *,
+        reset_moments: bool = False,
+    ) -> None:
+        """Copy global weights into the compiled GPU arena in-place."""
+        arena_np = compiled["arena_np"]
+        for name, v in compiled["weight_views"].items():
+            flat = np.asarray(weights[name], dtype=np.float32).ravel()
+            arena_np[v.offset : v.offset + flat.size] = flat
+        if reset_moments:
+            for kind in ("m", "v"):
+                for v in compiled["moment_views"][kind].values():
+                    arena_np[v.offset : v.offset + v.shape[0] * v.shape[1]] = 0.0
+
+    def read_compiled_weights(self, compiled: dict) -> dict[str, np.ndarray]:
+        """Read updated local weights out of the compiled GPU arena."""
+        arena_np = compiled["arena_np"]
+        out: dict[str, np.ndarray] = {}
+        for name, v in compiled["weight_views"].items():
+            size = v.shape[0] * v.shape[1]
+            out[name] = arena_np[v.offset : v.offset + size].reshape(v.shape).copy()
+        return out
+
+    def eval_compiled_loss(
+        self, compiled: dict, input_ids: np.ndarray, target_ids: np.ndarray
+    ) -> float:
+        """Run forward-only prefix of compiled schedule (zero weight mutation)."""
+        self.set_compiled_tokens(compiled, input_ids, target_ids)
+        rc = self._lib.yg_train_execute_ops(
+            self._ctx, compiled["c_ops"], compiled["loss_op_count"]
+        )
+        if rc != 0:
+            raise RuntimeError(f"Compiled GPU eval failed with code {rc}")
+        return float(compiled["arena_np"][compiled["loss_offset"]])
 
     def step_compiled(self, compiled: dict, step_num: int) -> tuple[float, float]:
         """Run one compiled step in-place on GPU with zero Python graph overhead."""

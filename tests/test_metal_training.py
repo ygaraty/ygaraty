@@ -151,6 +151,56 @@ class MetalTrainingParityTests(unittest.TestCase):
         self.assertGreater(dt2, 0.0)
         self.assertLess(loss2, loss1)
 
+    def test_compiled_token_injection_and_lan_diloco_loopback(self):
+        import threading
+        from ygaraty.training.lan_diloco_transformer import (
+            TIERS,
+            TransformerTierSpec,
+            run_coordinator,
+            run_worker_node,
+        )
+
+        # Register a tiny ephemeral spec for a fast (<1s) loopback DiLoCo test
+        TIERS["_test_mini"] = TransformerTierSpec("Mini", 2, 64, 128, 2, 128, 2, 16, 5e-3)
+        try:
+            rng = np.random.default_rng(7)
+            # Repeating structured pattern so loss drops sharply in 2 rounds
+            pattern = np.arange(32, dtype=np.uint32)
+            train_tokens = np.tile(pattern, 40)
+            val_tokens = np.tile(pattern, 10)
+            threads = []
+            errs = []
+
+            def on_listen(port):
+                for _ in range(2):
+                    def _w():
+                        try:
+                            run_worker_node("127.0.0.1", port, tier="_test_mini", local_steps=2, seed=7)
+                        except Exception as exc:
+                            errs.append(exc)
+                    t = threading.Thread(target=_w, daemon=True)
+                    t.start()
+                    threads.append(t)
+
+            res = run_coordinator(
+                tier="_test_mini",
+                num_workers=2,
+                rounds=2,
+                train_tokens=train_tokens,
+                val_tokens=val_tokens,
+                bind_host="127.0.0.1",
+                port=0,
+                seed=7,
+                on_listen=on_listen,
+            )
+            for t in threads:
+                t.join(15.0)
+            self.assertEqual(errs, [])
+            self.assertEqual(res["num_workers"], 2)
+            self.assertLess(res["val_loss_end"], res["val_loss_start"])
+        finally:
+            TIERS.pop("_test_mini", None)
+
 
 if __name__ == "__main__":
     unittest.main()
