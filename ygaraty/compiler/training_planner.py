@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from typing import Any
+
+from ygaraty.compiler.gguf_planner import ModelProfile, WorkerProfile
 
 GIB = 1024**3
 MIB = 1024**2
@@ -485,3 +488,138 @@ def plan_hybrid_islands(
 
     results.sort(key=lambda r: r.tokens_per_sec, reverse=True)
     return results
+
+
+@dataclass(frozen=True)
+class ClusterTopology:
+    """Declarative cluster topology description for Alpa + Hybrid Islands planning."""
+
+    island_meshes: tuple[DeviceMesh, ...]
+    num_islands: int = 1
+    local_steps_h: int = 32
+    inter_stage_bw_gb_s: float = 1.25
+    inter_stage_rtt_ms: float = 0.5
+    wan_bw_mbps: float = 100.0
+    wan_rtt_ms: float = 50.0
+
+
+def model_spec_from_gguf_profile(
+    profile: ModelProfile,
+    *,
+    seq_len: int = 1024,
+    global_batch: int = 32,
+    heads: int = 16,
+    kv_heads: int | None = None,
+    ffn_hidden: int | None = None,
+    mixed_precision: bool = True,
+    optimizer: str = "muon",
+) -> TrainingModelSpec:
+    """Convert a gguf_planner.ModelProfile directly into a TrainingModelSpec."""
+    h = max(1, int(profile.hidden))
+    ffn = ffn_hidden or int(round(h * 8 / 3 / 64) * 64) or (4 * h)
+    eff_heads = heads if h % heads == 0 else max(1, h // 64)
+    return TrainingModelSpec(
+        name=profile.family,
+        num_layers=max(1, profile.num_layers),
+        hidden=h,
+        ffn_hidden=ffn,
+        heads=eff_heads,
+        kv_heads=kv_heads,
+        vocab=max(1, int(profile.vocab)),
+        seq_len=seq_len,
+        global_batch=global_batch,
+        mixed_precision=mixed_precision,
+        optimizer=optimizer,
+    )
+
+
+def mesh_from_worker_profile(
+    worker: WorkerProfile,
+    *,
+    num_devices: int = 1,
+    tflops: float | None = None,
+    intra_bw_gb_s: float = 16.0,
+) -> DeviceMesh:
+    """Convert a gguf_planner.WorkerProfile into an Alpa DeviceMesh."""
+    # Heuristic sustained compute from memory bandwidth if TFLOP/s isn't explicit
+    est_tflops = tflops if tflops is not None else max(1.0, worker.bandwidth_gb_s / 15.0)
+    return DeviceMesh(
+        name=worker.name or worker.backend,
+        num_devices=num_devices,
+        vram_bytes=worker.memory_budget_bytes,
+        tflops=est_tflops,
+        intra_bw_gb_s=intra_bw_gb_s,
+    )
+
+
+def emit_training_plan(
+    model: TrainingModelSpec | ModelProfile,
+    topology: ClusterTopology,
+    *,
+    seq_len: int = 1024,
+    global_batch: int = 32,
+) -> dict[str, Any]:
+    """Emit a complete JSON-serializable (intra-op, inter-op, outer DiLoCo) plan."""
+    spec = (
+        model_spec_from_gguf_profile(model, seq_len=seq_len, global_batch=global_batch)
+        if isinstance(model, ModelProfile)
+        else model
+    )
+    candidates = plan_hybrid_islands(
+        spec,
+        topology.island_meshes,
+        num_islands=topology.num_islands,
+        local_steps_h=topology.local_steps_h,
+        inter_stage_bw_gb_s=topology.inter_stage_bw_gb_s,
+        inter_stage_rtt_ms=topology.inter_stage_rtt_ms,
+        wan_bw_mbps=topology.wan_bw_mbps,
+        wan_rtt_ms=topology.wan_rtt_ms,
+    )
+    if not candidates:
+        raise ValueError("No feasible Alpa training plan fits within cluster VRAM")
+    winner = candidates[0]
+    return dict(
+        format="ygaraty-alpa-training-plan/v1",
+        model=dict(name=spec.name, total_params=spec.total_params, num_layers=spec.num_layers),
+        selected_strategy=winner.strategy,
+        outer_diloco_islands=dict(
+            num_islands=winner.num_islands,
+            local_steps_h=winner.local_steps_h,
+            eager_outer_update=(winner.strategy == "hybrid_diloco_eager"),
+            outer_sync_s=round(winner.outer_sync_s, 4),
+        ),
+        inter_op_stages=[
+            dict(
+                stage_id=st.stage_id,
+                mesh=st.mesh_name,
+                layers=[st.first_layer, st.last_layer],
+                in_flight_microbatches=st.in_flight_microbatches,
+                intra_op_sharding=dict(
+                    tp=st.intra.tp,
+                    dp=st.intra.dp,
+                    zero_stage=st.intra.zero_stage,
+                    activation_checkpointing=st.intra.checkpointing,
+                    peak_vram_bytes=st.intra.peak_vram_bytes,
+                ),
+            )
+            for st in winner.island_plan.stages
+        ],
+        schedule_1f1b=dict(
+            num_microbatches=winner.island_plan.num_microbatches,
+            microbatch_size=winner.island_plan.microbatch_size,
+            bubble_fraction=round(winner.island_plan.bubble_fraction, 4),
+        ),
+        estimates=dict(
+            effective_step_time_s=round(winner.effective_step_time_s, 4),
+            tokens_per_sec=round(winner.tokens_per_sec, 1),
+            comm_efficiency=round(winner.comm_efficiency, 4),
+        ),
+        alternatives=[
+            dict(
+                strategy=c.strategy,
+                tokens_per_sec=round(c.tokens_per_sec, 1),
+                comm_efficiency=round(c.comm_efficiency, 4),
+            )
+            for c in candidates[1:]
+        ],
+    )

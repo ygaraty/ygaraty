@@ -364,3 +364,36 @@ scaling or communication savings from a peer-to-peer tree.
 Use [native training contributors](native-training.md) for Deno/wgpu workers,
 binary tensor transport and direct peer-tree reduction with 1, 2, 4 or 10 workers.
 This synchronous shared-Adam experiment is separate from DiLoCo rounds.
+
+## Binary YGT1 DiLoCo, native Metal/Vulkan, and Alpa-style parallelism
+
+On `training_second_season`, the DiLoCo transport, single-GPU runtime, and
+parallelism compiler have been upgraded for Transformer-scale training:
+
+- **Compile-once plan caching & binary `YGT1` transport:** `ConvNetRecipe`
+  caches compiled task templates per batch size and serves each template once
+  via `GET /api/workers/{worker}/plan/{plan_id}`. Contributors negotiate binary
+  `YGT1` (`application/vnd.ygaraty.tensor`, supporting `f64le` and upload-only
+  `f32le` pseudo-gradients) on `/assignment` and `/result`, cutting coordinator
+  prep time by **85.4×** and wire bytes by **3.2–5.3×** while staying backwards
+  compatible with JSON clients. Measure with
+  `PYTHONPATH=. python tools/benchmark_diloco_transport.py`.
+- **Native Metal & Vulkan single-command-buffer execution:**
+  `ygaraty/backends/native/metal_training.{metal,m,py}` and
+  `vulkan_training.{comp,c}` execute an entire $H$-step local round in **one**
+  Metal/Vulkan command buffer (with FP16-compute / FP32-accum `MPSMatrixMultiplication`
+  on Apple Silicon and 64×64×16 register-tiled FP32/FP16 GEMMs on Vulkan RADV).
+  See [native-training.md](native-training.md#native-metal-and-vulkan-training)
+  for Apple M1 Metal and AMD Radeon 680M Vulkan benchmarks.
+- **Collectives, Megatron TP, ZeRO-1, and 1F1B:** `Tape`/`ShapeTape` now expose
+  first-class `all_reduce`, `copy_to_parallel_region`, `reduce_scatter`,
+  `all_gather`, `p2p_send`, and `p2p_recv` primitives with reverse-mode autodiff.
+  `ygaraty/training/collectives.py` provides `TensorParallelMLP`, `ZeRO1Adam`,
+  `schedule_1f1b` / `run_1f1b_step`, and persistent TCP `YGT1`
+  `P2PChannel` / `NetworkCollectiveGroup` ring collectives.
+- **Alpa-style hierarchical training planner & Hybrid Islands (DO-12 / DO-13):**
+  `ygaraty/compiler/training_planner.py` extends `gguf_planner.py` and `cost.py`
+  to emit a complete `(intra-op sharding, inter-op 1F1B stages, outer DiLoCo
+  islands)` plan directly from a `ModelProfile` / `TrainingModelSpec` and
+  `ClusterTopology` via `emit_training_plan()`. Benchmark cluster scenarios with
+  `PYTHONPATH=. python tools/benchmark_alpa_planner.py`.

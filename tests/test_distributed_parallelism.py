@@ -253,6 +253,43 @@ class DistributedParallelismTests(unittest.TestCase):
         for r in range(3):
             np.testing.assert_allclose(outputs[r], expected, rtol=1e-12, atol=1e-12)
 
+    def test_emit_training_plan_from_gguf_profile(self):
+        from ygaraty.compiler.gguf_planner import LayerProfile, ModelProfile, WorkerProfile
+        from ygaraty.compiler.training_planner import (
+            ClusterTopology,
+            emit_training_plan,
+            mesh_from_worker_profile,
+        )
+
+        profile = ModelProfile(
+            family="qwen-test",
+            layers=tuple(LayerProfile(i, "dense", 0, 0, 0, 0) for i in range(12)),
+            embed_bytes=0,
+            head_bytes=0,
+            ple_bytes=0,
+            drafter_bytes=0,
+            context=2048,
+            vocab=32000,
+            hidden=768,
+            top_k=1,
+            experts=1,
+        )
+        w0 = mesh_from_worker_profile(WorkerProfile(24 * GIB, 200.0, name="mac-m4"), tflops=15.0)
+        w1 = mesh_from_worker_profile(WorkerProfile(16 * GIB, 100.0, name="amd-680m"), tflops=8.0)
+        topo = ClusterTopology(
+            island_meshes=(w0, w1), num_islands=2, local_steps_h=32, wan_bw_mbps=100.0
+        )
+        plan = emit_training_plan(profile, topo, seq_len=512, global_batch=32)
+        self.assertEqual(plan["format"], "ygaraty-alpa-training-plan/v1")
+        self.assertIn("intra_op_sharding", plan["inter_op_stages"][0])
+        self.assertEqual(plan["outer_diloco_islands"]["num_islands"], 2)
+        self.assertEqual(
+            plan["inter_op_stages"][0]["layers"][0], 0
+        )
+        self.assertEqual(
+            plan["inter_op_stages"][-1]["layers"][1], 12
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

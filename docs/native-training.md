@@ -246,3 +246,46 @@ Use `tools/profile_training_coordinator.py` for phase timers or its separate
 with a baseline checkout for unprofiled comparisons. The
 [local report and reproduction commands](https://github.com/ygaraty/ygaraty/blob/main/research/coordinator-overhead-local.md)
 include source hashes, retry/recovery checks and all three-seed measurements.
+
+## Native Metal and Vulkan training
+
+For single-GPU and heterogeneous LAN training without Deno or PyTorch,
+`ygaraty/backends/native/metal_training.py` auto-selects **Apple Metal**
+(`metal_training.m` + `metal_training.metal` + `MPSMatrixMultiplication`) on
+Apple Silicon or **Vulkan 1.2** (`vulkan_training.c` + `vulkan_training.comp`,
+zero `vulkan-headers` required) on Linux GPUs. Both share the exact same
+`yg_train_*` C ABI and encode an entire $H$-step local round into a single
+command buffer over a unified/host-visible arena.
+
+### Measured Metal vs. Vulkan single-GPU results
+
+| Benchmark | `450b147` Deno/wgpu (M1) | Native Metal (Apple M1) | Native Vulkan (AMD 680M RADV) |
+|---|---:|---:|---:|
+| ConvNet 8/16/16 Muon (3,072 samples) | 6.88 s | **1.921 s** (1.30 s GPU, 3.58× faster) | **1.497 s** (1.06 s GPU, 4.60× faster) |
+| GEMM `1024³` (FP32 / FP16-accum-FP32) | — | 0.66 / **1.03 TFLOP/s** | 1.54 / **1.56 TFLOP/s** |
+| GEMM `2048³` (FP32 / FP16-accum-FP32) | — | 1.30 / **1.44 TFLOP/s** | 1.60 / **1.68 TFLOP/s** |
+| 2.25M Causal Transformer (2 islands, 15,360 tok) | — | **1,413.7 GPU tok/s** (loss 5.28 → 3.54) | **1,799.8 GPU tok/s** (loss 5.28 → 3.57) |
+
+Run parity tests and benchmarks locally on Metal or Linux Vulkan:
+
+```bash
+PYTHONPATH=. python -m unittest -v tests/test_metal_training.py
+PYTHONPATH=. python tools/benchmark_metal_training.py
+```
+
+### Heterogeneous LAN 1F1B pipeline (Metal ↔ Vulkan)
+
+`tools/run_lan_1f1b.py` splits a model across two hosts over persistent TCP
+`YGT1` sockets (`P2PChannel`) executing `schedule_1f1b`. On a live LAN test
+between an Apple M1 (Stage 0, Metal) and an AMD Radeon 680M (Stage 1, Vulkan),
+15 steps × 4 microbatches × batch 64 (`hidden=512`, `YGT1 f32le`) ran in
+**1.92 s** (**~2,000 samples/s**, 7.51 MB/direction) with smooth loss drop from
+`2.8147 → 1.9622`.
+
+```bash
+# Host 0 (e.g. Mac Metal)
+PYTHONPATH=. python tools/run_lan_1f1b.py --stage 0 --port 19780 --steps 15
+
+# Host 1 (e.g. Linux AMD Vulkan)
+PYTHONPATH=. python tools/run_lan_1f1b.py --stage 1 --peer-host <HOST0_IP> --port 19780 --steps 15
+```

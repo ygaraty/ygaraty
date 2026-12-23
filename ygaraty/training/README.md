@@ -104,3 +104,18 @@ checkouts with `tools/benchmark_training_coordinator.py`. See the
 [subsequent local coordinator result](../../research/coordinator-overhead-local.md).
 Their hardware, sample budgets and implementation revisions differ; local
 speedups cannot be multiplied into the earlier NVIDIA timings.
+
+## Native Metal/Vulkan, Collectives, and Alpa Planning
+
+- `tensor_transport.py` / `session.py` / `server.py` / `convnet_webgpu.py`:
+  compile-once plan template caching (`GET /api/workers/{worker}/plan/{plan_id}`)
+  and content-negotiated binary `YGT1` (`f64le` + `f32le`) DiLoCo rounds.
+- `collectives.py`: `CollectiveGroup`, `TensorParallelMLP`, `ZeRO1Adam`,
+  `schedule_1f1b` / `run_1f1b_step`, and TCP `YGT1` `P2PChannel` /
+  `NetworkCollectiveGroup` ring collectives.
+- `alpa_transformer.py`: end-to-end Causal Transformer training combining
+  `ygaraty/compiler/training_planner.py`, native Metal/Vulkan execution, and
+  `YGT1 f32le` Hybrid DiLoCo.
+- `../backends/native/metal_training.{metal,m,py}` and
+  `../backends/native/vulkan_training.{comp,c}`: shared `yg_train_*` C ABI
+  single-command-buffer GPU training runtimes for Apple Metal and Linux Vulkan.
