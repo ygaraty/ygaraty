@@ -612,7 +612,7 @@ class MetalTrainingExecutor:
         )
         return final_weights, final_moments, losses, stats
 
-    def compile_step_schedule(self, plan, weights, moments):
+    def compile_step_schedule(self, plan, weights, moments, *, keep_ids=None, copy_weights_back=True):
         """Compile a single StepPlan once into a reusable YGTrainOp C array + arena layout."""
         arena = _ArenaAllocator()
         zero = arena.take((1, 1))
@@ -702,7 +702,8 @@ class MetalTrainingExecutor:
             for name, sid in refs[kind].items():
                 values[sid] = arena.retain(moment_in_views[kind][name])
 
-        keep = {plan.loss, *plan.updates.values()}
+        keep = {plan.loss, *plan.updates.values(), *(keep_ids or ())}
+        op_marks: dict[str, int] = {}
         remaining: dict[str, int] = {}
         for t in plan.tasks:
             for dep in {inp.value for inp in t.inputs}:
@@ -755,6 +756,8 @@ class MetalTrainingExecutor:
 
             if t.id == plan.loss:
                 loss_op_count = len(ops)
+            if keep_ids and t.id in keep_ids:
+                op_marks[t.id] = len(ops)
             values[t.id] = out
             for dep in {inp.value for inp in t.inputs}:
                 remaining[dep] -= 1
@@ -766,8 +769,9 @@ class MetalTrainingExecutor:
         # Copy updated weights & moments back into their in-place input slots so
         # subsequent steps run 100% resident on GPU with ZERO host weight copies!
         loss_view = values[plan.loss]
-        for name, pid in plan.parameters.items():
-            emit_point(0, [values[plan.updates[pid]]], weight_in_views[name])
+        if copy_weights_back:
+            for name, pid in plan.parameters.items():
+                emit_point(0, [values[plan.updates[pid]]], weight_in_views[name])
         for kind in ("m", "v"):
             for name, sid in refs[kind].items():
                 emit_point(0, [values[plan.updates[sid]]], moment_in_views[kind][name])
@@ -797,6 +801,7 @@ class MetalTrainingExecutor:
             c_ops=c_ops,
             num_ops=len(ops),
             loss_op_count=loss_op_count,
+            op_marks=op_marks,
             matmul_count=matmul_count,
             arena_bytes=arena.cursor * 4,
             arena_np=arena_np,
@@ -806,8 +811,36 @@ class MetalTrainingExecutor:
             loss_offset=loss_view.offset,
             weight_views=weight_in_views,
             moment_views=moment_in_views,
+            const_views=const_in_views,
+            kept_views={tid: values[tid] for tid in (keep_ids or ()) if tid in values},
             adam_op_indices=adam_op_indices,
         )
+
+    def set_compiled_constant(self, compiled: dict, name: str, arr: np.ndarray) -> None:
+        v = compiled["const_views"][name]
+        flat = np.asarray(arr, dtype=np.float32).ravel()
+        compiled["arena_np"][v.offset : v.offset + flat.size] = flat
+
+    def read_compiled_view(self, compiled: dict, name: str) -> np.ndarray:
+        v = compiled["kept_views"][name]
+        size = v.shape[0] * v.shape[1]
+        return compiled["arena_np"][v.offset : v.offset + size].reshape(v.shape).copy()
+
+    def read_compiled_moments(self, compiled: dict, kind: str = "m") -> dict[str, np.ndarray]:
+        arena_np = compiled["arena_np"]
+        out: dict[str, np.ndarray] = {}
+        for name, v in compiled["moment_views"][kind].items():
+            size = v.shape[0] * v.shape[1]
+            out[name] = arena_np[v.offset : v.offset + size].reshape(v.shape).copy()
+        return out
+
+    def run_compiled_prefix(self, compiled: dict, num_ops: int) -> float:
+        t0 = time.perf_counter()
+        rc = self._lib.yg_train_execute_ops(self._ctx, compiled["c_ops"], num_ops)
+        dt = time.perf_counter() - t0
+        if rc != 0:
+            raise RuntimeError(f"Compiled GPU prefix ({num_ops} ops) failed with code {rc}")
+        return dt
 
     def set_compiled_tokens(
         self, compiled: dict, input_ids: np.ndarray, target_ids: np.ndarray

@@ -201,6 +201,53 @@ class MetalTrainingParityTests(unittest.TestCase):
         finally:
             TIERS.pop("_test_mini", None)
 
+    def test_three_stage_1f1b_transformer_matches_single_gpu_exact(self):
+        import threading
+        from ygaraty.training.collectives import P2PChannel
+        from ygaraty.training.lan_1f1b_transformer import PIPELINE_SPECS, run_pipeline_stage
+
+        spec = PIPELINE_SPECS["mini"]
+        tokens = np.tile(np.arange(64, dtype=np.uint32), 20)
+        ref = run_pipeline_stage(
+            spec=spec, stage_id=0, num_stages=1, steps=3, tokens=tokens,
+            prev_chan=None, next_chan=None, seed=42, mixed_precision=False,
+        )
+
+        p01, p12 = 19830, 19831
+        out = {}
+        errs = []
+
+        def run_s(sid):
+            cdict = {}
+            def op():
+                if sid > 0:
+                    cdict["p"] = P2PChannel.connect("127.0.0.1", p01 if sid == 1 else p12)
+            def on():
+                if sid < 2:
+                    cdict["n"] = P2PChannel.listen_accept("127.0.0.1", p01 if sid == 0 else p12)
+            t1, t2 = threading.Thread(target=op), threading.Thread(target=on)
+            t1.start(); t2.start(); t1.join(); t2.join()
+            try:
+                out[sid] = run_pipeline_stage(
+                    spec=spec, stage_id=sid, num_stages=3, steps=3, tokens=tokens,
+                    prev_chan=cdict.get("p"), next_chan=cdict.get("n"), seed=42, mixed_precision=False,
+                )
+            except Exception as exc:
+                errs.append(exc)
+            finally:
+                for c in cdict.values():
+                    c.close()
+
+        ts = [threading.Thread(target=run_s, args=(i,)) for i in range(3)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(30.0)
+        self.assertEqual(errs, [])
+        self.assertEqual([out[i]["peak_inflight_microbatches"] for i in range(3)], [3, 2, 1])
+        for a, b in zip(ref["losses"], out[2]["losses"]):
+            self.assertAlmostEqual(a, b, delta=1e-4)
+
 
 if __name__ == "__main__":
     unittest.main()
