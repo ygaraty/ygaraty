@@ -11,7 +11,7 @@ import socket
 import struct
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable
 
 import numpy as np
@@ -566,7 +566,6 @@ class NetworkCollectiveGroup:
 
     def _ring_exchange(self, send_arr: np.ndarray, tag: int) -> np.ndarray:
         """Simultaneously send to right neighbor and receive from left neighbor."""
-        recv_holder: list[np.ndarray] = []
         err_holder: list[Exception] = []
 
         def do_send():

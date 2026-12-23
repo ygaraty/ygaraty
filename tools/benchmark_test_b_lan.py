@@ -21,7 +21,6 @@ from pathlib import Path
 import uvicorn
 
 from ygaraty.training.datasets import load_dataset
-from ygaraty.training.native_client import contribute_native
 from ygaraty.training.server import create_app
 from ygaraty.training.session import TrainingConfig, TrainingSession
 

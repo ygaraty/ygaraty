@@ -31,7 +31,6 @@ from ygaraty.compiler.training_planner import (
     plan_hybrid_islands,
 )
 from ygaraty.training import tensor_transport
-from ygaraty.training.collectives import schedule_1f1b
 from ygaraty.training.coordinator import Coordinator, DiLoCoConfig, RoundResult
 from ygaraty.training.transformer import StepPlan
 

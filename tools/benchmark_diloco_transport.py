@@ -18,7 +18,6 @@ import numpy as np
 
 from ygaraty.models.transformer_translation import parameter_specs
 from ygaraty.training import tensor_transport
-from ygaraty.training.convnet_webgpu import ConvBatch, ConvNetRecipe
 from ygaraty.training.coordinator import describe_tensors
 from ygaraty.training.datasets import ImageDataset
 from ygaraty.training.session import TrainingConfig, TrainingSession
@@ -170,7 +169,6 @@ def bench_transformer_tiers(skip_large_json=False):
             json_mb = (param_count * 19) / (1024 * 1024)
 
         # YGT1 f32le pseudo-gradient upload (exp 057: lossless upload-only float32).
-        dtypes_f32 = {k: "f32le" for k in weights}
         # Note: YGT1 MAX_FRAME is 64 MiB; chunk large models across frames if needed.
         max_elems_f32 = (tensor_transport.MAX_FRAME - 1024 * 1024) // 4
         t0 = time.perf_counter()

@@ -7,7 +7,6 @@ outer Nesterov momentum, and held-out validation loss evaluation.
 
 from __future__ import annotations
 
-import json
 import math
 import re
 import socket
@@ -15,7 +14,6 @@ import struct
 import threading
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 

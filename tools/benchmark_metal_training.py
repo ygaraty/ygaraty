@@ -6,7 +6,6 @@
    measuring achieved TFLOP/s on Apple Silicon simdgroup_matrix units.
 """
 
-import ctypes
 import json
 import time
 
