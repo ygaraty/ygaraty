@@ -359,6 +359,99 @@ class MetalTrainingParityTests(unittest.TestCase):
                 np.testing.assert_array_equal(w_loaded[k], arr)
             self.assertEqual(set(v_loaded), set(moments["m"]))
 
+    def test_cross_attention_parity_and_encdec_clip_norm(self):
+        import math
+        from ygaraty.compiler.tasks import Input, Task
+        from ygaraty.training.lan_diloco_transformer import (
+            TransformerTierSpec,
+            build_encdec_step_plan,
+        )
+        from ygaraty.training.transformer import StepPlan
+
+        # 1. Exact float64 NumPy parity for mha_cross_fwd, mha_cross_bwd_q, mha_cross_bwd_kv with PAD=0 key masking
+        rng = np.random.default_rng(42)
+        B, Tq, Tkv, H, Dh = 2, 12, 16, 2, 32
+        D = H * Dh
+        scale = 1.0 / math.sqrt(Dh)
+        Q = rng.standard_normal((B * Tq, D)).astype(np.float32) * 0.3
+        KV = rng.standard_normal((B * Tkv, 2 * D)).astype(np.float32) * 0.3
+        dO = rng.standard_normal((B * Tq, D)).astype(np.float32) * 0.3
+        src_ids = np.ones((B, Tkv), dtype=np.uint32)
+        src_ids[0, 10:] = 0  # PAD tail in sample 0
+        src_ids[1, 13:] = 0  # PAD tail in sample 1
+        src_flat = src_ids.ravel()
+
+        q64 = Q.astype(np.float64).reshape(B, Tq, H, Dh).transpose(0, 2, 1, 3)
+        k64 = KV[:, :D].astype(np.float64).reshape(B, Tkv, H, Dh).transpose(0, 2, 1, 3)
+        v64 = KV[:, D:].astype(np.float64).reshape(B, Tkv, H, Dh).transpose(0, 2, 1, 3)
+        do64 = dO.astype(np.float64).reshape(B, Tq, H, Dh).transpose(0, 2, 1, 3)
+        k_pad = (src_ids == 0)[:, None, None, :]
+        k_pad[:, :, :, 0] = False
+        scores = np.where(k_pad, -1e9, np.matmul(q64, k64.transpose(0, 1, 3, 2)) * scale)
+        scores -= scores.max(axis=-1, keepdims=True)
+        probs = np.exp(scores)
+        probs = np.where(k_pad, 0.0, probs)
+        probs /= probs.sum(axis=-1, keepdims=True)
+        out_ref = np.matmul(probs, v64).transpose(0, 2, 1, 3).reshape(B * Tq, D)
+        dp = np.matmul(do64, v64.transpose(0, 1, 3, 2))
+        d_mean = (probs * dp).sum(axis=-1, keepdims=True)
+        ds = probs * (dp - d_mean) * scale
+        dq_ref = np.matmul(ds, k64).transpose(0, 2, 1, 3).reshape(B * Tq, D)
+        dk_ref = np.matmul(ds.transpose(0, 1, 3, 2), q64).transpose(0, 2, 1, 3).reshape(B * Tkv, D)
+        dv_ref = np.matmul(probs.transpose(0, 1, 3, 2), do64).transpose(0, 2, 1, 3).reshape(B * Tkv, D)
+        dkv_ref = np.concatenate([dk_ref, dv_ref], axis=1)
+
+        attrs = {"seq_len": Tq, "kv_seq_len": Tkv, "head_dim": Dh, "scale": scale, "src_ids": src_flat.tolist()}
+        tasks = [
+            Task("o", "mha_cross_fwd", [Input("q"), Input("kv")], (B * Tq, D), attrs),
+            Task("dq", "mha_cross_bwd_q", [Input("q"), Input("kv"), Input("dO")], (B * Tq, D), attrs),
+            Task("dkv", "mha_cross_bwd_kv", [Input("q"), Input("kv"), Input("dO")], (B * Tkv, 2 * D), attrs),
+            Task("z", "sum", [Input("o")], (1, 1)),
+        ]
+        plan = StepPlan(
+            tasks,
+            {"dO": dO},
+            {"q": "q", "kv": "kv"},
+            {"q": "dq", "kv": "dkv", "m_o": "o"},
+            "z",
+            1,
+            {"m": {"o": "m_o"}, "v": {}},
+        )
+        ex = MetalTrainingExecutor(mixed_precision=False)
+        try:
+            out_w, out_m, _, _ = ex.run_round([plan], {"q": Q, "kv": KV}, {"m": {"o": np.zeros((B * Tq, D))}, "v": {}})
+        finally:
+            ex.close()
+        np.testing.assert_allclose(out_m["m"]["o"], out_ref, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(out_w["q"], dq_ref, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(out_w["kv"], dkv_ref, rtol=1e-5, atol=1e-5)
+
+        # 2. Encoder-Decoder Transformer with tied embeddings + global L2 clip_norm=1.0
+        spec = TransformerTierSpec(
+            "MiniEncDec", 2, 64, 128, 2, 128, 2, 16, 3e-3,
+            label_smoothing=0.1, weight_decay=0.01, dropout=0.1, warmup_steps=2,
+            clip_norm=1.0, enc_layers=2, src_seq_len=12,
+        )
+        ed_plan, ed_w, ed_m = build_encdec_step_plan(spec, seed=17)
+        ex2 = MetalTrainingExecutor(mixed_precision=False)
+        try:
+            compiled = ex2.compile_step_schedule(ed_plan, ed_w, ed_m)
+            src = np.tile(np.array([1, 5, 6, 7, 8, 9, 2, 0, 0, 0, 0, 0], dtype=np.uint32), 2)
+            dec_in = np.tile(np.array([1, 10, 11, 12, 13, 14, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0], dtype=np.uint32), 2)
+            tgt = np.tile(np.array([10, 11, 12, 13, 14, 15, 2, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF], dtype=np.uint32), 2)
+            ex2.set_compiled_tokens(compiled, dec_in, tgt, src_ids=src)
+            losses = []
+            for step in range(1, 6):
+                ex2.set_compiled_dropout(compiled, seed=500 + step, training=True)
+                loss, _ = ex2.step_compiled(compiled, step)
+                losses.append(loss)
+            self.assertTrue(all(np.isfinite(x) for x in losses))
+            self.assertLess(losses[-1], losses[0])
+            ev = ex2.eval_compiled_loss(compiled, dec_in, tgt, src_ids=src)
+            self.assertTrue(np.isfinite(ev))
+        finally:
+            ex2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

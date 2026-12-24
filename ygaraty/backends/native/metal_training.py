@@ -59,6 +59,9 @@ POINT_OPS = {
     "mha_causal_fwd": 25,
     "mha_causal_bwd": 26,
     "dropout": 27,
+    "mha_cross_fwd": 28,
+    "mha_cross_bwd_q": 29,
+    "mha_cross_bwd_kv": 30,
 }
 
 CONV_OPS = {
@@ -397,7 +400,7 @@ class MetalTrainingExecutor:
                 else attrs.get("label_smoothing", 0.0)
                 if op_code in (14, 15)
                 else attrs.get("scale", 0.0)
-                if op_code in (25, 26)
+                if op_code in (25, 26, 28, 29, 30)
                 else attrs.get("prob", 0.0)
                 if op_code == 27
                 else attrs.get("learning_rate", 0.0)
@@ -408,7 +411,7 @@ class MetalTrainingExecutor:
             eps = float(attrs.get("epsilon", 0.0))
             step_num = int(attrs.get("step", 1))
             t_arr = attrs.get("targets")
-            ignore = attrs.get("ignore_index")
+            ignore = attrs.get("kv_seq_len") if op_code in (28, 29, 30) else attrs.get("ignore_index")
             ignore_u32 = 0xFFFFFFFF if ignore is None else int(ignore)
             count = int(
                 attrs.get(
@@ -531,13 +534,16 @@ class MetalTrainingExecutor:
                         arena.release(v)
                 elif t.op in POINT_OPS:
                     out = arena.take(shape)
-                    t_offset = 0
+                    t_offset = 0xFFFFFFFF if POINT_OPS[t.op] in (28, 29, 30) else 0
                     if "targets" in t.attrs:
                         t_offset = len(targets_list)
                         targets_list.extend(int(x) for x in t.attrs["targets"])
                     elif "ids" in t.attrs:
                         t_offset = len(targets_list)
                         targets_list.extend(int(x) for x in t.attrs["ids"])
+                    elif "src_ids" in t.attrs:
+                        t_offset = len(targets_list)
+                        targets_list.extend(int(x) for x in t.attrs["src_ids"])
                     emit_point(POINT_OPS[t.op], args, out, t.attrs, t_offset)
                 else:
                     raise NotImplementedError(f"Unsupported Metal training op: {t.op}")
@@ -634,6 +640,7 @@ class MetalTrainingExecutor:
         }
         targets_list: list[int] = []
         id_slices: list[tuple[int, int]] = []
+        src_id_slices: list[tuple[int, int]] = []
         target_slices: list[tuple[int, int]] = []
         adam_op_indices: list[tuple[int, float, float]] = []
         ce_op_indices: list[tuple[int, int]] = []
@@ -655,7 +662,7 @@ class MetalTrainingExecutor:
                 else attrs.get("label_smoothing", 0.0)
                 if op_code in (14, 15)
                 else attrs.get("scale", 0.0)
-                if op_code in (25, 26)
+                if op_code in (25, 26, 28, 29, 30)
                 else attrs.get("prob", 0.0)
                 if op_code == 27
                 else attrs.get("learning_rate", 0.0)
@@ -666,7 +673,7 @@ class MetalTrainingExecutor:
             eps = float(attrs.get("epsilon", 0.0))
             step_num = int(attrs.get("step", 1))
             t_arr = attrs.get("targets")
-            ignore = attrs.get("ignore_index")
+            ignore = attrs.get("kv_seq_len") if op_code in (28, 29, 30) else attrs.get("ignore_index")
             ignore_u32 = 0xFFFFFFFF if ignore is None else int(ignore)
             count = int(
                 attrs.get(
@@ -758,7 +765,7 @@ class MetalTrainingExecutor:
                 matmul_count += 1
             elif t.op in POINT_OPS:
                 out = arena.take(shape)
-                t_offset = 0
+                t_offset = 0xFFFFFFFF if POINT_OPS[t.op] in (28, 29, 30) else 0
                 if "targets" in t.attrs:
                     t_offset = len(targets_list)
                     vals = [int(x) for x in t.attrs["targets"]]
@@ -769,6 +776,11 @@ class MetalTrainingExecutor:
                     vals = [int(x) for x in t.attrs["ids"]]
                     targets_list.extend(vals)
                     id_slices.append((t_offset, t_offset + len(vals)))
+                elif "src_ids" in t.attrs:
+                    t_offset = len(targets_list)
+                    vals = [int(x) for x in t.attrs["src_ids"]]
+                    targets_list.extend(vals)
+                    src_id_slices.append((t_offset, t_offset + len(vals)))
                 emit_point(POINT_OPS[t.op], args, out, t.attrs, t_offset)
             else:
                 raise NotImplementedError(f"Unsupported op in compiled schedule: {t.op}")
@@ -826,6 +838,7 @@ class MetalTrainingExecutor:
             arena_np=arena_np,
             targets_np=targets_np,
             id_slices=id_slices,
+            src_id_slices=src_id_slices,
             target_slices=target_slices,
             loss_offset=loss_view.offset,
             weight_views=weight_in_views,
@@ -864,7 +877,11 @@ class MetalTrainingExecutor:
         return dt
 
     def set_compiled_tokens(
-        self, compiled: dict, input_ids: np.ndarray, target_ids: np.ndarray
+        self,
+        compiled: dict,
+        input_ids: np.ndarray,
+        target_ids: np.ndarray,
+        src_ids: np.ndarray | None = None,
     ) -> None:
         """Update token/target buffers and dynamic ignore_index counts in-place on GPU."""
         tnp = compiled["targets_np"]
@@ -872,6 +889,10 @@ class MetalTrainingExecutor:
         tgt_u32 = np.asarray(target_ids, dtype=np.uint32).ravel()
         for lo, hi in compiled["id_slices"]:
             tnp[lo:hi] = inp_u32
+        if src_ids is not None:
+            src_u32 = np.asarray(src_ids, dtype=np.uint32).ravel()
+            for lo, hi in compiled["src_id_slices"]:
+                tnp[lo:hi] = src_u32
         for lo, hi in compiled["target_slices"]:
             tnp[lo:hi] = tgt_u32
         c_ops = compiled["c_ops"]
@@ -923,10 +944,14 @@ class MetalTrainingExecutor:
         return out
 
     def eval_compiled_loss(
-        self, compiled: dict, input_ids: np.ndarray, target_ids: np.ndarray
+        self,
+        compiled: dict,
+        input_ids: np.ndarray,
+        target_ids: np.ndarray,
+        src_ids: np.ndarray | None = None,
     ) -> float:
         """Run forward-only prefix of compiled schedule (zero weight mutation, dropout off)."""
-        self.set_compiled_tokens(compiled, input_ids, target_ids)
+        self.set_compiled_tokens(compiled, input_ids, target_ids, src_ids=src_ids)
         self.set_compiled_dropout(compiled, seed=0, training=False)
         rc = self._lib.yg_train_execute_ops(
             self._ctx, compiled["c_ops"], compiled["loss_op_count"]

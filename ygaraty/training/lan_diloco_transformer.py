@@ -42,6 +42,9 @@ class TransformerTierSpec:
     dropout: float = 0.0
     warmup_steps: int = 0
     ignore_index: int = 0xFFFFFFFF
+    clip_norm: float = 0.0
+    enc_layers: int = 0  # >0 selects Encoder-Decoder (enc_layers + layers decoder)
+    src_seq_len: int = 0  # encoder sequence length (defaults to seq_len when enc_layers > 0)
 
 
 def inv_sqrt_lr(step: int, peak_lr: float, warmup_steps: int) -> float:
@@ -148,7 +151,9 @@ def load_repo_corpus_tokens(
 def build_transformer_step_plan(
     spec: TransformerTierSpec, *, seed: int = 2026
 ) -> tuple[StepPlan, dict[str, np.ndarray], dict[str, dict[str, np.ndarray]]]:
-    """Build a compile-once batched (B*T, D) fused-QKV Causal Transformer StepPlan."""
+    """Build a compile-once batched Causal or Encoder-Decoder Transformer StepPlan."""
+    if spec.enc_layers > 0:
+        return build_encdec_step_plan(spec, seed=seed)
     rng = np.random.default_rng(seed)
     BT = spec.batch * spec.seq_len
     D, FFN, V = spec.hidden, spec.ffn, spec.vocab
@@ -278,9 +283,21 @@ def build_transformer_step_plan(
 
     updates: dict[str, str] = {}
     opt_attrs = {"beta1": 0.9, "beta2": 0.98, "epsilon": 1e-8}
+    if spec.clip_norm > 0.0:
+        ss_inputs: list[Input] = []
+        for name, pid in parameters.items():
+            gid = grads[pid]
+            tasks.append(Task(f"ss_{pid}", "sum_squares", [Input(gid)], (1, 1)))
+            ss_inputs.append(Input(f"ss_{pid}"))
+        tasks.append(Task("gnorm_sq", "add_many", ss_inputs, (1, 1)))
     for name, pid in parameters.items():
         sh = weights[name].shape
         gid, mid, vid = grads[pid], state_parameters["m"][name], state_parameters["v"][name]
+        if spec.clip_norm > 0.0:
+            tasks.append(
+                Task(f"cg_{pid}", "clip_gradient", [Input(gid), Input("gnorm_sq")], sh, {"clip_norm": spec.clip_norm})
+            )
+            gid = f"cg_{pid}"
         # Apply decoupled AdamW weight decay only to 2D weight matrices (not 1D LayerNorm params)
         wd = spec.weight_decay if (sh[0] > 1 and sh[1] > 1) else 0.0
         upd_attrs = {**opt_attrs, "learning_rate": spec.lr, "weight_decay": wd, "step": 1}
@@ -290,6 +307,339 @@ def build_transformer_step_plan(
         updates[pid], updates[mid], updates[vid] = f"upd_w_{pid}", f"upd_m_{pid}", f"upd_v_{pid}"
 
     plan = StepPlan(tasks, {"loss_seed": np.ones((1, 1), dtype=np.float32)}, parameters, updates, "loss", 1, state_parameters)
+    moments = {k: {n: np.zeros_like(a) for n, a in weights.items()} for k in ("m", "v")}
+    return plan, weights, moments
+
+
+def sinusoidal_pos_encoding(seq_len: int, hidden: int) -> np.ndarray:
+    """Standard Vaswani sinusoidal positional encoding, shape (seq_len, hidden) float32."""
+    pos = np.arange(seq_len, dtype=np.float32)[:, None]
+    div = np.exp(np.arange(0, hidden, 2, dtype=np.float32) * (-math.log(10000.0) / hidden))
+    pe = np.zeros((seq_len, hidden), dtype=np.float32)
+    pe[:, 0::2] = np.sin(pos * div)
+    pe[:, 1::2] = np.cos(pos * div)
+    return pe
+
+
+def build_encdec_step_plan(
+    spec: TransformerTierSpec, *, seed: int = 2026
+) -> tuple[StepPlan, dict[str, np.ndarray], dict[str, dict[str, np.ndarray]]]:
+    """Build a compile-once batched Encoder-Decoder Transformer with tied embeddings & cross-attention."""
+    rng = np.random.default_rng(seed)
+    T_src = spec.src_seq_len or spec.seq_len
+    T_dec = spec.seq_len
+    BS = spec.batch * T_src
+    BT = spec.batch * T_dec
+    D, FFN, V = spec.hidden, spec.ffn, spec.vocab
+    Dh = D // spec.heads
+    scale = 1.0 / math.sqrt(Dh)
+    s = 1.0 / math.sqrt(D)
+    n_enc, n_dec = spec.enc_layers, spec.layers
+
+    weights: dict[str, np.ndarray] = {
+        "tok_emb": rng.normal(0, s, (V, D)).astype(np.float32),
+        "enc_ln_f_g": np.ones((1, D), dtype=np.float32),
+        "enc_ln_f_b": np.zeros((1, D), dtype=np.float32),
+        "dec_ln_f_g": np.ones((1, D), dtype=np.float32),
+        "dec_ln_f_b": np.zeros((1, D), dtype=np.float32),
+    }
+    for l in range(n_enc):
+        weights[f"e{l}.ln1_g"] = np.ones((1, D), dtype=np.float32)
+        weights[f"e{l}.ln1_b"] = np.zeros((1, D), dtype=np.float32)
+        weights[f"e{l}.wq"] = rng.normal(0, s, (D, D)).astype(np.float32)
+        weights[f"e{l}.wkv"] = rng.normal(0, s, (D, 2 * D)).astype(np.float32)
+        weights[f"e{l}.wo"] = rng.normal(0, s / math.sqrt(2 * n_enc), (D, D)).astype(np.float32)
+        weights[f"e{l}.ln2_g"] = np.ones((1, D), dtype=np.float32)
+        weights[f"e{l}.ln2_b"] = np.zeros((1, D), dtype=np.float32)
+        weights[f"e{l}.w1"] = rng.normal(0, s, (D, FFN)).astype(np.float32)
+        weights[f"e{l}.w2"] = rng.normal(0, 1.0 / math.sqrt(FFN), (FFN, D)).astype(np.float32)
+    for l in range(n_dec):
+        weights[f"d{l}.ln1_g"] = np.ones((1, D), dtype=np.float32)
+        weights[f"d{l}.ln1_b"] = np.zeros((1, D), dtype=np.float32)
+        weights[f"d{l}.wqkv"] = rng.normal(0, s, (D, 3 * D)).astype(np.float32)
+        weights[f"d{l}.wo"] = rng.normal(0, s / math.sqrt(3 * n_dec), (D, D)).astype(np.float32)
+        weights[f"d{l}.ln2_g"] = np.ones((1, D), dtype=np.float32)
+        weights[f"d{l}.ln2_b"] = np.zeros((1, D), dtype=np.float32)
+        weights[f"d{l}.cx_wq"] = rng.normal(0, s, (D, D)).astype(np.float32)
+        weights[f"d{l}.cx_wkv"] = rng.normal(0, s, (D, 2 * D)).astype(np.float32)
+        weights[f"d{l}.cx_wo"] = rng.normal(0, s / math.sqrt(3 * n_dec), (D, D)).astype(np.float32)
+        weights[f"d{l}.ln3_g"] = np.ones((1, D), dtype=np.float32)
+        weights[f"d{l}.ln3_b"] = np.zeros((1, D), dtype=np.float32)
+        weights[f"d{l}.w1"] = rng.normal(0, s, (D, FFN)).astype(np.float32)
+        weights[f"d{l}.w2"] = rng.normal(0, 1.0 / math.sqrt(FFN), (FFN, D)).astype(np.float32)
+
+    src_tok = [0] * BS
+    dec_tok = [0] * BT
+    tgt_tok = [0] * BT
+    parameters = {n: n.replace(".", "_") for n in weights}
+    state_parameters = {
+        "m": {n: f"adam_m_{p}" for n, p in parameters.items()},
+        "v": {n: f"adam_v_{p}" for n, p in parameters.items()},
+    }
+    tasks: list[Task] = []
+    # --- Encoder Forward ---
+    tasks.append(Task("eh_emb", "embedding", [Input("tok_emb")], (BS, D), {"src_ids": src_tok}))
+    tasks.append(Task("eh_0", "add", [Input("eh_emb"), Input("enc_pos")], (BS, D)))
+    ecur = "eh_0"
+    enc_mha_attrs = {"seq_len": T_src, "kv_seq_len": T_src, "head_dim": Dh, "scale": scale, "src_ids": src_tok}
+    for l in range(n_enc):
+        p = f"e{l}_"
+        tasks.append(Task(f"eln1_{l}", "layer_norm", [Input(ecur), Input(f"{p}ln1_g"), Input(f"{p}ln1_b")], (BS, D), {"epsilon": 1e-5}))
+        tasks.append(Task(f"eq_{l}", "matmul", [Input(f"eln1_{l}"), Input(f"{p}wq")], (BS, D)))
+        tasks.append(Task(f"ekv_{l}", "matmul", [Input(f"eln1_{l}"), Input(f"{p}wkv")], (BS, 2 * D)))
+        tasks.append(Task(f"ectx_{l}", "mha_cross_fwd", [Input(f"eq_{l}"), Input(f"ekv_{l}")], (BS, D), enc_mha_attrs))
+        tasks.append(Task(f"eao_{l}", "matmul", [Input(f"ectx_{l}"), Input(f"{p}wo")], (BS, D)))
+        eao = f"eao_{l}"
+        if spec.dropout > 0.0:
+            tasks.append(Task(f"edrop1_{l}", "dropout", [Input(eao)], (BS, D), {"prob": spec.dropout, "tag": 100 + 2 * l, "seed": 1}))
+            eao = f"edrop1_{l}"
+        tasks.append(Task(f"eres1_{l}", "add", [Input(ecur), Input(eao)], (BS, D)))
+        tasks.append(Task(f"eln2_{l}", "layer_norm", [Input(f"eres1_{l}"), Input(f"{p}ln2_g"), Input(f"{p}ln2_b")], (BS, D), {"epsilon": 1e-5}))
+        tasks.append(Task(f"eff1_{l}", "matmul", [Input(f"eln2_{l}"), Input(f"{p}w1")], (BS, FFN)))
+        tasks.append(Task(f"eact_{l}", "relu", [Input(f"eff1_{l}")], (BS, FFN)))
+        tasks.append(Task(f"eff2_{l}", "matmul", [Input(f"eact_{l}"), Input(f"{p}w2")], (BS, D)))
+        eff2 = f"eff2_{l}"
+        if spec.dropout > 0.0:
+            tasks.append(Task(f"edrop2_{l}", "dropout", [Input(eff2)], (BS, D), {"prob": spec.dropout, "tag": 101 + 2 * l, "seed": 1}))
+            eff2 = f"edrop2_{l}"
+        tasks.append(Task(f"eh_{l+1}", "add", [Input(f"eres1_{l}"), Input(eff2)], (BS, D)))
+        ecur = f"eh_{l+1}"
+    tasks.append(Task("enc_out", "layer_norm", [Input(ecur), Input("enc_ln_f_g"), Input("enc_ln_f_b")], (BS, D), {"epsilon": 1e-5}))
+
+    # --- Decoder Forward (Causal Self-Attn + Cross-Attn + FFN) ---
+    tasks.append(Task("dh_emb", "embedding", [Input("tok_emb")], (BT, D), {"ids": dec_tok}))
+    tasks.append(Task("dh_0", "add", [Input("dh_emb"), Input("dec_pos")], (BT, D)))
+    dcur = "dh_0"
+    cx_mha_attrs = {"seq_len": T_dec, "kv_seq_len": T_src, "head_dim": Dh, "scale": scale, "src_ids": src_tok}
+    for l in range(n_dec):
+        p = f"d{l}_"
+        tasks.append(Task(f"dln1_{l}", "layer_norm", [Input(dcur), Input(f"{p}ln1_g"), Input(f"{p}ln1_b")], (BT, D), {"epsilon": 1e-5}))
+        tasks.append(Task(f"dqkv_{l}", "matmul", [Input(f"dln1_{l}"), Input(f"{p}wqkv")], (BT, 3 * D)))
+        tasks.append(Task(f"dctx_{l}", "mha_causal_fwd", [Input(f"dqkv_{l}")], (BT, D), {"seq_len": T_dec, "head_dim": Dh, "scale": scale}))
+        tasks.append(Task(f"dao_{l}", "matmul", [Input(f"dctx_{l}"), Input(f"{p}wo")], (BT, D)))
+        dao = f"dao_{l}"
+        if spec.dropout > 0.0:
+            tasks.append(Task(f"ddrop1_{l}", "dropout", [Input(dao)], (BT, D), {"prob": spec.dropout, "tag": 200 + 3 * l, "seed": 1}))
+            dao = f"ddrop1_{l}"
+        tasks.append(Task(f"dres1_{l}", "add", [Input(dcur), Input(dao)], (BT, D)))
+
+        tasks.append(Task(f"dln2_{l}", "layer_norm", [Input(f"dres1_{l}"), Input(f"{p}ln2_g"), Input(f"{p}ln2_b")], (BT, D), {"epsilon": 1e-5}))
+        tasks.append(Task(f"cxq_{l}", "matmul", [Input(f"dln2_{l}"), Input(f"{p}cx_wq")], (BT, D)))
+        tasks.append(Task(f"cxkv_{l}", "matmul", [Input("enc_out"), Input(f"{p}cx_wkv")], (BS, 2 * D)))
+        tasks.append(Task(f"cxctx_{l}", "mha_cross_fwd", [Input(f"cxq_{l}"), Input(f"cxkv_{l}")], (BT, D), cx_mha_attrs))
+        tasks.append(Task(f"cxo_{l}", "matmul", [Input(f"cxctx_{l}"), Input(f"{p}cx_wo")], (BT, D)))
+        cxo = f"cxo_{l}"
+        if spec.dropout > 0.0:
+            tasks.append(Task(f"ddrop2_{l}", "dropout", [Input(cxo)], (BT, D), {"prob": spec.dropout, "tag": 201 + 3 * l, "seed": 1}))
+            cxo = f"ddrop2_{l}"
+        tasks.append(Task(f"dres2_{l}", "add", [Input(f"dres1_{l}"), Input(cxo)], (BT, D)))
+
+        tasks.append(Task(f"dln3_{l}", "layer_norm", [Input(f"dres2_{l}"), Input(f"{p}ln3_g"), Input(f"{p}ln3_b")], (BT, D), {"epsilon": 1e-5}))
+        tasks.append(Task(f"dff1_{l}", "matmul", [Input(f"dln3_{l}"), Input(f"{p}w1")], (BT, FFN)))
+        tasks.append(Task(f"dact_{l}", "relu", [Input(f"dff1_{l}")], (BT, FFN)))
+        tasks.append(Task(f"dff2_{l}", "matmul", [Input(f"dact_{l}"), Input(f"{p}w2")], (BT, D)))
+        dff2 = f"dff2_{l}"
+        if spec.dropout > 0.0:
+            tasks.append(Task(f"ddrop3_{l}", "dropout", [Input(dff2)], (BT, D), {"prob": spec.dropout, "tag": 202 + 3 * l, "seed": 1}))
+            dff2 = f"ddrop3_{l}"
+        tasks.append(Task(f"dh_{l+1}", "add", [Input(f"dres2_{l}"), Input(dff2)], (BT, D)))
+        dcur = f"dh_{l+1}"
+
+    ce_attrs = {
+        "targets": tgt_tok,
+        "label_smoothing": spec.label_smoothing,
+        "count": BT,
+        "ignore_index": spec.ignore_index,
+    }
+    tasks.append(Task("dec_ln_f", "layer_norm", [Input(dcur), Input("dec_ln_f_g"), Input("dec_ln_f_b")], (BT, D), {"epsilon": 1e-5}))
+    tasks.append(Task("lm_head_tied", "transpose", [Input("tok_emb")], (D, V)))
+    tasks.append(Task("logits", "matmul", [Input("dec_ln_f"), Input("lm_head_tied")], (BT, V)))
+    tasks.append(Task("loss", "cross_entropy", [Input("logits")], (1, 1), ce_attrs))
+
+    # --- Decoder Backward ---
+    grads: dict[str, str] = {}
+    tasks.append(Task("d_logits", "ce_backward", [Input("logits"), Input("loss_seed")], (BT, V), ce_attrs))
+    tasks.append(Task("dec_ln_f_t", "transpose", [Input("dec_ln_f")], (D, BT)))
+    tasks.append(Task("g_lm_head_t", "matmul", [Input("dec_ln_f_t"), Input("d_logits")], (D, V)))
+    tasks.append(Task("g_lm_emb", "transpose", [Input("g_lm_head_t")], (V, D)))
+    tasks.append(Task("d_dec_ln_f", "matmul", [Input("d_logits"), Input("tok_emb")], (BT, D)))
+    tasks.append(Task(f"ddh_{n_dec}", "layer_norm_backward", [Input(dcur), Input("dec_ln_f_g"), Input("d_dec_ln_f")], (BT, D), {"epsilon": 1e-5, "index": 0}))
+    tasks.append(Task("g_dec_ln_f_g", "layer_norm_backward", [Input(dcur), Input("dec_ln_f_g"), Input("d_dec_ln_f")], (1, D), {"epsilon": 1e-5, "index": 1}))
+    tasks.append(Task("g_dec_ln_f_b", "layer_norm_backward", [Input(dcur), Input("dec_ln_f_g"), Input("d_dec_ln_f")], (1, D), {"epsilon": 1e-5, "index": 2}))
+    grads["dec_ln_f_g"], grads["dec_ln_f_b"] = "g_dec_ln_f_g", "g_dec_ln_f_b"
+    dd_cur = f"ddh_{n_dec}"
+    d_enc_out_contribs: list[Input] = []
+
+    for l in range(n_dec - 1, -1, -1):
+        p = f"d{l}_"
+        dff2_in = dd_cur
+        if spec.dropout > 0.0:
+            tasks.append(Task(f"b_ddrop3_{l}", "dropout", [Input(dd_cur)], (BT, D), {"prob": spec.dropout, "tag": 202 + 3 * l, "seed": 1}))
+            dff2_in = f"b_ddrop3_{l}"
+        tasks.append(Task(f"dact_t_{l}", "transpose", [Input(f"dact_{l}")], (FFN, BT)))
+        tasks.append(Task(f"g_{p}w2", "matmul", [Input(f"dact_t_{l}"), Input(dff2_in)], (FFN, D)))
+        grads[f"{p}w2"] = f"g_{p}w2"
+        tasks.append(Task(f"dw2_t_{l}", "transpose", [Input(f"{p}w2")], (D, FFN)))
+        tasks.append(Task(f"ddact_{l}", "matmul", [Input(dff2_in), Input(f"dw2_t_{l}")], (BT, FFN)))
+        tasks.append(Task(f"ddff1_{l}", "relu_backward", [Input(f"dff1_{l}"), Input(f"ddact_{l}")], (BT, FFN)))
+        tasks.append(Task(f"dln3_t_{l}", "transpose", [Input(f"dln3_{l}")], (D, BT)))
+        tasks.append(Task(f"g_{p}w1", "matmul", [Input(f"dln3_t_{l}"), Input(f"ddff1_{l}")], (D, FFN)))
+        grads[f"{p}w1"] = f"g_{p}w1"
+        tasks.append(Task(f"dw1_t_{l}", "transpose", [Input(f"{p}w1")], (FFN, D)))
+        tasks.append(Task(f"ddln3_{l}", "matmul", [Input(f"ddff1_{l}"), Input(f"dw1_t_{l}")], (BT, D)))
+        tasks.append(Task(f"ddres2_ln3_{l}", "layer_norm_backward", [Input(f"dres2_{l}"), Input(f"{p}ln3_g"), Input(f"ddln3_{l}")], (BT, D), {"epsilon": 1e-5, "index": 0}))
+        tasks.append(Task(f"g_{p}ln3_g", "layer_norm_backward", [Input(f"dres2_{l}"), Input(f"{p}ln3_g"), Input(f"ddln3_{l}")], (1, D), {"epsilon": 1e-5, "index": 1}))
+        tasks.append(Task(f"g_{p}ln3_b", "layer_norm_backward", [Input(f"dres2_{l}"), Input(f"{p}ln3_g"), Input(f"ddln3_{l}")], (1, D), {"epsilon": 1e-5, "index": 2}))
+        grads[f"{p}ln3_g"], grads[f"{p}ln3_b"] = f"g_{p}ln3_g", f"g_{p}ln3_b"
+        tasks.append(Task(f"ddres2_{l}", "add", [Input(dd_cur), Input(f"ddres2_ln3_{l}")], (BT, D)))
+
+        # Cross-attention backward
+        cxo_in = f"ddres2_{l}"
+        if spec.dropout > 0.0:
+            tasks.append(Task(f"b_ddrop2_{l}", "dropout", [Input(cxo_in)], (BT, D), {"prob": spec.dropout, "tag": 201 + 3 * l, "seed": 1}))
+            cxo_in = f"b_ddrop2_{l}"
+        tasks.append(Task(f"cxctx_t_{l}", "transpose", [Input(f"cxctx_{l}")], (D, BT)))
+        tasks.append(Task(f"g_{p}cx_wo", "matmul", [Input(f"cxctx_t_{l}"), Input(cxo_in)], (D, D)))
+        grads[f"{p}cx_wo"] = f"g_{p}cx_wo"
+        tasks.append(Task(f"cxwo_t_{l}", "transpose", [Input(f"{p}cx_wo")], (D, D)))
+        tasks.append(Task(f"dcxctx_{l}", "matmul", [Input(cxo_in), Input(f"cxwo_t_{l}")], (BT, D)))
+        tasks.append(Task(f"dcxq_{l}", "mha_cross_bwd_q", [Input(f"cxq_{l}"), Input(f"cxkv_{l}"), Input(f"dcxctx_{l}")], (BT, D), cx_mha_attrs))
+        tasks.append(Task(f"dcxkv_{l}", "mha_cross_bwd_kv", [Input(f"cxq_{l}"), Input(f"cxkv_{l}"), Input(f"dcxctx_{l}")], (BS, 2 * D), cx_mha_attrs))
+        tasks.append(Task(f"dln2_t_{l}", "transpose", [Input(f"dln2_{l}")], (D, BT)))
+        tasks.append(Task(f"g_{p}cx_wq", "matmul", [Input(f"dln2_t_{l}"), Input(f"dcxq_{l}")], (D, D)))
+        grads[f"{p}cx_wq"] = f"g_{p}cx_wq"
+        tasks.append(Task(f"cxwq_t_{l}", "transpose", [Input(f"{p}cx_wq")], (D, D)))
+        tasks.append(Task(f"ddln2_{l}", "matmul", [Input(f"dcxq_{l}"), Input(f"cxwq_t_{l}")], (BT, D)))
+        tasks.append(Task(f"enc_out_t_{l}", "transpose", [Input("enc_out")], (D, BS)))
+        tasks.append(Task(f"g_{p}cx_wkv", "matmul", [Input(f"enc_out_t_{l}"), Input(f"dcxkv_{l}")], (D, 2 * D)))
+        grads[f"{p}cx_wkv"] = f"g_{p}cx_wkv"
+        tasks.append(Task(f"cxwkv_t_{l}", "transpose", [Input(f"{p}cx_wkv")], (2 * D, D)))
+        tasks.append(Task(f"denc_cx_{l}", "matmul", [Input(f"dcxkv_{l}"), Input(f"cxwkv_t_{l}")], (BS, D)))
+        d_enc_out_contribs.append(Input(f"denc_cx_{l}"))
+        tasks.append(Task(f"ddres1_ln2_{l}", "layer_norm_backward", [Input(f"dres1_{l}"), Input(f"{p}ln2_g"), Input(f"ddln2_{l}")], (BT, D), {"epsilon": 1e-5, "index": 0}))
+        tasks.append(Task(f"g_{p}ln2_g", "layer_norm_backward", [Input(f"dres1_{l}"), Input(f"{p}ln2_g"), Input(f"ddln2_{l}")], (1, D), {"epsilon": 1e-5, "index": 1}))
+        tasks.append(Task(f"g_{p}ln2_b", "layer_norm_backward", [Input(f"dres1_{l}"), Input(f"{p}ln2_g"), Input(f"ddln2_{l}")], (1, D), {"epsilon": 1e-5, "index": 2}))
+        grads[f"{p}ln2_g"], grads[f"{p}ln2_b"] = f"g_{p}ln2_g", f"g_{p}ln2_b"
+        tasks.append(Task(f"ddres1_{l}", "add", [Input(f"ddres2_{l}"), Input(f"ddres1_ln2_{l}")], (BT, D)))
+
+        # Decoder causal self-attention backward
+        dao_in = f"ddres1_{l}"
+        if spec.dropout > 0.0:
+            tasks.append(Task(f"b_ddrop1_{l}", "dropout", [Input(dao_in)], (BT, D), {"prob": spec.dropout, "tag": 200 + 3 * l, "seed": 1}))
+            dao_in = f"b_ddrop1_{l}"
+        tasks.append(Task(f"dctx_t_{l}", "transpose", [Input(f"dctx_{l}")], (D, BT)))
+        tasks.append(Task(f"g_{p}wo", "matmul", [Input(f"dctx_t_{l}"), Input(dao_in)], (D, D)))
+        grads[f"{p}wo"] = f"g_{p}wo"
+        tasks.append(Task(f"dwo_t_{l}", "transpose", [Input(f"{p}wo")], (D, D)))
+        tasks.append(Task(f"ddctx_{l}", "matmul", [Input(dao_in), Input(f"dwo_t_{l}")], (BT, D)))
+        tasks.append(Task(f"ddqkv_{l}", "mha_causal_bwd", [Input(f"dqkv_{l}"), Input(f"ddctx_{l}")], (BT, 3 * D), {"seq_len": T_dec, "head_dim": Dh, "scale": scale}))
+        tasks.append(Task(f"dln1_t_{l}", "transpose", [Input(f"dln1_{l}")], (D, BT)))
+        tasks.append(Task(f"g_{p}wqkv", "matmul", [Input(f"dln1_t_{l}"), Input(f"ddqkv_{l}")], (D, 3 * D)))
+        grads[f"{p}wqkv"] = f"g_{p}wqkv"
+        tasks.append(Task(f"dwqkv_t_{l}", "transpose", [Input(f"{p}wqkv")], (3 * D, D)))
+        tasks.append(Task(f"ddln1_{l}", "matmul", [Input(f"ddqkv_{l}"), Input(f"dwqkv_t_{l}")], (BT, D)))
+        tasks.append(Task(f"ddh_ln1_{l}", "layer_norm_backward", [Input(f"dh_{l}"), Input(f"{p}ln1_g"), Input(f"ddln1_{l}")], (BT, D), {"epsilon": 1e-5, "index": 0}))
+        tasks.append(Task(f"g_{p}ln1_g", "layer_norm_backward", [Input(f"dh_{l}"), Input(f"{p}ln1_g"), Input(f"ddln1_{l}")], (1, D), {"epsilon": 1e-5, "index": 1}))
+        tasks.append(Task(f"g_{p}ln1_b", "layer_norm_backward", [Input(f"dh_{l}"), Input(f"{p}ln1_g"), Input(f"ddln1_{l}")], (1, D), {"epsilon": 1e-5, "index": 2}))
+        grads[f"{p}ln1_g"], grads[f"{p}ln1_b"] = f"g_{p}ln1_g", f"g_{p}ln1_b"
+        tasks.append(Task(f"ddh_{l}", "add", [Input(f"ddres1_{l}"), Input(f"ddh_ln1_{l}")], (BT, D)))
+        dd_cur = f"ddh_{l}"
+
+    tasks.append(Task("g_dec_emb", "embedding_backward", [Input(dd_cur)], (V, D), {"ids": dec_tok}))
+
+    # --- Encoder Backward ---
+    tasks.append(Task("d_enc_out", "add_many", d_enc_out_contribs, (BS, D)))
+    tasks.append(Task(f"deh_{n_enc}", "layer_norm_backward", [Input(ecur), Input("enc_ln_f_g"), Input("d_enc_out")], (BS, D), {"epsilon": 1e-5, "index": 0}))
+    tasks.append(Task("g_enc_ln_f_g", "layer_norm_backward", [Input(ecur), Input("enc_ln_f_g"), Input("d_enc_out")], (1, D), {"epsilon": 1e-5, "index": 1}))
+    tasks.append(Task("g_enc_ln_f_b", "layer_norm_backward", [Input(ecur), Input("enc_ln_f_g"), Input("d_enc_out")], (1, D), {"epsilon": 1e-5, "index": 2}))
+    grads["enc_ln_f_g"], grads["enc_ln_f_b"] = "g_enc_ln_f_g", "g_enc_ln_f_b"
+    de_cur = f"deh_{n_enc}"
+
+    for l in range(n_enc - 1, -1, -1):
+        p = f"e{l}_"
+        eff2_in = de_cur
+        if spec.dropout > 0.0:
+            tasks.append(Task(f"b_edrop2_{l}", "dropout", [Input(de_cur)], (BS, D), {"prob": spec.dropout, "tag": 101 + 2 * l, "seed": 1}))
+            eff2_in = f"b_edrop2_{l}"
+        tasks.append(Task(f"eact_t_{l}", "transpose", [Input(f"eact_{l}")], (FFN, BS)))
+        tasks.append(Task(f"g_{p}w2", "matmul", [Input(f"eact_t_{l}"), Input(eff2_in)], (FFN, D)))
+        grads[f"{p}w2"] = f"g_{p}w2"
+        tasks.append(Task(f"ew2_t_{l}", "transpose", [Input(f"{p}w2")], (D, FFN)))
+        tasks.append(Task(f"deact_{l}", "matmul", [Input(eff2_in), Input(f"ew2_t_{l}")], (BS, FFN)))
+        tasks.append(Task(f"deff1_{l}", "relu_backward", [Input(f"eff1_{l}"), Input(f"deact_{l}")], (BS, FFN)))
+        tasks.append(Task(f"eln2_t_{l}", "transpose", [Input(f"eln2_{l}")], (D, BS)))
+        tasks.append(Task(f"g_{p}w1", "matmul", [Input(f"eln2_t_{l}"), Input(f"deff1_{l}")], (D, FFN)))
+        grads[f"{p}w1"] = f"g_{p}w1"
+        tasks.append(Task(f"ew1_t_{l}", "transpose", [Input(f"{p}w1")], (FFN, D)))
+        tasks.append(Task(f"deln2_{l}", "matmul", [Input(f"deff1_{l}"), Input(f"ew1_t_{l}")], (BS, D)))
+        tasks.append(Task(f"deres1_ln2_{l}", "layer_norm_backward", [Input(f"eres1_{l}"), Input(f"{p}ln2_g"), Input(f"deln2_{l}")], (BS, D), {"epsilon": 1e-5, "index": 0}))
+        tasks.append(Task(f"g_{p}ln2_g", "layer_norm_backward", [Input(f"eres1_{l}"), Input(f"{p}ln2_g"), Input(f"deln2_{l}")], (1, D), {"epsilon": 1e-5, "index": 1}))
+        tasks.append(Task(f"g_{p}ln2_b", "layer_norm_backward", [Input(f"eres1_{l}"), Input(f"{p}ln2_g"), Input(f"deln2_{l}")], (1, D), {"epsilon": 1e-5, "index": 2}))
+        grads[f"{p}ln2_g"], grads[f"{p}ln2_b"] = f"g_{p}ln2_g", f"g_{p}ln2_b"
+        tasks.append(Task(f"deres1_{l}", "add", [Input(de_cur), Input(f"deres1_ln2_{l}")], (BS, D)))
+
+        eao_in = f"deres1_{l}"
+        if spec.dropout > 0.0:
+            tasks.append(Task(f"b_edrop1_{l}", "dropout", [Input(eao_in)], (BS, D), {"prob": spec.dropout, "tag": 100 + 2 * l, "seed": 1}))
+            eao_in = f"b_edrop1_{l}"
+        tasks.append(Task(f"ectx_t_{l}", "transpose", [Input(f"ectx_{l}")], (D, BS)))
+        tasks.append(Task(f"g_{p}wo", "matmul", [Input(f"ectx_t_{l}"), Input(eao_in)], (D, D)))
+        grads[f"{p}wo"] = f"g_{p}wo"
+        tasks.append(Task(f"ewo_t_{l}", "transpose", [Input(f"{p}wo")], (D, D)))
+        tasks.append(Task(f"dectx_{l}", "matmul", [Input(eao_in), Input(f"ewo_t_{l}")], (BS, D)))
+        tasks.append(Task(f"deq_{l}", "mha_cross_bwd_q", [Input(f"eq_{l}"), Input(f"ekv_{l}"), Input(f"dectx_{l}")], (BS, D), enc_mha_attrs))
+        tasks.append(Task(f"dekv_{l}", "mha_cross_bwd_kv", [Input(f"eq_{l}"), Input(f"ekv_{l}"), Input(f"dectx_{l}")], (BS, 2 * D), enc_mha_attrs))
+        tasks.append(Task(f"eln1_t_{l}", "transpose", [Input(f"eln1_{l}")], (D, BS)))
+        tasks.append(Task(f"g_{p}wq", "matmul", [Input(f"eln1_t_{l}"), Input(f"deq_{l}")], (D, D)))
+        grads[f"{p}wq"] = f"g_{p}wq"
+        tasks.append(Task(f"g_{p}wkv", "matmul", [Input(f"eln1_t_{l}"), Input(f"dekv_{l}")], (D, 2 * D)))
+        grads[f"{p}wkv"] = f"g_{p}wkv"
+        tasks.append(Task(f"ewq_t_{l}", "transpose", [Input(f"{p}wq")], (D, D)))
+        tasks.append(Task(f"ewkv_t_{l}", "transpose", [Input(f"{p}wkv")], (2 * D, D)))
+        tasks.append(Task(f"deln1_q_{l}", "matmul", [Input(f"deq_{l}"), Input(f"ewq_t_{l}")], (BS, D)))
+        tasks.append(Task(f"deln1_kv_{l}", "matmul", [Input(f"dekv_{l}"), Input(f"ewkv_t_{l}")], (BS, D)))
+        tasks.append(Task(f"deln1_{l}", "add", [Input(f"deln1_q_{l}"), Input(f"deln1_kv_{l}")], (BS, D)))
+        tasks.append(Task(f"deh_ln1_{l}", "layer_norm_backward", [Input(f"eh_{l}"), Input(f"{p}ln1_g"), Input(f"deln1_{l}")], (BS, D), {"epsilon": 1e-5, "index": 0}))
+        tasks.append(Task(f"g_{p}ln1_g", "layer_norm_backward", [Input(f"eh_{l}"), Input(f"{p}ln1_g"), Input(f"deln1_{l}")], (1, D), {"epsilon": 1e-5, "index": 1}))
+        tasks.append(Task(f"g_{p}ln1_b", "layer_norm_backward", [Input(f"eh_{l}"), Input(f"{p}ln1_g"), Input(f"deln1_{l}")], (1, D), {"epsilon": 1e-5, "index": 2}))
+        grads[f"{p}ln1_g"], grads[f"{p}ln1_b"] = f"g_{p}ln1_g", f"g_{p}ln1_b"
+        tasks.append(Task(f"deh_{l}", "add", [Input(f"deres1_{l}"), Input(f"deh_ln1_{l}")], (BS, D)))
+        de_cur = f"deh_{l}"
+
+    tasks.append(Task("g_enc_emb", "embedding_backward", [Input(de_cur)], (V, D), {"src_ids": src_tok}))
+    tasks.append(Task("g_tok_emb", "add_many", [Input("g_lm_emb"), Input("g_dec_emb"), Input("g_enc_emb")], (V, D)))
+    grads["tok_emb"] = "g_tok_emb"
+
+    updates: dict[str, str] = {}
+    opt_attrs = {"beta1": 0.9, "beta2": 0.98, "epsilon": 1e-8}
+    if spec.clip_norm > 0.0:
+        ss_inputs: list[Input] = []
+        for name, pid in parameters.items():
+            gid = grads[pid]
+            tasks.append(Task(f"ss_{pid}", "sum_squares", [Input(gid)], (1, 1)))
+            ss_inputs.append(Input(f"ss_{pid}"))
+        tasks.append(Task("gnorm_sq", "add_many", ss_inputs, (1, 1)))
+    for name, pid in parameters.items():
+        sh = weights[name].shape
+        gid, mid, vid = grads[pid], state_parameters["m"][name], state_parameters["v"][name]
+        if spec.clip_norm > 0.0:
+            tasks.append(Task(f"cg_{pid}", "clip_gradient", [Input(gid), Input("gnorm_sq")], sh, {"clip_norm": spec.clip_norm}))
+            gid = f"cg_{pid}"
+        wd = spec.weight_decay if (sh[0] > 1 and sh[1] > 1) else 0.0
+        upd_attrs = {**opt_attrs, "learning_rate": spec.lr, "weight_decay": wd, "step": 1}
+        tasks.append(Task(f"upd_m_{pid}", "adam_m", [Input(mid), Input(gid)], sh, opt_attrs))
+        tasks.append(Task(f"upd_v_{pid}", "adam_v", [Input(vid), Input(gid)], sh, opt_attrs))
+        tasks.append(Task(f"upd_w_{pid}", "adam_update", [Input(pid), Input(f"upd_m_{pid}"), Input(f"upd_v_{pid}")], sh, upd_attrs))
+        updates[pid], updates[mid], updates[vid] = f"upd_w_{pid}", f"upd_m_{pid}", f"upd_v_{pid}"
+
+    enc_pos = np.tile(sinusoidal_pos_encoding(T_src, D), (spec.batch, 1))
+    dec_pos = np.tile(sinusoidal_pos_encoding(T_dec, D), (spec.batch, 1))
+    constants = {
+        "loss_seed": np.ones((1, 1), dtype=np.float32),
+        "enc_pos": enc_pos,
+        "dec_pos": dec_pos,
+    }
+    plan = StepPlan(tasks, constants, parameters, updates, "loss", 1, state_parameters)
     moments = {k: {n: np.zeros_like(a) for n, a in weights.items()} for k in ("m", "v")}
     return plan, weights, moments
 
@@ -450,12 +800,18 @@ def run_worker_node(
             for _ in range(h_steps):
                 step_counter += 1
                 if batch_sampler is not None:
-                    inp, tgt = batch_sampler(worker_id, spec.batch, spec.seq_len, rng)
+                    sample = batch_sampler(worker_id, spec.batch, spec.seq_len, rng)
+                    if len(sample) == 3:
+                        src_ids, inp, tgt = sample
+                        ex.set_compiled_tokens(compiled, inp, tgt, src_ids=src_ids)
+                    else:
+                        inp, tgt = sample
+                        ex.set_compiled_tokens(compiled, inp, tgt)
                 else:
                     inp, tgt = sample_batch_from_stream(
                         shard, spec.batch, spec.seq_len, rng
                     )
-                ex.set_compiled_tokens(compiled, inp, tgt)
+                    ex.set_compiled_tokens(compiled, inp, tgt)
                 if spec.warmup_steps > 0:
                     ex.set_compiled_lr(
                         compiled, inv_sqrt_lr(step_counter, spec.lr, spec.warmup_steps)
@@ -531,12 +887,13 @@ def run_coordinator(
     eval_interval: int = 0,
     timeout: float = 3600.0,
     on_listen=None,
+    on_round=None,
 ) -> dict:
     """Coordinate a live LAN DiLoCo Transformer session over fresh-socket YGT1 TCP."""
     import sys
 
     spec = spec or TIERS[tier]
-    plan, weights, moments = build_transformer_step_plan(spec, seed=seed)
+    _, weights, moments = build_transformer_step_plan(spec, seed=seed)
     param_count = sum(a.size for a in weights.values())
     outer_vel = {k: np.zeros_like(v, dtype=np.float32) for k, v in weights.items()}
     start_round = 1
@@ -570,6 +927,9 @@ def run_coordinator(
         dropout=0.0,
         warmup_steps=0,
         ignore_index=spec.ignore_index,
+        clip_norm=0.0,
+        enc_layers=spec.enc_layers,
+        src_seq_len=spec.src_seq_len,
     )
     eval_plan, _, _ = build_transformer_step_plan(eval_spec, seed=seed)
     eval_ex = MetalTrainingExecutor(mixed_precision=True)
@@ -577,7 +937,14 @@ def run_coordinator(
 
     def eval_val_loss(w: dict[str, np.ndarray]) -> float:
         eval_ex.load_compiled_weights(eval_compiled, w)
-        losses = [eval_ex.eval_compiled_loss(eval_compiled, x, y) for x, y in val_batches]
+        losses = []
+        for batch in val_batches:
+            if len(batch) == 3:
+                s_ids, x_ids, y_ids = batch
+                losses.append(eval_ex.eval_compiled_loss(eval_compiled, x_ids, y_ids, src_ids=s_ids))
+            else:
+                x_ids, y_ids = batch
+                losses.append(eval_ex.eval_compiled_loss(eval_compiled, x_ids, y_ids))
         return float(np.mean(losses))
 
     init_val_loss = eval_val_loss(weights)
@@ -728,7 +1095,10 @@ def run_coordinator(
                             )
                             if val_now is not None:
                                 rec["val_nll"] = round(val_now, 4)
+                            rec["total_steps"] = stats["total_steps"]
                             round_logs.append(rec)
+                            if on_round is not None:
+                                on_round(rec)
                             val_str = f" val_nll={val_now:.4f}" if val_now is not None else ""
                             print(
                                 f"[diloco {spec.name} {num_workers}w] round {current_round}/{end_round}: "

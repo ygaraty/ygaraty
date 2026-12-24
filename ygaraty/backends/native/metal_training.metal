@@ -685,6 +685,8 @@ kernel void row_fast_f32(
 ) {
     threadgroup float s0[256];
     threadgroup float s1[256];
+    threadgroup float s_lse[2048];
+    threadgroup float s_d[2048];
     uint op = d.op;
 
     if (op == 14u) {
@@ -951,8 +953,6 @@ kernel void row_fast_f32(
         }
     } else if (op == 26u) {
         // mha_causal_bwd: 1 threadgroup (4x64) per (b, h), T <= 2048, Dh <= 64, register accum
-        threadgroup float s_lse[2048];
-        threadgroup float s_d[2048];
         uint T = d.count;
         uint Dh = d.aux_index;
         uint D = d.b.cols;
@@ -1077,6 +1077,265 @@ kernel void row_fast_f32(
             if (k_valid && d_lane < Dh) {
                 store_checked(arena, d.dest, k_row, D + h_off + d_lane, dk_acc, fault);
                 store_checked(arena, d.dest, k_row, 2u * D + h_off + d_lane, dv_acc, fault);
+            }
+        }
+    } else if (op == 8u) {
+        // sum_squares: 1 threadgroup of 256 threads
+        uint total = d.a.rows * d.a.cols;
+        uint cols = d.a.cols;
+        float acc = 0.0f;
+        for (uint idx = tid; idx < total; idx += 256u) {
+            float x = arena[at_view(d.a, idx / cols, idx % cols)];
+            acc += x * x;
+        }
+        s0[tid] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint off = 128u; off > 0u; off >>= 1u) {
+            if (tid < off) s0[tid] += s0[tid + off];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0u) {
+            store_checked(arena, d.dest, 0u, 0u, s0[0], fault);
+        }
+    } else if (op == 28u) {
+        // mha_cross_fwd: a=Q[B*Tq,D], b=KV[B*Tkv,2D] -> dest=O[B*Tq,D]
+        // count=Tq, ignore_index=Tkv, aux_index=Dh, p0=1/sqrt(Dh), targets_offset!=0xFFFFFFFF -> mask PAD(0)
+        uint Tq = d.count;
+        uint Tkv = d.ignore_index;
+        uint Dh = d.aux_index;
+        uint D = d.n;
+        uint H = D / Dh;
+        uint b = tg_id / H;
+        uint h = tg_id % H;
+        uint q_base = b * Tq;
+        uint kv_base = b * Tkv;
+        uint h_off = h * Dh;
+        uint row_lane = tid >> 6u;
+        uint d_lane = tid & 63u;
+        uint r0 = row_lane << 6u;
+        uint steps = (Tq + 3u) >> 2u;
+        bool use_mask = (d.targets_offset != 0xFFFFFFFFu);
+        for (uint step = 0u; step < steps; step++) {
+            uint q_pos = (step << 2u) + row_lane;
+            bool q_valid = (q_pos < Tq);
+            uint q_row = q_base + (q_valid ? q_pos : 0u);
+            float q_val = (q_valid && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : 0.0f;
+            float m_val = -INFINITY;
+            float l_val = 0.0f;
+            float o_acc = 0.0f;
+            for (uint k_pos = 0u; k_pos < Tkv; k_pos++) {
+                uint k_row = kv_base + k_pos;
+                bool k_pad = use_mask && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
+                bool active = q_valid && !k_pad;
+                float k_val = (active && d_lane < Dh) ? arena[at_view(d.b, k_row, h_off + d_lane)] : 0.0f;
+                s0[r0 + d_lane] = q_val * k_val;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint off = 32u; off > 0u; off >>= 1u) {
+                    if (d_lane < off) s0[r0 + d_lane] += s0[r0 + d_lane + off];
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                float score = s0[r0] * d.p0;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (active) {
+                    float m_new = (score > m_val) ? score : m_val;
+                    float alpha = exp(m_val - m_new);
+                    float w = exp(score - m_new);
+                    l_val = l_val * alpha + w;
+                    if (d_lane < Dh) {
+                        float v_val = arena[at_view(d.b, k_row, D + h_off + d_lane)];
+                        o_acc = o_acc * alpha + w * v_val;
+                    }
+                    m_val = m_new;
+                }
+            }
+            if (q_valid && d_lane < Dh) {
+                store_checked(arena, d.dest, q_row, h_off + d_lane, o_acc / l_val, fault);
+            }
+        }
+    } else if (op == 29u) {
+        // mha_cross_bwd_q: a=Q[B*Tq,D], b=KV[B*Tkv,2D], c=dO[B*Tq,D] -> dest=dQ[B*Tq,D]
+        uint Tq = d.count;
+        uint Tkv = d.ignore_index;
+        uint Dh = d.aux_index;
+        uint D = d.n;
+        uint H = D / Dh;
+        uint b = tg_id / H;
+        uint h = tg_id % H;
+        uint q_base = b * Tq;
+        uint kv_base = b * Tkv;
+        uint h_off = h * Dh;
+        uint row_lane = tid >> 6u;
+        uint d_lane = tid & 63u;
+        uint r0 = row_lane << 6u;
+        uint steps = (Tq + 3u) >> 2u;
+        bool use_mask = (d.targets_offset != 0xFFFFFFFFu);
+        for (uint step = 0u; step < steps; step++) {
+            uint q_pos = (step << 2u) + row_lane;
+            bool q_valid = (q_pos < Tq);
+            uint q_row = q_base + (q_valid ? q_pos : 0u);
+            float q_val = (q_valid && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : 0.0f;
+            float do_val = (q_valid && d_lane < Dh) ? arena[at_view(d.c, q_row, h_off + d_lane)] : 0.0f;
+            float m_val = -INFINITY;
+            float l_val = 0.0f;
+            float ep_val = 0.0f;
+            for (uint k_pos = 0u; k_pos < Tkv; k_pos++) {
+                uint k_row = kv_base + k_pos;
+                bool k_pad = use_mask && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
+                bool active = q_valid && !k_pad;
+                float k_val = (active && d_lane < Dh) ? arena[at_view(d.b, k_row, h_off + d_lane)] : 0.0f;
+                float v_val = (active && d_lane < Dh) ? arena[at_view(d.b, k_row, D + h_off + d_lane)] : 0.0f;
+                s0[r0 + d_lane] = q_val * k_val;
+                s1[r0 + d_lane] = do_val * v_val;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint off = 32u; off > 0u; off >>= 1u) {
+                    if (d_lane < off) {
+                        s0[r0 + d_lane] += s0[r0 + d_lane + off];
+                        s1[r0 + d_lane] += s1[r0 + d_lane + off];
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                float score = s0[r0] * d.p0;
+                float dp = s1[r0];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (active) {
+                    float m_new = (score > m_val) ? score : m_val;
+                    float alpha = exp(m_val - m_new);
+                    float w = exp(score - m_new);
+                    l_val = l_val * alpha + w;
+                    ep_val = ep_val * alpha + w * dp;
+                    m_val = m_new;
+                }
+            }
+            float lse = m_val + log(l_val);
+            float d_mean = ep_val / l_val;
+            float dq_acc = 0.0f;
+            for (uint k_pos = 0u; k_pos < Tkv; k_pos++) {
+                uint k_row = kv_base + k_pos;
+                bool k_pad = use_mask && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
+                bool active = q_valid && !k_pad;
+                float k_val = (active && d_lane < Dh) ? arena[at_view(d.b, k_row, h_off + d_lane)] : 0.0f;
+                float v_val = (active && d_lane < Dh) ? arena[at_view(d.b, k_row, D + h_off + d_lane)] : 0.0f;
+                s0[r0 + d_lane] = q_val * k_val;
+                s1[r0 + d_lane] = do_val * v_val;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint off = 32u; off > 0u; off >>= 1u) {
+                    if (d_lane < off) {
+                        s0[r0 + d_lane] += s0[r0 + d_lane + off];
+                        s1[r0 + d_lane] += s1[r0 + d_lane + off];
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                float sc_val = s0[r0];
+                float dp_val = s1[r0];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (active && d_lane < Dh) {
+                    float p = exp(sc_val * d.p0 - lse);
+                    float ds = p * (dp_val - d_mean) * d.p0;
+                    dq_acc += ds * k_val;
+                }
+            }
+            if (q_valid && d_lane < Dh) {
+                store_checked(arena, d.dest, q_row, h_off + d_lane, dq_acc, fault);
+            }
+        }
+    } else if (op == 30u) {
+        // mha_cross_bwd_kv: a=Q[B*Tq,D], b=KV[B*Tkv,2D], c=dO[B*Tq,D] -> dest=dKV[B*Tkv,2D]
+        uint Tq = d.count;
+        uint Tkv = d.ignore_index;
+        uint Dh = d.aux_index;
+        uint D = d.a.cols;
+        uint H = D / Dh;
+        uint b = tg_id / H;
+        uint h = tg_id % H;
+        uint q_base = b * Tq;
+        uint kv_base = b * Tkv;
+        uint h_off = h * Dh;
+        uint row_lane = tid >> 6u;
+        uint d_lane = tid & 63u;
+        uint r0 = row_lane << 6u;
+        uint q_steps = (Tq + 3u) >> 2u;
+        uint kv_steps = (Tkv + 3u) >> 2u;
+        bool use_mask = (d.targets_offset != 0xFFFFFFFFu);
+        for (uint step = 0u; step < q_steps; step++) {
+            uint q_pos = (step << 2u) + row_lane;
+            bool q_valid = (q_pos < Tq);
+            uint q_row = q_base + (q_valid ? q_pos : 0u);
+            float q_val = (q_valid && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : 0.0f;
+            float do_val = (q_valid && d_lane < Dh) ? arena[at_view(d.c, q_row, h_off + d_lane)] : 0.0f;
+            float m_val = -INFINITY;
+            float l_val = 0.0f;
+            float ep_val = 0.0f;
+            for (uint k_pos = 0u; k_pos < Tkv; k_pos++) {
+                uint k_row = kv_base + k_pos;
+                bool k_pad = use_mask && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
+                bool active = q_valid && !k_pad;
+                float k_val = (active && d_lane < Dh) ? arena[at_view(d.b, k_row, h_off + d_lane)] : 0.0f;
+                float v_val = (active && d_lane < Dh) ? arena[at_view(d.b, k_row, D + h_off + d_lane)] : 0.0f;
+                s0[r0 + d_lane] = q_val * k_val;
+                s1[r0 + d_lane] = do_val * v_val;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint off = 32u; off > 0u; off >>= 1u) {
+                    if (d_lane < off) {
+                        s0[r0 + d_lane] += s0[r0 + d_lane + off];
+                        s1[r0 + d_lane] += s1[r0 + d_lane + off];
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                float score = s0[r0] * d.p0;
+                float dp = s1[r0];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (active) {
+                    float m_new = (score > m_val) ? score : m_val;
+                    float alpha = exp(m_val - m_new);
+                    float w = exp(score - m_new);
+                    l_val = l_val * alpha + w;
+                    ep_val = ep_val * alpha + w * dp;
+                    m_val = m_new;
+                }
+            }
+            if (q_valid && d_lane == 0u) {
+                s_lse[q_pos] = m_val + log(l_val);
+                s_d[q_pos] = ep_val / l_val;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint step = 0u; step < kv_steps; step++) {
+            uint k_pos = (step << 2u) + row_lane;
+            bool k_valid = (k_pos < Tkv);
+            uint k_row = kv_base + (k_valid ? k_pos : 0u);
+            bool k_pad = use_mask && k_valid && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
+            bool k_act = k_valid && !k_pad;
+            float k_val = (k_act && d_lane < Dh) ? arena[at_view(d.b, k_row, h_off + d_lane)] : 0.0f;
+            float v_val = (k_act && d_lane < Dh) ? arena[at_view(d.b, k_row, D + h_off + d_lane)] : 0.0f;
+            float dk_acc = 0.0f;
+            float dv_acc = 0.0f;
+            for (uint q_pos = 0u; q_pos < Tq; q_pos++) {
+                uint q_row = q_base + q_pos;
+                float q_val = (k_act && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : 0.0f;
+                float do_val = (k_act && d_lane < Dh) ? arena[at_view(d.c, q_row, h_off + d_lane)] : 0.0f;
+                s0[r0 + d_lane] = q_val * k_val;
+                s1[r0 + d_lane] = do_val * v_val;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint off = 32u; off > 0u; off >>= 1u) {
+                    if (d_lane < off) {
+                        s0[r0 + d_lane] += s0[r0 + d_lane + off];
+                        s1[r0 + d_lane] += s1[r0 + d_lane + off];
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                float sc_val = s0[r0];
+                float dp_val = s1[r0];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (k_act && d_lane < Dh) {
+                    float p = exp(sc_val * d.p0 - s_lse[q_pos]);
+                    float ds = p * (dp_val - s_d[q_pos]) * d.p0;
+                    dk_acc += ds * q_val;
+                    dv_acc += p * do_val;
+                }
+            }
+            if (k_valid && d_lane < Dh) {
+                store_checked(arena, d.dest, k_row, h_off + d_lane, dk_acc, fault);
+                store_checked(arena, d.dest, k_row, D + h_off + d_lane, dv_acc, fault);
             }
         }
     }

@@ -959,6 +959,260 @@ void main() {
                 store_checked(d.dest, k_row, 2u * D + h_off + d_lane, dv_acc);
             }
         }
+    } else if (op == 8u) {
+        uint total = d.a.rows * d.a.cols;
+        uint cols = d.a.cols;
+        float acc = 0.0;
+        for (uint idx = tid; idx < total; idx += 256u) {
+            float x = arena[at_view(d.a, idx / cols, idx % cols)];
+            acc += x * x;
+        }
+        s0[tid] = acc;
+        barrier();
+        for (uint off = 128u; off > 0u; off >>= 1u) {
+            if (tid < off) s0[tid] += s0[tid + off];
+            barrier();
+        }
+        if (tid == 0u) {
+            store_checked(d.dest, 0u, 0u, s0[0]);
+        }
+    } else if (op == 28u) {
+        uint Tq = d.count;
+        uint Tkv = d.ignore_index;
+        uint Dh = d.aux_index;
+        uint D = d.n;
+        uint H = D / Dh;
+        uint b = tg_id / H;
+        uint h = tg_id % H;
+        uint q_base = b * Tq;
+        uint kv_base = b * Tkv;
+        uint h_off = h * Dh;
+        uint row_lane = tid >> 6u;
+        uint d_lane = tid & 63u;
+        uint r0 = row_lane << 6u;
+        uint steps = (Tq + 3u) >> 2u;
+        bool use_mask = (d.targets_offset != 0xFFFFFFFFu);
+        for (uint step = 0u; step < steps; step++) {
+            uint q_pos = (step << 2u) + row_lane;
+            bool q_valid = (q_pos < Tq);
+            uint q_row = q_base + (q_valid ? q_pos : 0u);
+            float q_val = (q_valid && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : 0.0;
+            float m_val = -3.402823466e+38;
+            float l_val = 0.0;
+            float o_acc = 0.0;
+            for (uint k_pos = 0u; k_pos < Tkv; k_pos++) {
+                uint k_row = kv_base + k_pos;
+                bool k_pad = use_mask && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
+                bool is_act = q_valid && !k_pad;
+                float k_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, k_row, h_off + d_lane)] : 0.0;
+                s0[r0 + d_lane] = q_val * k_val;
+                barrier();
+                for (uint off = 32u; off > 0u; off >>= 1u) {
+                    if (d_lane < off) s0[r0 + d_lane] += s0[r0 + d_lane + off];
+                    barrier();
+                }
+                float score = s0[r0] * d.p0;
+                barrier();
+                if (is_act) {
+                    float m_new = (score > m_val) ? score : m_val;
+                    float alpha = exp(m_val - m_new);
+                    float w = exp(score - m_new);
+                    l_val = l_val * alpha + w;
+                    if (d_lane < Dh) {
+                        float v_val = arena[at_view(d.b, k_row, D + h_off + d_lane)];
+                        o_acc = o_acc * alpha + w * v_val;
+                    }
+                    m_val = m_new;
+                }
+            }
+            if (q_valid && d_lane < Dh) {
+                store_checked(d.dest, q_row, h_off + d_lane, o_acc / l_val);
+            }
+        }
+    } else if (op == 29u) {
+        uint Tq = d.count;
+        uint Tkv = d.ignore_index;
+        uint Dh = d.aux_index;
+        uint D = d.n;
+        uint H = D / Dh;
+        uint b = tg_id / H;
+        uint h = tg_id % H;
+        uint q_base = b * Tq;
+        uint kv_base = b * Tkv;
+        uint h_off = h * Dh;
+        uint row_lane = tid >> 6u;
+        uint d_lane = tid & 63u;
+        uint r0 = row_lane << 6u;
+        uint steps = (Tq + 3u) >> 2u;
+        bool use_mask = (d.targets_offset != 0xFFFFFFFFu);
+        for (uint step = 0u; step < steps; step++) {
+            uint q_pos = (step << 2u) + row_lane;
+            bool q_valid = (q_pos < Tq);
+            uint q_row = q_base + (q_valid ? q_pos : 0u);
+            float q_val = (q_valid && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : 0.0;
+            float do_val = (q_valid && d_lane < Dh) ? arena[at_view(d.c, q_row, h_off + d_lane)] : 0.0;
+            float m_val = -3.402823466e+38;
+            float l_val = 0.0;
+            float ep_val = 0.0;
+            for (uint k_pos = 0u; k_pos < Tkv; k_pos++) {
+                uint k_row = kv_base + k_pos;
+                bool k_pad = use_mask && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
+                bool is_act = q_valid && !k_pad;
+                float k_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, k_row, h_off + d_lane)] : 0.0;
+                float v_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, k_row, D + h_off + d_lane)] : 0.0;
+                s0[r0 + d_lane] = q_val * k_val;
+                s1[r0 + d_lane] = do_val * v_val;
+                barrier();
+                for (uint off = 32u; off > 0u; off >>= 1u) {
+                    if (d_lane < off) {
+                        s0[r0 + d_lane] += s0[r0 + d_lane + off];
+                        s1[r0 + d_lane] += s1[r0 + d_lane + off];
+                    }
+                    barrier();
+                }
+                float score = s0[r0] * d.p0;
+                float dp = s1[r0];
+                barrier();
+                if (is_act) {
+                    float m_new = (score > m_val) ? score : m_val;
+                    float alpha = exp(m_val - m_new);
+                    float w = exp(score - m_new);
+                    l_val = l_val * alpha + w;
+                    ep_val = ep_val * alpha + w * dp;
+                    m_val = m_new;
+                }
+            }
+            float lse = m_val + log(l_val);
+            float d_mean = ep_val / l_val;
+            float dq_acc = 0.0;
+            for (uint k_pos = 0u; k_pos < Tkv; k_pos++) {
+                uint k_row = kv_base + k_pos;
+                bool k_pad = use_mask && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
+                bool is_act = q_valid && !k_pad;
+                float k_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, k_row, h_off + d_lane)] : 0.0;
+                float v_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, k_row, D + h_off + d_lane)] : 0.0;
+                s0[r0 + d_lane] = q_val * k_val;
+                s1[r0 + d_lane] = do_val * v_val;
+                barrier();
+                for (uint off = 32u; off > 0u; off >>= 1u) {
+                    if (d_lane < off) {
+                        s0[r0 + d_lane] += s0[r0 + d_lane + off];
+                        s1[r0 + d_lane] += s1[r0 + d_lane + off];
+                    }
+                    barrier();
+                }
+                float sc_val = s0[r0];
+                float dp_val = s1[r0];
+                barrier();
+                if (is_act && d_lane < Dh) {
+                    float p = exp(sc_val * d.p0 - lse);
+                    float ds = p * (dp_val - d_mean) * d.p0;
+                    dq_acc += ds * k_val;
+                }
+            }
+            if (q_valid && d_lane < Dh) {
+                store_checked(d.dest, q_row, h_off + d_lane, dq_acc);
+            }
+        }
+    } else if (op == 30u) {
+        uint Tq = d.count;
+        uint Tkv = d.ignore_index;
+        uint Dh = d.aux_index;
+        uint D = d.a.cols;
+        uint H = D / Dh;
+        uint b = tg_id / H;
+        uint h = tg_id % H;
+        uint q_base = b * Tq;
+        uint kv_base = b * Tkv;
+        uint h_off = h * Dh;
+        uint row_lane = tid >> 6u;
+        uint d_lane = tid & 63u;
+        uint r0 = row_lane << 6u;
+        uint q_steps = (Tq + 3u) >> 2u;
+        uint kv_steps = (Tkv + 3u) >> 2u;
+        bool use_mask = (d.targets_offset != 0xFFFFFFFFu);
+        for (uint step = 0u; step < q_steps; step++) {
+            uint q_pos = (step << 2u) + row_lane;
+            bool q_valid = (q_pos < Tq);
+            uint q_row = q_base + (q_valid ? q_pos : 0u);
+            float q_val = (q_valid && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : 0.0;
+            float do_val = (q_valid && d_lane < Dh) ? arena[at_view(d.c, q_row, h_off + d_lane)] : 0.0;
+            float m_val = -3.402823466e+38;
+            float l_val = 0.0;
+            float ep_val = 0.0;
+            for (uint k_pos = 0u; k_pos < Tkv; k_pos++) {
+                uint k_row = kv_base + k_pos;
+                bool k_pad = use_mask && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
+                bool is_act = q_valid && !k_pad;
+                float k_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, k_row, h_off + d_lane)] : 0.0;
+                float v_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, k_row, D + h_off + d_lane)] : 0.0;
+                s0[r0 + d_lane] = q_val * k_val;
+                s1[r0 + d_lane] = do_val * v_val;
+                barrier();
+                for (uint off = 32u; off > 0u; off >>= 1u) {
+                    if (d_lane < off) {
+                        s0[r0 + d_lane] += s0[r0 + d_lane + off];
+                        s1[r0 + d_lane] += s1[r0 + d_lane + off];
+                    }
+                    barrier();
+                }
+                float score = s0[r0] * d.p0;
+                float dp = s1[r0];
+                barrier();
+                if (is_act) {
+                    float m_new = (score > m_val) ? score : m_val;
+                    float alpha = exp(m_val - m_new);
+                    float w = exp(score - m_new);
+                    l_val = l_val * alpha + w;
+                    ep_val = ep_val * alpha + w * dp;
+                    m_val = m_new;
+                }
+            }
+            if (q_valid && d_lane == 0u) {
+                s_lse[q_pos] = m_val + log(l_val);
+                s_d[q_pos] = ep_val / l_val;
+            }
+        }
+        barrier();
+        for (uint step = 0u; step < kv_steps; step++) {
+            uint k_pos = (step << 2u) + row_lane;
+            bool k_valid = (k_pos < Tkv);
+            uint k_row = kv_base + (k_valid ? k_pos : 0u);
+            bool k_pad = use_mask && k_valid && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
+            bool k_act = k_valid && !k_pad;
+            float k_val = (k_act && d_lane < Dh) ? arena[at_view(d.b, k_row, h_off + d_lane)] : 0.0;
+            float v_val = (k_act && d_lane < Dh) ? arena[at_view(d.b, k_row, D + h_off + d_lane)] : 0.0;
+            float dk_acc = 0.0;
+            float dv_acc = 0.0;
+            for (uint q_pos = 0u; q_pos < Tq; q_pos++) {
+                uint q_row = q_base + q_pos;
+                float q_val = (k_act && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : 0.0;
+                float do_val = (k_act && d_lane < Dh) ? arena[at_view(d.c, q_row, h_off + d_lane)] : 0.0;
+                s0[r0 + d_lane] = q_val * k_val;
+                s1[r0 + d_lane] = do_val * v_val;
+                barrier();
+                for (uint off = 32u; off > 0u; off >>= 1u) {
+                    if (d_lane < off) {
+                        s0[r0 + d_lane] += s0[r0 + d_lane + off];
+                        s1[r0 + d_lane] += s1[r0 + d_lane + off];
+                    }
+                    barrier();
+                }
+                float sc_val = s0[r0];
+                float dp_val = s1[r0];
+                barrier();
+                if (k_act && d_lane < Dh) {
+                    float p = exp(sc_val * d.p0 - s_lse[q_pos]);
+                    float ds = p * (dp_val - s_d[q_pos]) * d.p0;
+                    dk_acc += ds * q_val;
+                    dv_acc += p * do_val;
+                }
+            }
+            if (k_valid && d_lane < Dh) {
+                store_checked(d.dest, k_row, h_off + d_lane, dk_acc);
+                store_checked(d.dest, k_row, D + h_off + d_lane, dv_acc);
+            }
+        }
     }
 }
 #endif
