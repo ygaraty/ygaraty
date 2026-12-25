@@ -707,8 +707,8 @@ def _rpc_call(
     req_tensors: dict[str, np.ndarray],
     *,
     wire_dtype: str = "f32le",
-    timeout: float = 45.0,
-    retries: int = 5,
+    timeout: float = 120.0,
+    retries: int = 12,
 ) -> tuple[dict, dict[str, np.ndarray], int, int]:
     """Fresh-socket-per-RPC chunked YGT1 call (immune to Wi-Fi idle-TCP stalls)."""
     last_err: Exception | None = None
@@ -723,7 +723,7 @@ def _rpc_call(
             return resp_meta, resp_tensors, tx, rx
         except (OSError, EOFError) as exc:
             last_err = exc
-            time.sleep(0.2 * (attempt + 1))
+            time.sleep(min(5.0, 0.5 * (attempt + 1)))
         finally:
             if sock is not None:
                 try:
@@ -968,7 +968,7 @@ def run_coordinator(
         nonlocal current_round
         try:
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            conn.settimeout(60.0)
+            conn.settimeout(120.0)
             req_meta, req_tensors, rx_b = recv_chunked_msg(conn)
             rtype = req_meta.get("type")
             if rtype == "hello":
