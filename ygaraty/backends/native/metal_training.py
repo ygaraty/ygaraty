@@ -27,6 +27,7 @@ METAL_SRC = NATIVE_DIR / "metal_training.metal"
 OBJC_SRC = NATIVE_DIR / "metal_training.m"
 VULKAN_COMP = NATIVE_DIR / "vulkan_training.comp"
 VULKAN_C = NATIVE_DIR / "vulkan_training.c"
+HIP_SRC = NATIVE_DIR / "hip_training.hip"
 
 POINT_OPS = {
     "copy": 0,
@@ -58,6 +59,10 @@ POINT_OPS = {
     "causal_mask": 24,
     "mha_causal_fwd": 25,
     "mha_causal_bwd": 26,
+    "dropout": 27,
+    "mha_cross_fwd": 28,
+    "mha_cross_bwd_q": 29,
+    "mha_cross_bwd_kv": 30,
 }
 
 CONV_OPS = {
@@ -146,7 +151,7 @@ def is_vulkan_available() -> bool:
 
 
 def is_native_training_available() -> bool:
-    return is_metal_available() or is_vulkan_available()
+    return is_metal_available() or is_hip_available() or is_vulkan_available()
 
 
 def _build_vulkan_so() -> tuple[Path, Path]:
@@ -193,6 +198,42 @@ def _build_vulkan_so() -> tuple[Path, Path]:
     )
     os.replace(tmp, so_path)
     return so_path, spv_dir
+
+
+def is_hip_available() -> bool:
+    """Return True on Linux when ROCm hipcc + /dev/kfd + hip_training.hip are available."""
+    return (
+        platform.system() == "Linux"
+        and HIP_SRC.is_file()
+        and Path("/dev/kfd").exists()
+        and shutil.which("hipcc") is not None
+    )
+
+
+def _build_hip_so() -> Path:
+    h = hashlib.sha256(HIP_SRC.read_bytes())
+    digest = h.hexdigest()[:12]
+    out_dir = default_cache_root() / f"hip-training-{digest}"
+    so_path = out_dir / "libhip_training.so"
+    if so_path.is_file():
+        return so_path
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp = so_path.with_suffix(".tmp.so")
+    subprocess.run(
+        [
+            "hipcc",
+            "-O3",
+            "-shared",
+            "-fPIC",
+            str(HIP_SRC),
+            "-o",
+            str(tmp),
+            "-lrocblas",
+        ],
+        check=True,
+    )
+    os.replace(tmp, so_path)
+    return so_path
 
 
 def _build_dylib() -> Path:
@@ -308,18 +349,26 @@ class MetalTrainingExecutor:
     """Native Metal / Vulkan GPU executor for full-round resident Tape training."""
 
     def __init__(self, *, mixed_precision: bool = False, backend: str = "auto"):
+        env_backend = os.environ.get("YGARATY_NATIVE_BACKEND", "").strip().lower()
+        if backend == "auto" and env_backend in ("metal", "hip", "vulkan"):
+            backend = env_backend
         if backend == "auto":
             if is_metal_available():
                 backend = "metal"
+            elif is_hip_available():
+                backend = "hip"
             elif is_vulkan_available():
                 backend = "vulkan"
             else:
-                raise RuntimeError("Neither Apple Metal nor Linux Vulkan toolchain is available")
+                raise RuntimeError("Neither Apple Metal, AMD ROCm/HIP, nor Linux Vulkan toolchain is available")
         self.backend = backend
         self.mixed_precision = mixed_precision
         if backend == "metal":
             lib_path = _build_dylib()
             init_arg = str(METAL_SRC).encode("utf-8")
+        elif backend == "hip":
+            lib_path = _build_hip_so()
+            init_arg = b""
         elif backend == "vulkan":
             lib_path, spv_dir = _build_vulkan_so()
             init_arg = str(spv_dir).encode("utf-8")
@@ -342,11 +391,27 @@ class MetalTrainingExecutor:
             ctypes.c_uint32,
         ]
         self._lib.yg_train_execute_ops.restype = ctypes.c_int
+        self._has_sync = hasattr(self._lib, "yg_train_upload_arena")
+        if self._has_sync:
+            self._lib.yg_train_upload_arena.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+            self._lib.yg_train_upload_arena.restype = ctypes.c_int
+            self._lib.yg_train_download_arena.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+            self._lib.yg_train_download_arena.restype = ctypes.c_int
 
         self._ctx = self._lib.yg_train_ctx_create(init_arg)
         if not self._ctx:
             raise RuntimeError(f"Failed to initialize {backend} training context")
         self.device_name = self._lib.yg_train_device_name(self._ctx).decode("utf-8")
+
+    def _upload_arena(self, offset: int, count: int) -> None:
+        if self._has_sync and count > 0:
+            if self._lib.yg_train_upload_arena(self._ctx, offset, count) != 0:
+                raise RuntimeError(f"GPU upload failed (offset={offset}, count={count})")
+
+    def _download_arena(self, offset: int, count: int) -> None:
+        if self._has_sync and count > 0:
+            if self._lib.yg_train_download_arena(self._ctx, offset, count) != 0:
+                raise RuntimeError(f"GPU download failed (offset={offset}, count={count})")
 
     def close(self):
         if getattr(self, "_ctx", None):
@@ -396,26 +461,32 @@ class MetalTrainingExecutor:
                 else attrs.get("label_smoothing", 0.0)
                 if op_code in (14, 15)
                 else attrs.get("scale", 0.0)
-                if op_code in (25, 26)
+                if op_code in (25, 26, 28, 29, 30)
+                else attrs.get("prob", 0.0)
+                if op_code == 27
                 else attrs.get("learning_rate", 0.0)
             )
             beta1 = float(attrs.get("beta1", 0.0))
             beta2 = float(attrs.get("beta2", 0.0))
+            p1_val = float(attrs.get("weight_decay", 0.0)) if op_code == 13 else beta1
             eps = float(attrs.get("epsilon", 0.0))
             step_num = int(attrs.get("step", 1))
             t_arr = attrs.get("targets")
-            ignore = attrs.get("ignore_index")
+            ignore = attrs.get("kv_seq_len") if op_code in (28, 29, 30) else attrs.get("ignore_index")
             ignore_u32 = 0xFFFFFFFF if ignore is None else int(ignore)
             count = int(
                 attrs.get(
-                    "seq_len",
+                    "tag",
                     attrs.get(
-                        "count",
-                        sum(1 for x in t_arr if x != ignore) if t_arr is not None else 0,
+                        "seq_len",
+                        attrs.get(
+                            "count",
+                            sum(1 for x in t_arr if x != ignore) if t_arr is not None else 0,
+                        ),
                     ),
                 )
             )
-            aux_index = int(attrs.get("head_dim", attrs.get("index", 0)))
+            aux_index = int(attrs.get("seed", attrs.get("head_dim", attrs.get("index", 0))))
             dims = YGPointDims(
                 m=dest.shape[0],
                 n=dest.shape[1],
@@ -426,7 +497,7 @@ class MetalTrainingExecutor:
                 c=c.to_c(),
                 dest=dest.to_c(),
                 p0=p0,
-                p1=beta1,
+                p1=p1_val,
                 p2=beta2,
                 p3=eps,
                 p4=float(1.0 - beta1**step_num) if beta1 else 1.0,
@@ -524,13 +595,16 @@ class MetalTrainingExecutor:
                         arena.release(v)
                 elif t.op in POINT_OPS:
                     out = arena.take(shape)
-                    t_offset = 0
+                    t_offset = 0xFFFFFFFF if POINT_OPS[t.op] in (28, 29, 30) else 0
                     if "targets" in t.attrs:
                         t_offset = len(targets_list)
                         targets_list.extend(int(x) for x in t.attrs["targets"])
                     elif "ids" in t.attrs:
                         t_offset = len(targets_list)
                         targets_list.extend(int(x) for x in t.attrs["ids"])
+                    elif "src_ids" in t.attrs:
+                        t_offset = len(targets_list)
+                        targets_list.extend(int(x) for x in t.attrs["src_ids"])
                     emit_point(POINT_OPS[t.op], args, out, t.attrs, t_offset)
                 else:
                     raise NotImplementedError(f"Unsupported Metal training op: {t.op}")
@@ -567,6 +641,7 @@ class MetalTrainingExecutor:
         for offset, arr in init_uploads:
             flat = arr.ravel()
             arena_np[offset : offset + flat.size] = flat
+        self._upload_arena(0, arena.cursor)
 
         t_len = max(1, len(targets_list))
         targets_ptr = self._lib.yg_train_ensure_targets(self._ctx, t_len)
@@ -580,6 +655,7 @@ class MetalTrainingExecutor:
         gpu_seconds = time.perf_counter() - t_gpu0
         if rc != 0:
             raise RuntimeError(f"Metal training execution failed with code {rc}")
+        self._download_arena(0, arena.cursor)
 
         def read_view(v: _View) -> np.ndarray:
             if v.stride == v.shape[1]:
@@ -627,8 +703,14 @@ class MetalTrainingExecutor:
         }
         targets_list: list[int] = []
         id_slices: list[tuple[int, int]] = []
+        src_id_slices: list[tuple[int, int]] = []
         target_slices: list[tuple[int, int]] = []
         adam_op_indices: list[tuple[int, float, float]] = []
+        ce_op_indices: list[tuple[int, int]] = []
+        dropout_op_indices: list[tuple[int, float]] = []
+        causal_mha_op_indices: list[int] = []
+        enc_mha_op_indices: list[int] = []
+        cross_mha_op_indices: list[int] = []
         loss_op_count = 0
         matmul_kind = 2 if self.mixed_precision else 1
         matmul_count = 0
@@ -646,26 +728,32 @@ class MetalTrainingExecutor:
                 else attrs.get("label_smoothing", 0.0)
                 if op_code in (14, 15)
                 else attrs.get("scale", 0.0)
-                if op_code in (25, 26)
+                if op_code in (25, 26, 28, 29, 30)
+                else attrs.get("prob", 0.0)
+                if op_code == 27
                 else attrs.get("learning_rate", 0.0)
             )
             beta1 = float(attrs.get("beta1", 0.0))
             beta2 = float(attrs.get("beta2", 0.0))
+            p1_val = float(attrs.get("weight_decay", 0.0)) if op_code == 13 else beta1
             eps = float(attrs.get("epsilon", 0.0))
             step_num = int(attrs.get("step", 1))
             t_arr = attrs.get("targets")
-            ignore = attrs.get("ignore_index")
+            ignore = attrs.get("kv_seq_len") if op_code in (28, 29, 30) else attrs.get("ignore_index")
             ignore_u32 = 0xFFFFFFFF if ignore is None else int(ignore)
             count = int(
                 attrs.get(
-                    "seq_len",
+                    "tag",
                     attrs.get(
-                        "count",
-                        sum(1 for x in t_arr if x != ignore) if t_arr is not None else 0,
+                        "seq_len",
+                        attrs.get(
+                            "count",
+                            sum(1 for x in t_arr if x != ignore) if t_arr is not None else 0,
+                        ),
                     ),
                 )
             )
-            aux_index = int(attrs.get("head_dim", attrs.get("index", 0)))
+            aux_index = int(attrs.get("seed", attrs.get("head_dim", attrs.get("index", 0))))
             dims = YGPointDims(
                 m=dest.shape[0],
                 n=dest.shape[1],
@@ -676,7 +764,7 @@ class MetalTrainingExecutor:
                 c=c.to_c(),
                 dest=dest.to_c(),
                 p0=p0,
-                p1=beta1,
+                p1=p1_val,
                 p2=beta2,
                 p3=eps,
                 p4=float(1.0 - beta1**step_num) if beta1 else 1.0,
@@ -690,6 +778,18 @@ class MetalTrainingExecutor:
             op.u.point = dims
             if op_code == 13:
                 adam_op_indices.append((len(ops), beta1, beta2))
+            elif op_code in (14, 15):
+                ce_op_indices.append((len(ops), ignore_u32))
+            elif op_code == 27:
+                dropout_op_indices.append((len(ops), p0))
+            elif op_code in (25, 26):
+                causal_mha_op_indices.append(len(ops))
+            elif op_code in (28, 29, 30):
+                role = attrs.get("attn_role")
+                if role == "enc_self" or (role is None and a.shape[0] == b.shape[0] and count == ignore_u32):
+                    enc_mha_op_indices.append(len(ops))
+                else:
+                    cross_mha_op_indices.append(len(ops))
             ops.append(op)
 
         refs = _state_refs(plan)
@@ -739,7 +839,7 @@ class MetalTrainingExecutor:
                 matmul_count += 1
             elif t.op in POINT_OPS:
                 out = arena.take(shape)
-                t_offset = 0
+                t_offset = 0xFFFFFFFF if POINT_OPS[t.op] in (28, 29, 30) else 0
                 if "targets" in t.attrs:
                     t_offset = len(targets_list)
                     vals = [int(x) for x in t.attrs["targets"]]
@@ -750,6 +850,11 @@ class MetalTrainingExecutor:
                     vals = [int(x) for x in t.attrs["ids"]]
                     targets_list.extend(vals)
                     id_slices.append((t_offset, t_offset + len(vals)))
+                elif "src_ids" in t.attrs:
+                    t_offset = len(targets_list)
+                    vals = [int(x) for x in t.attrs["src_ids"]]
+                    targets_list.extend(vals)
+                    src_id_slices.append((t_offset, t_offset + len(vals)))
                 emit_point(POINT_OPS[t.op], args, out, t.attrs, t_offset)
             else:
                 raise NotImplementedError(f"Unsupported op in compiled schedule: {t.op}")
@@ -790,6 +895,7 @@ class MetalTrainingExecutor:
         for cid, v in const_in_views.items():
             flat = np.asarray(plan.constants[cid], dtype=np.float32).ravel()
             arena_np[v.offset : v.offset + flat.size] = flat
+        self._upload_arena(0, arena.cursor)
 
         t_len = max(1, len(targets_list))
         targets_ptr = self._lib.yg_train_ensure_targets(self._ctx, t_len)
@@ -807,6 +913,7 @@ class MetalTrainingExecutor:
             arena_np=arena_np,
             targets_np=targets_np,
             id_slices=id_slices,
+            src_id_slices=src_id_slices,
             target_slices=target_slices,
             loss_offset=loss_view.offset,
             weight_views=weight_in_views,
@@ -814,16 +921,55 @@ class MetalTrainingExecutor:
             const_views=const_in_views,
             kept_views={tid: values[tid] for tid in (keep_ids or ()) if tid in values},
             adam_op_indices=adam_op_indices,
+            ce_op_indices=ce_op_indices,
+            dropout_op_indices=dropout_op_indices,
+            causal_mha_op_indices=causal_mha_op_indices,
+            enc_mha_op_indices=enc_mha_op_indices,
+            cross_mha_op_indices=cross_mha_op_indices,
         )
+
+    def set_compiled_bucket(
+        self,
+        compiled: dict,
+        seq_len: int,
+        src_seq_len: int | None = None,
+        *,
+        enc_pos: np.ndarray | None = None,
+        dec_pos: np.ndarray | None = None,
+    ) -> None:
+        """Switch (B, T) length bucket in-place on a fixed-token-budget compiled schedule."""
+        c_ops = compiled["c_ops"]
+        for idx in compiled["causal_mha_op_indices"]:
+            op = c_ops[idx].u.point
+            if op.m % seq_len != 0:
+                raise ValueError(f"Bucket seq_len={seq_len} does not divide BT={op.m}")
+            op.count = int(seq_len)
+        if src_seq_len is not None:
+            for idx in compiled["enc_mha_op_indices"]:
+                op = c_ops[idx].u.point
+                if op.m % src_seq_len != 0:
+                    raise ValueError(f"Bucket src_seq_len={src_seq_len} does not divide BS={op.m}")
+                op.count = int(src_seq_len)
+                op.ignore_index = int(src_seq_len)
+            for idx in compiled["cross_mha_op_indices"]:
+                op = c_ops[idx].u.point
+                op.count = int(seq_len)
+                op.ignore_index = int(src_seq_len)
+        if enc_pos is not None and "enc_pos" in compiled["const_views"]:
+            self.set_compiled_constant(compiled, "enc_pos", enc_pos)
+        if dec_pos is not None and "dec_pos" in compiled["const_views"]:
+            self.set_compiled_constant(compiled, "dec_pos", dec_pos)
 
     def set_compiled_constant(self, compiled: dict, name: str, arr: np.ndarray) -> None:
         v = compiled["const_views"][name]
         flat = np.asarray(arr, dtype=np.float32).ravel()
         compiled["arena_np"][v.offset : v.offset + flat.size] = flat
+        self._upload_arena(v.offset, flat.size)
 
     def read_compiled_view(self, compiled: dict, name: str) -> np.ndarray:
         v = compiled["kept_views"][name]
         size = v.shape[0] * v.shape[1]
+        self._download_arena(v.offset, size)
         return compiled["arena_np"][v.offset : v.offset + size].reshape(v.shape).copy()
 
     def read_compiled_moments(self, compiled: dict, kind: str = "m") -> dict[str, np.ndarray]:
@@ -831,6 +977,7 @@ class MetalTrainingExecutor:
         out: dict[str, np.ndarray] = {}
         for name, v in compiled["moment_views"][kind].items():
             size = v.shape[0] * v.shape[1]
+            self._download_arena(v.offset, size)
             out[name] = arena_np[v.offset : v.offset + size].reshape(v.shape).copy()
         return out
 
@@ -840,19 +987,49 @@ class MetalTrainingExecutor:
         dt = time.perf_counter() - t0
         if rc != 0:
             raise RuntimeError(f"Compiled GPU prefix ({num_ops} ops) failed with code {rc}")
+        self._download_arena(compiled["loss_offset"], 1)
         return dt
 
     def set_compiled_tokens(
-        self, compiled: dict, input_ids: np.ndarray, target_ids: np.ndarray
+        self,
+        compiled: dict,
+        input_ids: np.ndarray,
+        target_ids: np.ndarray,
+        src_ids: np.ndarray | None = None,
     ) -> None:
-        """Update token/target buffers in-place on GPU with zero recompilation."""
+        """Update token/target buffers and dynamic ignore_index counts in-place on GPU."""
         tnp = compiled["targets_np"]
         inp_u32 = np.asarray(input_ids, dtype=np.uint32).ravel()
         tgt_u32 = np.asarray(target_ids, dtype=np.uint32).ravel()
         for lo, hi in compiled["id_slices"]:
             tnp[lo:hi] = inp_u32
+        if src_ids is not None:
+            src_u32 = np.asarray(src_ids, dtype=np.uint32).ravel()
+            for lo, hi in compiled["src_id_slices"]:
+                tnp[lo:hi] = src_u32
         for lo, hi in compiled["target_slices"]:
             tnp[lo:hi] = tgt_u32
+        c_ops = compiled["c_ops"]
+        for idx, ignore_u32 in compiled["ce_op_indices"]:
+            valid = int(np.sum(tgt_u32 != np.uint32(ignore_u32)))
+            c_ops[idx].u.point.count = max(1, valid)
+
+    def set_compiled_lr(self, compiled: dict, lr: float) -> None:
+        """Update Adam/AdamW learning rate across all parameter update ops in-place."""
+        c_ops = compiled["c_ops"]
+        lr_f = float(lr)
+        for idx, _, _ in compiled["adam_op_indices"]:
+            c_ops[idx].u.point.p0 = lr_f
+
+    def set_compiled_dropout(
+        self, compiled: dict, *, seed: int = 0, training: bool = True
+    ) -> None:
+        """Toggle dropout on/off and set deterministic step seed across fwd & bwd ops."""
+        c_ops = compiled["c_ops"]
+        seed_u32 = int(seed) & 0xFFFFFFFF
+        for idx, prob in compiled["dropout_op_indices"]:
+            c_ops[idx].u.point.p0 = float(prob) if training else 0.0
+            c_ops[idx].u.point.aux_index = seed_u32
 
     def load_compiled_weights(
         self,
@@ -866,10 +1043,13 @@ class MetalTrainingExecutor:
         for name, v in compiled["weight_views"].items():
             flat = np.asarray(weights[name], dtype=np.float32).ravel()
             arena_np[v.offset : v.offset + flat.size] = flat
+            self._upload_arena(v.offset, flat.size)
         if reset_moments:
             for kind in ("m", "v"):
                 for v in compiled["moment_views"][kind].values():
-                    arena_np[v.offset : v.offset + v.shape[0] * v.shape[1]] = 0.0
+                    size = v.shape[0] * v.shape[1]
+                    arena_np[v.offset : v.offset + size] = 0.0
+                    self._upload_arena(v.offset, size)
 
     def read_compiled_weights(self, compiled: dict) -> dict[str, np.ndarray]:
         """Read updated local weights out of the compiled GPU arena."""
@@ -877,19 +1057,26 @@ class MetalTrainingExecutor:
         out: dict[str, np.ndarray] = {}
         for name, v in compiled["weight_views"].items():
             size = v.shape[0] * v.shape[1]
+            self._download_arena(v.offset, size)
             out[name] = arena_np[v.offset : v.offset + size].reshape(v.shape).copy()
         return out
 
     def eval_compiled_loss(
-        self, compiled: dict, input_ids: np.ndarray, target_ids: np.ndarray
+        self,
+        compiled: dict,
+        input_ids: np.ndarray,
+        target_ids: np.ndarray,
+        src_ids: np.ndarray | None = None,
     ) -> float:
-        """Run forward-only prefix of compiled schedule (zero weight mutation)."""
-        self.set_compiled_tokens(compiled, input_ids, target_ids)
+        """Run forward-only prefix of compiled schedule (zero weight mutation, dropout off)."""
+        self.set_compiled_tokens(compiled, input_ids, target_ids, src_ids=src_ids)
+        self.set_compiled_dropout(compiled, seed=0, training=False)
         rc = self._lib.yg_train_execute_ops(
             self._ctx, compiled["c_ops"], compiled["loss_op_count"]
         )
         if rc != 0:
             raise RuntimeError(f"Compiled GPU eval failed with code {rc}")
+        self._download_arena(compiled["loss_offset"], 1)
         return float(compiled["arena_np"][compiled["loss_offset"]])
 
     def step_compiled(self, compiled: dict, step_num: int) -> tuple[float, float]:
@@ -903,4 +1090,5 @@ class MetalTrainingExecutor:
         dt = time.perf_counter() - t0
         if rc != 0:
             raise RuntimeError(f"Compiled GPU step failed with code {rc}")
+        self._download_arena(compiled["loss_offset"], 1)
         return float(compiled["arena_np"][compiled["loss_offset"]]), dt
