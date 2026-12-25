@@ -452,6 +452,77 @@ class MetalTrainingParityTests(unittest.TestCase):
         finally:
             ex2.close()
 
+    def test_length_bucket_switching_cosine_lr_and_swa(self):
+        import tempfile
+        from pathlib import Path
+        from ygaraty.training.lan_diloco_transformer import (
+            TransformerTierSpec,
+            average_checkpoints,
+            build_encdec_step_plan,
+            cosine_lr,
+            save_checkpoint,
+            sinusoidal_pos_encoding,
+        )
+
+        # 1. Verify cosine_lr warmup + decay + floor
+        self.assertAlmostEqual(cosine_lr(5, 1e-3, 10, 100, 0.1), 5e-4, places=7)
+        self.assertAlmostEqual(cosine_lr(10, 1e-3, 10, 100, 0.1), 1e-3, places=7)
+        self.assertAlmostEqual(cosine_lr(55, 1e-3, 10, 100, 0.1), 5.5e-4, places=7)
+        self.assertAlmostEqual(cosine_lr(100, 1e-3, 10, 100, 0.1), 1e-4, places=7)
+        self.assertAlmostEqual(cosine_lr(150, 1e-3, 10, 100, 0.1), 1e-4, places=7)
+
+        # 2. Verify zero-VRAM set_compiled_bucket matches standalone compiled (B=4, T=8) schedule exactly!
+        spec_base = TransformerTierSpec(
+            "MiniBkt", 2, 64, 128, 2, 128, 2, 16, 2e-3,
+            label_smoothing=0.1, weight_decay=0.01, dropout=0.0,
+            clip_norm=1.0, enc_layers=2, src_seq_len=16,
+            lr_schedule="cosine", warmup_steps=2, total_steps=10,
+        )
+        spec_short = TransformerTierSpec(
+            "MiniBktShort", 2, 64, 128, 2, 128, 4, 8, 2e-3,
+            label_smoothing=0.1, weight_decay=0.01, dropout=0.0,
+            clip_norm=1.0, enc_layers=2, src_seq_len=8,
+            lr_schedule="cosine", warmup_steps=2, total_steps=10,
+        )
+        plan_b, w_b, m_b = build_encdec_step_plan(spec_base, seed=29)
+        plan_s, w_s, m_s = build_encdec_step_plan(spec_short, seed=29)
+
+        rng = np.random.default_rng(77)
+        src = rng.integers(4, 120, size=(4, 8), dtype=np.uint32)
+        src[:, 6:] = 0
+        dec_in = rng.integers(4, 120, size=(4, 8), dtype=np.uint32)
+        tgt = rng.integers(4, 120, size=(4, 8), dtype=np.uint32)
+        tgt[:, 6:] = 0xFFFFFFFF
+
+        ex1 = MetalTrainingExecutor(mixed_precision=False)
+        ex2 = MetalTrainingExecutor(mixed_precision=False)
+        try:
+            comp_b = ex1.compile_step_schedule(plan_b, w_b, m_b)
+            comp_s = ex2.compile_step_schedule(plan_s, w_s, m_s)
+            pe8 = np.tile(sinusoidal_pos_encoding(8, 64), (4, 1))
+            ex1.set_compiled_bucket(comp_b, 8, 8, enc_pos=pe8, dec_pos=pe8)
+            ex1.set_compiled_tokens(comp_b, dec_in.ravel(), tgt.ravel(), src_ids=src.ravel())
+            ex2.set_compiled_tokens(comp_s, dec_in.ravel(), tgt.ravel(), src_ids=src.ravel())
+            loss_b, _ = ex1.step_compiled(comp_b, 1)
+            loss_s, _ = ex2.step_compiled(comp_s, 1)
+            self.assertAlmostEqual(loss_b, loss_s, places=5)
+            wb_after = ex1.read_compiled_weights(comp_b)
+            ws_after = ex2.read_compiled_weights(comp_s)
+            for k in wb_after:
+                np.testing.assert_allclose(wb_after[k], ws_after[k], rtol=1e-5, atol=1e-5)
+        finally:
+            ex1.close()
+            ex2.close()
+
+        # 3. Verify average_checkpoints (SWA)
+        with tempfile.TemporaryDirectory() as td:
+            p1, p2, pout = Path(td) / "c1.npz", Path(td) / "c2.npz", Path(td) / "swa.npz"
+            save_checkpoint(p1, {"w": np.ones((2, 2), dtype=np.float32)}, {"w": np.zeros((2, 2), dtype=np.float32)}, round_num=1, total_steps=10)
+            save_checkpoint(p2, {"w": np.full((2, 2), 3.0, dtype=np.float32)}, {"w": np.zeros((2, 2), dtype=np.float32)}, round_num=2, total_steps=20)
+            avg = average_checkpoints([p1, p2], pout)
+            np.testing.assert_allclose(avg["w"], np.full((2, 2), 2.0, dtype=np.float32))
+            self.assertTrue(pout.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

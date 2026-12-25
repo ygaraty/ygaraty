@@ -45,6 +45,9 @@ class TransformerTierSpec:
     clip_norm: float = 0.0
     enc_layers: int = 0  # >0 selects Encoder-Decoder (enc_layers + layers decoder)
     src_seq_len: int = 0  # encoder sequence length (defaults to seq_len when enc_layers > 0)
+    lr_schedule: str = "inv_sqrt"  # "inv_sqrt" or "cosine"
+    total_steps: int = 0  # total expected steps per worker for cosine decay
+    min_lr_ratio: float = 0.1  # cosine floor as fraction of peak lr
 
 
 def inv_sqrt_lr(step: int, peak_lr: float, warmup_steps: int) -> float:
@@ -55,6 +58,63 @@ def inv_sqrt_lr(step: int, peak_lr: float, warmup_steps: int) -> float:
     if s <= warmup_steps:
         return peak_lr * (s / warmup_steps)
     return peak_lr * math.sqrt(warmup_steps / s)
+
+
+def cosine_lr(
+    step: int,
+    peak_lr: float,
+    warmup_steps: int,
+    total_steps: int,
+    min_lr_ratio: float = 0.1,
+) -> float:
+    """Linear warmup followed by cosine decay to peak_lr * min_lr_ratio."""
+    s = max(1, step)
+    if warmup_steps > 0 and s <= warmup_steps:
+        return peak_lr * (s / warmup_steps)
+    if total_steps <= warmup_steps:
+        return peak_lr
+    progress = min(1.0, (s - warmup_steps) / max(1, total_steps - warmup_steps))
+    cos = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return peak_lr * (min_lr_ratio + (1.0 - min_lr_ratio) * cos)
+
+
+def compute_lr(spec: TransformerTierSpec, step: int) -> float:
+    """Compute step learning rate according to spec.lr_schedule."""
+    if spec.lr_schedule == "cosine":
+        return cosine_lr(step, spec.lr, spec.warmup_steps, spec.total_steps, spec.min_lr_ratio)
+    return inv_sqrt_lr(step, spec.lr, spec.warmup_steps)
+
+
+def average_checkpoints(
+    paths: list[Path],
+    out_path: Path | None = None,
+) -> dict[str, np.ndarray]:
+    """Average model weights across multiple saved NPZ checkpoints (SWA / top-K averaging)."""
+    if not paths:
+        raise ValueError("average_checkpoints requires at least one checkpoint path")
+    acc: dict[str, np.ndarray] = {}
+    last_vel: dict[str, np.ndarray] = {}
+    last_meta: dict = {}
+    for p in paths:
+        w, v, meta = load_checkpoint(Path(p))
+        for k, arr in w.items():
+            if k not in acc:
+                acc[k] = arr.astype(np.float64, copy=True)
+            else:
+                acc[k] += arr
+        last_vel, last_meta = v, meta
+    n = float(len(paths))
+    avg = {k: (arr / n).astype(np.float32) for k, arr in acc.items()}
+    if out_path is not None:
+        save_checkpoint(
+            Path(out_path),
+            avg,
+            last_vel,
+            round_num=last_meta.get("round_num", 0),
+            total_steps=last_meta.get("total_steps", 0),
+            val_loss=None,
+        )
+    return avg
 
 
 def save_checkpoint(
@@ -381,7 +441,7 @@ def build_encdec_step_plan(
     tasks.append(Task("eh_emb", "embedding", [Input("tok_emb")], (BS, D), {"src_ids": src_tok}))
     tasks.append(Task("eh_0", "add", [Input("eh_emb"), Input("enc_pos")], (BS, D)))
     ecur = "eh_0"
-    enc_mha_attrs = {"seq_len": T_src, "kv_seq_len": T_src, "head_dim": Dh, "scale": scale, "src_ids": src_tok}
+    enc_mha_attrs = {"seq_len": T_src, "kv_seq_len": T_src, "head_dim": Dh, "scale": scale, "src_ids": src_tok, "attn_role": "enc_self"}
     for l in range(n_enc):
         p = f"e{l}_"
         tasks.append(Task(f"eln1_{l}", "layer_norm", [Input(ecur), Input(f"{p}ln1_g"), Input(f"{p}ln1_b")], (BS, D), {"epsilon": 1e-5}))
@@ -410,7 +470,7 @@ def build_encdec_step_plan(
     tasks.append(Task("dh_emb", "embedding", [Input("tok_emb")], (BT, D), {"ids": dec_tok}))
     tasks.append(Task("dh_0", "add", [Input("dh_emb"), Input("dec_pos")], (BT, D)))
     dcur = "dh_0"
-    cx_mha_attrs = {"seq_len": T_dec, "kv_seq_len": T_src, "head_dim": Dh, "scale": scale, "src_ids": src_tok}
+    cx_mha_attrs = {"seq_len": T_dec, "kv_seq_len": T_src, "head_dim": Dh, "scale": scale, "src_ids": src_tok, "attn_role": "cross"}
     for l in range(n_dec):
         p = f"d{l}_"
         tasks.append(Task(f"dln1_{l}", "layer_norm", [Input(dcur), Input(f"{p}ln1_g"), Input(f"{p}ln1_b")], (BT, D), {"epsilon": 1e-5}))
@@ -797,11 +857,43 @@ def run_worker_node(
 
             round_losses: list[float] = []
             round_gpu_s = 0.0
+            pos_cache: dict[tuple[int, int], np.ndarray] = {}
+            last_bucket: tuple[int | None, int | None] = (None, None)
+            BT = spec.batch * spec.seq_len
+            BS = spec.batch * (spec.src_seq_len or spec.seq_len)
+
+            def _get_pos(total_rows: int, seq_t: int) -> np.ndarray:
+                key = (total_rows, seq_t)
+                if key not in pos_cache:
+                    pos_cache[key] = np.tile(
+                        sinusoidal_pos_encoding(seq_t, spec.hidden), (total_rows // seq_t, 1)
+                    )
+                return pos_cache[key]
+
             for _ in range(h_steps):
                 step_counter += 1
                 if batch_sampler is not None:
                     sample = batch_sampler(worker_id, spec.batch, spec.seq_len, rng)
-                    if len(sample) == 3:
+                    if len(sample) == 4:
+                        src_ids, inp, tgt, bspec = sample
+                        b_src_t, b_dec_t = int(bspec[0]), int(bspec[1])
+                        if last_bucket != (b_src_t, b_dec_t):
+                            ex.set_compiled_bucket(
+                                compiled,
+                                b_dec_t,
+                                b_src_t,
+                                enc_pos=_get_pos(BS, b_src_t),
+                                dec_pos=_get_pos(BT, b_dec_t),
+                            )
+                            last_bucket = (b_src_t, b_dec_t)
+                        ex.set_compiled_tokens(compiled, inp, tgt, src_ids=src_ids)
+                    elif len(sample) == 3 and isinstance(sample[2], (int, np.integer)):
+                        inp, tgt, b_dec_t = sample[0], sample[1], int(sample[2])
+                        if last_bucket != (None, b_dec_t):
+                            ex.set_compiled_bucket(compiled, b_dec_t)
+                            last_bucket = (None, b_dec_t)
+                        ex.set_compiled_tokens(compiled, inp, tgt)
+                    elif len(sample) == 3:
                         src_ids, inp, tgt = sample
                         ex.set_compiled_tokens(compiled, inp, tgt, src_ids=src_ids)
                     else:
@@ -812,10 +904,8 @@ def run_worker_node(
                         shard, spec.batch, spec.seq_len, rng
                     )
                     ex.set_compiled_tokens(compiled, inp, tgt)
-                if spec.warmup_steps > 0:
-                    ex.set_compiled_lr(
-                        compiled, inv_sqrt_lr(step_counter, spec.lr, spec.warmup_steps)
-                    )
+                if spec.warmup_steps > 0 or spec.lr_schedule == "cosine":
+                    ex.set_compiled_lr(compiled, compute_lr(spec, step_counter))
                 if spec.dropout > 0.0:
                     ex.set_compiled_dropout(
                         compiled, seed=(worker_id + 1) * 1000003 + step_counter, training=True
@@ -885,6 +975,7 @@ def run_coordinator(
     checkpoint_dir: Path | None = None,
     resume_from: Path | None = None,
     eval_interval: int = 0,
+    swa_start_round: int = 0,
     timeout: float = 3600.0,
     on_listen=None,
     on_round=None,
@@ -962,6 +1053,8 @@ def run_coordinator(
     done_workers = set()
     round_logs: list[dict] = []
     stats = dict(total_tokens=0, total_steps=start_steps, total_sync_s=0.0, total_bytes=0)
+    swa_weights: dict[str, np.ndarray] = {}
+    swa_count = [0]
     finished = threading.Event()
 
     def handle_conn(conn: socket.socket):
@@ -1053,6 +1146,14 @@ def run_coordinator(
                                     weights[k]
                                     - outer_lr * (outer_momentum * outer_vel[k] + avg_delta)
                                 ).astype(np.float32)
+                            if swa_start_round > 0 and current_round >= swa_start_round:
+                                swa_count[0] += 1
+                                c_n = float(swa_count[0])
+                                for k in weights:
+                                    if k not in swa_weights:
+                                        swa_weights[k] = weights[k].astype(np.float64, copy=True)
+                                    else:
+                                        swa_weights[k] += (weights[k] - swa_weights[k]) / c_n
                             now = time.perf_counter()
                             round_wall = now - round_start_t[0]
                             max_gpu_s = max(float(round_deltas[i][0]["gpu_seconds"]) for i in range(num_workers))
@@ -1144,8 +1245,21 @@ def run_coordinator(
             raise TimeoutError("Coordinator timed out waiting for rounds to finish")
         train_wall_s = sum(r["wall_s"] for r in round_logs)
         final_val_loss = eval_val_loss(weights)
+        swa_val_loss = None
+        if swa_count[0] > 0:
+            swa_f32 = {k: v.astype(np.float32) for k, v in swa_weights.items()}
+            swa_val_loss = eval_val_loss(swa_f32)
+            if checkpoint_dir is not None:
+                save_checkpoint(
+                    Path(checkpoint_dir) / "swa.npz",
+                    swa_f32,
+                    outer_vel,
+                    round_num=end_round,
+                    total_steps=stats["total_steps"],
+                    val_loss=swa_val_loss,
+                )
         flops_total = 6.0 * param_count * stats["total_tokens"]
-        return dict(
+        result = dict(
             tier=spec.name,
             params_m=round(param_count / 1e6, 2),
             num_workers=num_workers,
@@ -1168,6 +1282,10 @@ def run_coordinator(
             val_loss_end=round(final_val_loss, 4),
             round_logs=round_logs,
         )
+        if swa_val_loss is not None:
+            result["swa_val_loss"] = round(swa_val_loss, 4)
+            result["swa_rounds"] = swa_count[0]
+        return result
     finally:
         finished.set()
         srv.close()

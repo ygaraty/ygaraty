@@ -394,7 +394,8 @@ Encoder-Decoder models:
 | `label_smoothing` | `0.0` | Cross-entropy label smoothing factor $\epsilon \in [0, 1)$. |
 | `weight_decay` | `0.0` | Decoupled AdamW weight decay (`op == 13u`), applied to 2D weight matrices only (skips 1D LayerNorm scale/bias). |
 | `dropout` | `0.0` | Stateless inverted GPU dropout (`op == 27u`, deterministic hash mask from `(seed, tag, row, col)`), automatically disabled during `eval_compiled_loss`. |
-| `warmup_steps` | `0` | Linear warmup + inverse-square-root LR schedule (`inv_sqrt_lr`) applied per step via `set_compiled_lr`. |
+| `warmup_steps` | `0` | Linear warmup followed by `inv_sqrt_lr` or `cosine_lr` decay via `set_compiled_lr`. |
+| `lr_schedule` / `total_steps` / `min_lr_ratio` | `"inv_sqrt"` / `0` / `0.1` | Selects `inv_sqrt` or `cosine` LR schedule (`compute_lr`). |
 | `ignore_index` | `0xFFFFFFFF` | Target token ID masked out of `cross_entropy` and `ce_backward`; `set_compiled_tokens` dynamically updates the active token count per batch. |
 | `clip_norm` | `0.0` | Global L2 gradient norm clipping (`> 0` inserts 256-thread `sum_squares` (`op == 8u`) + `clip_gradient` before AdamW). |
 | `enc_layers` | `0` | When `> 0`, `build_transformer_step_plan` dispatches to `build_encdec_step_plan`: bidirectional encoder + causal/cross-attention decoder with tied `tok_emb`/`lm_head` and fixed sinusoidal positional encodings (`sinusoidal_pos_encoding`). |
@@ -402,7 +403,7 @@ Encoder-Decoder models:
 
 #### Compiled schedule, checkpointing & coordinator options
 
-- **`MetalTrainingExecutor` dynamic controls:** `set_compiled_tokens(compiled, inp, tgt, src_ids=...)`, `set_compiled_lr(compiled, lr)`, `set_compiled_dropout(compiled, seed=..., training=...)`, and `eval_compiled_loss(compiled, inp, tgt, src_ids=...)`.
-- **Atomic `.npz` checkpoints:** `save_checkpoint(path, weights, outer_vel, round_num=..., total_steps=..., val_loss=...)` and `load_checkpoint(path)` persist weights, DiLoCo outer momentum, and step metadata atomically via temp-file rename.
+- **`MetalTrainingExecutor` dynamic controls:** `set_compiled_tokens(compiled, inp, tgt, src_ids=...)`, `set_compiled_bucket(compiled, seq_len, src_seq_len=..., enc_pos=..., dec_pos=...)` (zero-VRAM in-place `(B, T)` length-bucket switching keeping `B * T` constant), `set_compiled_lr(compiled, lr)`, `set_compiled_dropout(compiled, seed=..., training=...)`, and `eval_compiled_loss(compiled, inp, tgt, src_ids=...)`.
+- **Atomic `.npz` checkpoints & SWA:** `save_checkpoint` / `load_checkpoint` persist weights, DiLoCo outer momentum, and step metadata atomically; `average_checkpoints(paths, out_path)` averages multiple checkpoints; `swa_start_round` in `run_coordinator` maintains an online running average of global weights and saves `swa.npz`.
 - **`run_coordinator` options:** `outer_lr` (`0.7`), `outer_momentum` (`0.9`), `checkpoint_dir`, `resume_from`, `eval_interval`, `timeout` (`3600.0` s), and `on_round(record)` callback for live metric/CSV logging.
 - **Wi-Fi resilient RPC (`_rpc_call`):** Fresh-socket-per-RPC chunked `YGT1` framing with `timeout=120.0` s and `retries=12` (linear backoff capped at `5.0` s) to tolerate transient LAN/Wi-Fi stalls.

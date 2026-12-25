@@ -645,6 +645,9 @@ class MetalTrainingExecutor:
         adam_op_indices: list[tuple[int, float, float]] = []
         ce_op_indices: list[tuple[int, int]] = []
         dropout_op_indices: list[tuple[int, float]] = []
+        causal_mha_op_indices: list[int] = []
+        enc_mha_op_indices: list[int] = []
+        cross_mha_op_indices: list[int] = []
         loss_op_count = 0
         matmul_kind = 2 if self.mixed_precision else 1
         matmul_count = 0
@@ -716,6 +719,14 @@ class MetalTrainingExecutor:
                 ce_op_indices.append((len(ops), ignore_u32))
             elif op_code == 27:
                 dropout_op_indices.append((len(ops), p0))
+            elif op_code in (25, 26):
+                causal_mha_op_indices.append(len(ops))
+            elif op_code in (28, 29, 30):
+                role = attrs.get("attn_role")
+                if role == "enc_self" or (role is None and a.shape[0] == b.shape[0] and count == ignore_u32):
+                    enc_mha_op_indices.append(len(ops))
+                else:
+                    cross_mha_op_indices.append(len(ops))
             ops.append(op)
 
         refs = _state_refs(plan)
@@ -848,7 +859,42 @@ class MetalTrainingExecutor:
             adam_op_indices=adam_op_indices,
             ce_op_indices=ce_op_indices,
             dropout_op_indices=dropout_op_indices,
+            causal_mha_op_indices=causal_mha_op_indices,
+            enc_mha_op_indices=enc_mha_op_indices,
+            cross_mha_op_indices=cross_mha_op_indices,
         )
+
+    def set_compiled_bucket(
+        self,
+        compiled: dict,
+        seq_len: int,
+        src_seq_len: int | None = None,
+        *,
+        enc_pos: np.ndarray | None = None,
+        dec_pos: np.ndarray | None = None,
+    ) -> None:
+        """Switch (B, T) length bucket in-place on a fixed-token-budget compiled schedule."""
+        c_ops = compiled["c_ops"]
+        for idx in compiled["causal_mha_op_indices"]:
+            op = c_ops[idx].u.point
+            if op.m % seq_len != 0:
+                raise ValueError(f"Bucket seq_len={seq_len} does not divide BT={op.m}")
+            op.count = int(seq_len)
+        if src_seq_len is not None:
+            for idx in compiled["enc_mha_op_indices"]:
+                op = c_ops[idx].u.point
+                if op.m % src_seq_len != 0:
+                    raise ValueError(f"Bucket src_seq_len={src_seq_len} does not divide BS={op.m}")
+                op.count = int(src_seq_len)
+                op.ignore_index = int(src_seq_len)
+            for idx in compiled["cross_mha_op_indices"]:
+                op = c_ops[idx].u.point
+                op.count = int(seq_len)
+                op.ignore_index = int(src_seq_len)
+        if enc_pos is not None and "enc_pos" in compiled["const_views"]:
+            self.set_compiled_constant(compiled, "enc_pos", enc_pos)
+        if dec_pos is not None and "dec_pos" in compiled["const_views"]:
+            self.set_compiled_constant(compiled, "dec_pos", dec_pos)
 
     def set_compiled_constant(self, compiled: dict, name: str, arr: np.ndarray) -> None:
         v = compiled["const_views"][name]
