@@ -227,3 +227,33 @@ def test_resolution_resolves_single_worker_qwen38_27b_metal_tape_and_compiles_se
     assert matching_stages(
         webrtc_stages, dict(base_caps, webrtc=True, draft=True), "local", files
     ) == {0}
+
+
+def test_resolution_routes_quantized_s5_nano_single_worker_to_tape():
+    from threading import RLock
+    from types import SimpleNamespace
+
+    from ygaraty.backends.native.resolution import stage_recipe
+
+    fixture = dict(route="relay", conversations=1, kv="f16", wire="f32", max_positions=4096, max_tokens=64)
+    manifest = dict(
+        plan={"family": "qwen35"},
+        config=dict(layers=32, hidden=2560, intermediate=9216, vocab=151936),
+        embed={"chunks": [{"kind": "Q4_K", "file": "emb.bin"}]},
+    )
+    engine = SimpleNamespace(
+        stages=[dict(layers=[0, 32], names=["emb.bin"], manifest=manifest, fixture=fixture)],
+        state="waiting",
+        files={"emb.bin": (None, 0, 16)},
+        hashes={"emb.bin": "a" * 64},
+        storage=None,
+        lock=RLock(),
+        selftest={"f16": "half", "cases": []},
+        test_files={"half": b"0" * 16},
+        expire_contributors=lambda: None,
+        contributor_roster=lambda: SimpleNamespace(lock=RLock(), records={}),
+    )
+    for backend in ("metal", "vulkan"):
+        recipe = stage_recipe(engine, backend)
+        assert recipe["target"] == "tape"
+        assert recipe["stage"]["layers"] == [0, 32]
