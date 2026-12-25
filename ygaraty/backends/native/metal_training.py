@@ -27,6 +27,7 @@ METAL_SRC = NATIVE_DIR / "metal_training.metal"
 OBJC_SRC = NATIVE_DIR / "metal_training.m"
 VULKAN_COMP = NATIVE_DIR / "vulkan_training.comp"
 VULKAN_C = NATIVE_DIR / "vulkan_training.c"
+HIP_SRC = NATIVE_DIR / "hip_training.hip"
 
 POINT_OPS = {
     "copy": 0,
@@ -150,7 +151,7 @@ def is_vulkan_available() -> bool:
 
 
 def is_native_training_available() -> bool:
-    return is_metal_available() or is_vulkan_available()
+    return is_metal_available() or is_hip_available() or is_vulkan_available()
 
 
 def _build_vulkan_so() -> tuple[Path, Path]:
@@ -197,6 +198,42 @@ def _build_vulkan_so() -> tuple[Path, Path]:
     )
     os.replace(tmp, so_path)
     return so_path, spv_dir
+
+
+def is_hip_available() -> bool:
+    """Return True on Linux when ROCm hipcc + /dev/kfd + hip_training.hip are available."""
+    return (
+        platform.system() == "Linux"
+        and HIP_SRC.is_file()
+        and Path("/dev/kfd").exists()
+        and shutil.which("hipcc") is not None
+    )
+
+
+def _build_hip_so() -> Path:
+    h = hashlib.sha256(HIP_SRC.read_bytes())
+    digest = h.hexdigest()[:12]
+    out_dir = default_cache_root() / f"hip-training-{digest}"
+    so_path = out_dir / "libhip_training.so"
+    if so_path.is_file():
+        return so_path
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp = so_path.with_suffix(".tmp.so")
+    subprocess.run(
+        [
+            "hipcc",
+            "-O3",
+            "-shared",
+            "-fPIC",
+            str(HIP_SRC),
+            "-o",
+            str(tmp),
+            "-lrocblas",
+        ],
+        check=True,
+    )
+    os.replace(tmp, so_path)
+    return so_path
 
 
 def _build_dylib() -> Path:
@@ -312,18 +349,26 @@ class MetalTrainingExecutor:
     """Native Metal / Vulkan GPU executor for full-round resident Tape training."""
 
     def __init__(self, *, mixed_precision: bool = False, backend: str = "auto"):
+        env_backend = os.environ.get("YGARATY_NATIVE_BACKEND", "").strip().lower()
+        if backend == "auto" and env_backend in ("metal", "hip", "vulkan"):
+            backend = env_backend
         if backend == "auto":
             if is_metal_available():
                 backend = "metal"
+            elif is_hip_available():
+                backend = "hip"
             elif is_vulkan_available():
                 backend = "vulkan"
             else:
-                raise RuntimeError("Neither Apple Metal nor Linux Vulkan toolchain is available")
+                raise RuntimeError("Neither Apple Metal, AMD ROCm/HIP, nor Linux Vulkan toolchain is available")
         self.backend = backend
         self.mixed_precision = mixed_precision
         if backend == "metal":
             lib_path = _build_dylib()
             init_arg = str(METAL_SRC).encode("utf-8")
+        elif backend == "hip":
+            lib_path = _build_hip_so()
+            init_arg = b""
         elif backend == "vulkan":
             lib_path, spv_dir = _build_vulkan_so()
             init_arg = str(spv_dir).encode("utf-8")
@@ -346,11 +391,27 @@ class MetalTrainingExecutor:
             ctypes.c_uint32,
         ]
         self._lib.yg_train_execute_ops.restype = ctypes.c_int
+        self._has_sync = hasattr(self._lib, "yg_train_upload_arena")
+        if self._has_sync:
+            self._lib.yg_train_upload_arena.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+            self._lib.yg_train_upload_arena.restype = ctypes.c_int
+            self._lib.yg_train_download_arena.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+            self._lib.yg_train_download_arena.restype = ctypes.c_int
 
         self._ctx = self._lib.yg_train_ctx_create(init_arg)
         if not self._ctx:
             raise RuntimeError(f"Failed to initialize {backend} training context")
         self.device_name = self._lib.yg_train_device_name(self._ctx).decode("utf-8")
+
+    def _upload_arena(self, offset: int, count: int) -> None:
+        if self._has_sync and count > 0:
+            if self._lib.yg_train_upload_arena(self._ctx, offset, count) != 0:
+                raise RuntimeError(f"GPU upload failed (offset={offset}, count={count})")
+
+    def _download_arena(self, offset: int, count: int) -> None:
+        if self._has_sync and count > 0:
+            if self._lib.yg_train_download_arena(self._ctx, offset, count) != 0:
+                raise RuntimeError(f"GPU download failed (offset={offset}, count={count})")
 
     def close(self):
         if getattr(self, "_ctx", None):
@@ -580,6 +641,7 @@ class MetalTrainingExecutor:
         for offset, arr in init_uploads:
             flat = arr.ravel()
             arena_np[offset : offset + flat.size] = flat
+        self._upload_arena(0, arena.cursor)
 
         t_len = max(1, len(targets_list))
         targets_ptr = self._lib.yg_train_ensure_targets(self._ctx, t_len)
@@ -593,6 +655,7 @@ class MetalTrainingExecutor:
         gpu_seconds = time.perf_counter() - t_gpu0
         if rc != 0:
             raise RuntimeError(f"Metal training execution failed with code {rc}")
+        self._download_arena(0, arena.cursor)
 
         def read_view(v: _View) -> np.ndarray:
             if v.stride == v.shape[1]:
@@ -832,6 +895,7 @@ class MetalTrainingExecutor:
         for cid, v in const_in_views.items():
             flat = np.asarray(plan.constants[cid], dtype=np.float32).ravel()
             arena_np[v.offset : v.offset + flat.size] = flat
+        self._upload_arena(0, arena.cursor)
 
         t_len = max(1, len(targets_list))
         targets_ptr = self._lib.yg_train_ensure_targets(self._ctx, t_len)
@@ -900,10 +964,12 @@ class MetalTrainingExecutor:
         v = compiled["const_views"][name]
         flat = np.asarray(arr, dtype=np.float32).ravel()
         compiled["arena_np"][v.offset : v.offset + flat.size] = flat
+        self._upload_arena(v.offset, flat.size)
 
     def read_compiled_view(self, compiled: dict, name: str) -> np.ndarray:
         v = compiled["kept_views"][name]
         size = v.shape[0] * v.shape[1]
+        self._download_arena(v.offset, size)
         return compiled["arena_np"][v.offset : v.offset + size].reshape(v.shape).copy()
 
     def read_compiled_moments(self, compiled: dict, kind: str = "m") -> dict[str, np.ndarray]:
@@ -911,6 +977,7 @@ class MetalTrainingExecutor:
         out: dict[str, np.ndarray] = {}
         for name, v in compiled["moment_views"][kind].items():
             size = v.shape[0] * v.shape[1]
+            self._download_arena(v.offset, size)
             out[name] = arena_np[v.offset : v.offset + size].reshape(v.shape).copy()
         return out
 
@@ -920,6 +987,7 @@ class MetalTrainingExecutor:
         dt = time.perf_counter() - t0
         if rc != 0:
             raise RuntimeError(f"Compiled GPU prefix ({num_ops} ops) failed with code {rc}")
+        self._download_arena(compiled["loss_offset"], 1)
         return dt
 
     def set_compiled_tokens(
@@ -975,10 +1043,13 @@ class MetalTrainingExecutor:
         for name, v in compiled["weight_views"].items():
             flat = np.asarray(weights[name], dtype=np.float32).ravel()
             arena_np[v.offset : v.offset + flat.size] = flat
+            self._upload_arena(v.offset, flat.size)
         if reset_moments:
             for kind in ("m", "v"):
                 for v in compiled["moment_views"][kind].values():
-                    arena_np[v.offset : v.offset + v.shape[0] * v.shape[1]] = 0.0
+                    size = v.shape[0] * v.shape[1]
+                    arena_np[v.offset : v.offset + size] = 0.0
+                    self._upload_arena(v.offset, size)
 
     def read_compiled_weights(self, compiled: dict) -> dict[str, np.ndarray]:
         """Read updated local weights out of the compiled GPU arena."""
@@ -986,6 +1057,7 @@ class MetalTrainingExecutor:
         out: dict[str, np.ndarray] = {}
         for name, v in compiled["weight_views"].items():
             size = v.shape[0] * v.shape[1]
+            self._download_arena(v.offset, size)
             out[name] = arena_np[v.offset : v.offset + size].reshape(v.shape).copy()
         return out
 
@@ -1004,6 +1076,7 @@ class MetalTrainingExecutor:
         )
         if rc != 0:
             raise RuntimeError(f"Compiled GPU eval failed with code {rc}")
+        self._download_arena(compiled["loss_offset"], 1)
         return float(compiled["arena_np"][compiled["loss_offset"]])
 
     def step_compiled(self, compiled: dict, step_num: int) -> tuple[float, float]:
@@ -1017,4 +1090,5 @@ class MetalTrainingExecutor:
         dt = time.perf_counter() - t0
         if rc != 0:
             raise RuntimeError(f"Compiled GPU step failed with code {rc}")
+        self._download_arena(compiled["loss_offset"], 1)
         return float(compiled["arena_np"][compiled["loss_offset"]]), dt
