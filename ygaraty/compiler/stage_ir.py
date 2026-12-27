@@ -144,6 +144,35 @@ class StageImageV2Builder:
             },
         )
 
+    def safetensors_buffer(
+        self,
+        name: str,
+        *,
+        shard: int,
+        path: str,
+        tensor: str,
+        offset: int,
+        length: int,
+        dtype: str,
+        usage: int = 140,
+    ) -> int:
+        """Declare a device buffer backed directly by a local `.safetensors` tensor slice."""
+        if offset < 0 or length <= 0:
+            raise ValueError(f"Invalid safetensors slice for {tensor}: offset={offset}, length={length}")
+        return self.buffer(
+            name,
+            length,
+            usage=usage,
+            safetensors={
+                "shard": int(shard),
+                "path": str(path),
+                "tensor": str(tensor),
+                "offset": int(offset),
+                "length": int(length),
+                "dtype": str(dtype),
+            },
+        )
+
     def mark_reset(self, name: str) -> None:
         buf_id = self.names[name]
         if buf_id not in self.data["reset"]:
@@ -468,23 +497,24 @@ def validate_stage_image(image: Mapping[str, Any]) -> None:
     for idx, buf in enumerate(buffers):
         if not isinstance(buf, dict) or buf.get("size", 0) <= 0:
             raise ValueError(f"Invalid buffer entry at {idx}")
-        if "gguf" in buf:
-            if fmt < FORMAT_V2:
-                raise ValueError("gguf buffer slices require Stage Image format >= 2")
-            g = buf["gguf"]
-            if (
-                not isinstance(g, dict)
-                or not isinstance(g.get("shard"), int)
-                or g["shard"] < 0
-                or not isinstance(g.get("path"), str)
-                or not g["path"]
-                or not isinstance(g.get("offset"), int)
-                or g["offset"] < 0
-                or not isinstance(g.get("length"), int)
-                or g["length"] <= 0
-                or g["length"] > buf["size"]
-            ):
-                raise ValueError(f"Invalid gguf descriptor on buffer {idx}: {g!r}")
+        for slice_key in ("gguf", "safetensors"):
+            if slice_key in buf:
+                if fmt < FORMAT_V2:
+                    raise ValueError(f"{slice_key} buffer slices require Stage Image format >= 2")
+                g = buf[slice_key]
+                if (
+                    not isinstance(g, dict)
+                    or not isinstance(g.get("shard"), int)
+                    or g["shard"] < 0
+                    or not isinstance(g.get("path"), str)
+                    or not g["path"]
+                    or not isinstance(g.get("offset"), int)
+                    or g["offset"] < 0
+                    or not isinstance(g.get("length"), int)
+                    or g["length"] <= 0
+                    or g["length"] > buf["size"]
+                ):
+                    raise ValueError(f"Invalid {slice_key} descriptor on buffer {idx}: {g!r}")
 
     for idx, b in enumerate(bindings):
         if not isinstance(b, list) or len(b) != 2:

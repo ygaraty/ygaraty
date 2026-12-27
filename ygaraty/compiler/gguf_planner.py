@@ -195,7 +195,7 @@ def _tensor_nbytes(tensor: Mapping[str, Any]) -> int:
 
 
 def _kv_per_slot_for_layer(
-    config: Mapping[str, Any], is_recurrent: bool, context: int
+    config: Mapping[str, Any], is_recurrent: bool, context: int, *, layer_idx: int = 0
 ) -> int:
     if is_recurrent:
         vh = int(config.get("vh", config.get("linear_v_heads", 32)))
@@ -207,6 +207,12 @@ def _kv_per_slot_for_layer(
         return state_bytes + conv_bytes
     kv_heads = int(config.get("kv_heads", config.get("attention_kv_heads", 4)))
     head_dim = int(config.get("head_dim", 256))
+    if config.get("family") == "muse_glimmer":
+        sliding = config.get("sliding") or []
+        window = int(config.get("window", 2048))
+        is_sliding = bool(sliding[layer_idx]) if layer_idx < len(sliding) else ((layer_idx % 4) != 3)
+        eff_ctx = min(window, context) if is_sliding else context
+        return eff_ctx * kv_heads * head_dim * 2 * 2  # FP16 K + V
     # Group-32 Q8_0 K + V (34 bytes per 32-element block) + QSA pooled keys.
     q8_head_bytes = math.ceil(head_dim / 32) * 34
     kv_bytes = context * kv_heads * q8_head_bytes * 2
@@ -258,15 +264,28 @@ def extract_gguf_profile(
             elif layer_idx >= num_layers:
                 # Extra blocks beyond trunk_layers belong to MTP / nextn drafter.
                 detected_drafter += nbytes
-        elif name == "token_embd.weight":
+        elif name.startswith("model.language_model.layers."):
+            rest = name[len("model.language_model.layers."):]
+            dot = rest.find(".")
+            if dot > 0:
+                try:
+                    layer_idx = int(rest[:dot])
+                except ValueError:
+                    layer_idx = -1
+                if 0 <= layer_idx < num_layers:
+                    trunk_by_layer[layer_idx] += nbytes
+        elif name == "token_embd.weight" or name.startswith("model.language_model.embed_tokens."):
             embed_bytes += nbytes
-        elif name in ("output.weight", "output_norm.weight"):
+        elif (
+            name in ("output.weight", "output_norm.weight", "model.language_model.norm.weight")
+            or name.startswith("lm_head.")
+        ):
             head_bytes += nbytes
         elif name == "per_layer_token_embd.weight":
             ple_bytes += nbytes
 
-    vocab = 0
-    emb = tensors.get("token_embd.weight")
+    vocab = int(config.get("vocab", 0))
+    emb = tensors.get("token_embd.weight") or tensors.get("model.language_model.embed_tokens.weight")
     if emb and emb.get("shape"):
         vocab = int(emb["shape"][0])
 
@@ -282,7 +301,7 @@ def extract_gguf_profile(
         t_bytes = trunk_by_layer[i]
         m_bytes = moe_by_layer[i]
         active = t_bytes + int(round(m_bytes * active_frac))
-        kv_bytes = _kv_per_slot_for_layer(config, is_rec, ctx)
+        kv_bytes = _kv_per_slot_for_layer(config, is_rec, ctx, layer_idx=i)
         layers.append(
             LayerProfile(
                 index=i,
