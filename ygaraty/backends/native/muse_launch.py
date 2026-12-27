@@ -22,7 +22,6 @@ from ygaraty.backend_contracts.models import SessionState
 from ..progress import stage
 from ..webgpu.browser_assets import BROWSER_ROOT, CHAT_VENDOR, chat_origin
 from ..webgpu.lan import check_address, lan_address, lan_certificate
-from ..webgpu.launch import public_origin
 from ..webgpu.sharing import serve_launch
 
 CHAT_ASSETS = {
