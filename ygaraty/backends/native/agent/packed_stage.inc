@@ -144,6 +144,8 @@ static void load_buffers(size_t start, size_t end) {
         allocated += size;
         J *files = field(b, "files"), *test = field(b, "test"), *bytes = field(b, "bytes"),
           *gguf = field(b, "gguf");
+        if (!gguf)
+            gguf = field(b, "safetensors");
         if (gguf) {
             const char *rel = str(need(gguf, "path"));
             uint64_t file_off = number64(gguf, "offset");

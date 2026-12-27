@@ -116,6 +116,20 @@ def main(argv=None):
         from ygaraty.bench.cli import main as bench_main
 
         return bench_main(args[1:])
+    if len(args) >= 2 and args[0] in ("pull", "run") and args[1] in (
+        "muse-glimmer-1.5-30b-nvfp4",
+        "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+    ):
+        from pathlib import Path
+        from ygaraty.models.muse_glimmer_runner import main as muse_main, pull_muse_glimmer_nvfp4
+
+        if args[0] == "pull":
+            pull_muse_glimmer_nvfp4(include_drafter="--no-drafter" not in args[2:])
+            return 0
+        default_dir = Path.home() / ".cache" / "ygaraty" / "models" / "Muse-Glimmer-1.5-30B-NVFP4"
+        if not (default_dir / "model.safetensors.index.json").is_file():
+            pull_muse_glimmer_nvfp4(default_dir, include_drafter=True)
+        return muse_main(["serve", "--model-dir", str(default_dir), *args[2:]])
     try:
         from ygaraty.backends.webgpu.cli import main as server
     except ModuleNotFoundError as error:

@@ -1,0 +1,838 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+// ============================================================================
+// Muse-Glimmer-1.5-30B-NVFP4 Vulkan GLSL Kernels (W4A16 NVFP4 + Hybrid GQA/NoPE)
+// ============================================================================
+// Uses uint32 storage buffers with byte/half extraction (matching inkling2_vulkan.comp)
+// so it runs on any Vulkan 1.1+ GPU (including AMD RDNA2/RDNA3 RADV) without
+// requiring optional 8-bit/16-bit storage extensions.
+
+const float MUSE_FP4_E2M1[16] = float[16](
+    0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
+   -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0
+);
+
+float muse_e4m3_to_f32(uint b) {
+    uint sign = (b & 0x80u) << 24u;
+    uint exp  = (b >> 3u) & 0x0Fu;
+    uint mant = b & 0x07u;
+    if (exp == 0u) {
+        if (mant == 0u) return uintBitsToFloat(sign);
+        float v = float(mant) * 0.001953125;
+        return ((b & 0x80u) != 0u) ? -v : v;
+    }
+    uint f32_bits = sign | ((exp + 120u) << 23u) | (mant << 20u);
+    return uintBitsToFloat(f32_bits);
+}
+
+float muse_bf16_to_f32(uint b) {
+    return uintBitsToFloat((b & 0xFFFFu) << 16u);
+}
+
+#define DEF_READERS(PFX, ARR) \
+uint PFX##_u8(uint o) { return (ARR[o >> 2u] >> ((o & 3u) * 8u)) & 0xFFu; } \
+uint PFX##_u16(uint o) { return (ARR[o >> 1u] >> ((o & 1u) * 16u)) & 0xFFFFu; }
+
+#if defined(SHADER_muse_matvec_nvfp4) || defined(SHADER_muse_mlp_gate_up_swiglu_nvfp4) || \
+    defined(SHADER_muse_gemm_nvfp4) || defined(SHADER_muse_mlp_gate_up_swiglu_gemm_nvfp4) || \
+    defined(SHADER_muse_qkvg_nvfp4)
+shared float s_red32[128];
+float sum32(float x, uint tid) {
+    if (gl_SubgroupSize >= 32u) {
+        return subgroupClusteredAdd(x, 32u);
+    }
+    s_red32[tid] = x;
+    barrier();
+    uint base = tid & ~31u;
+    uint lane = tid & 31u;
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (lane < s) s_red32[base + lane] += s_red32[base + lane + s];
+        barrier();
+    }
+    float res = s_red32[base];
+    barrier();
+    return res;
+}
+#endif
+
+#if defined(SHADER_muse_embed_nvfp4) || defined(SHADER_muse_rms_norm_bf16) || \
+    defined(SHADER_muse_rms_norm_add_bf16) || defined(SHADER_muse_qkv_prep) || \
+    defined(SHADER_muse_attn_gated)
+shared float s_wg_sums[32];
+float wg_sum(float x) {
+    float part = subgroupAdd(x);
+    if (subgroupElect()) {
+        s_wg_sums[gl_SubgroupID] = part;
+    }
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+        tot += s_wg_sums[i];
+    }
+    barrier();
+    return tot;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 1. NVFP4 Token Embedding Gather + Weightless RMSNorm (Muse-Glimmer)
+//    Grid: (T, 1, 1), Local: (128, 1, 1)
+// ---------------------------------------------------------------------------
+#ifdef SHADER_muse_embed_nvfp4
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer IdsBuf { uint ids[]; };
+layout(set = 0, binding = 1, std430) readonly buffer WBuf { uint W[]; };
+layout(set = 0, binding = 2, std430) readonly buffer SBuf { uint S[]; };
+layout(set = 0, binding = 3, std430) readonly buffer S2Buf { float S2[]; };
+layout(set = 0, binding = 4, std430) buffer OutBuf { float out_x[]; };
+layout(push_constant) uniform Push {
+    uint hidden;
+    uint seqLen;
+    float eps;
+    uint pad1;
+} p;
+DEF_READERS(ew, W)
+DEF_READERS(es, S)
+
+void main() {
+    uint tok_idx = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (tok_idx >= p.seqLen) return;
+    uint tok = ids[tok_idx];
+    uint half_h = p.hidden >> 1u;
+    uint n_blks = p.hidden >> 4u;
+    float s2 = S2[0];
+    uint base = tok_idx * p.hidden;
+    float sq = 0.0;
+    for (uint col = tid; col < p.hidden; col += 128u) {
+        uint packed = ew_u8(tok * half_h + (col >> 1u));
+        uint nib = ((col & 1u) != 0u) ? (packed >> 4u) : (packed & 0x0Fu);
+        uint sc_b = es_u8(tok * n_blks + (col >> 4u));
+        float val = MUSE_FP4_E2M1[nib] * muse_e4m3_to_f32(sc_b) * s2;
+        out_x[base + col] = val;
+        sq += val * val;
+    }
+    float inv = inversesqrt(wg_sum(sq) / float(p.hidden) + p.eps);
+    for (uint col = tid; col < p.hidden; col += 128u) {
+        out_x[base + col] *= inv;
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 2. BF16 RMSNorm
+//    Grid: (T, 1, 1), Local: (128, 1, 1)
+// ---------------------------------------------------------------------------
+#ifdef SHADER_muse_rms_norm_bf16
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer SrcBuf { float src[]; };
+layout(set = 0, binding = 1, std430) readonly buffer WBuf { uint w_bf16[]; };
+layout(set = 0, binding = 2, std430) buffer DstBuf { float dst[]; };
+layout(push_constant) uniform Push {
+    uint hidden;
+    uint seqLen;
+    float eps;
+    uint pad0;
+} p;
+DEF_READERS(nw, w_bf16)
+
+void main() {
+    uint tg = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (tg >= p.seqLen) return;
+    uint base = tg * p.hidden;
+    float sq = 0.0;
+    for (uint i = tid; i < p.hidden; i += 128u) {
+        float v = src[base + i];
+        sq += v * v;
+    }
+    float inv = inversesqrt(wg_sum(sq) / float(p.hidden) + p.eps);
+    for (uint i = tid; i < p.hidden; i += 128u) {
+        dst[base + i] = src[base + i] * inv * (1.0 + muse_bf16_to_f32(nw_u16(i)));
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 3. Fused Post-Branch BF16 RMSNorm + Residual Add
+//    Grid: (T, 1, 1), Local: (128, 1, 1)
+// ---------------------------------------------------------------------------
+#ifdef SHADER_muse_rms_norm_add_bf16
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer BranchBuf { float branch[]; };
+layout(set = 0, binding = 1, std430) readonly buffer WBuf { uint w_bf16[]; };
+layout(set = 0, binding = 2, std430) buffer ResBuf { float residual[]; };
+layout(push_constant) uniform Push {
+    uint hidden;
+    uint seqLen;
+    float eps;
+    uint pad0;
+} p;
+DEF_READERS(nw, w_bf16)
+
+void main() {
+    uint tg = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (tg >= p.seqLen) return;
+    uint base = tg * p.hidden;
+    float sq = 0.0;
+    for (uint i = tid; i < p.hidden; i += 128u) {
+        float v = branch[base + i];
+        sq += v * v;
+    }
+    float inv = inversesqrt(wg_sum(sq) / float(p.hidden) + p.eps);
+    for (uint i = tid; i < p.hidden; i += 128u) {
+        residual[base + i] += branch[base + i] * inv * (1.0 + muse_bf16_to_f32(nw_u16(i)));
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 4. Vectorized NVFP4 W4A16 Matrix-Vector / Batched Projection (uvec2 + vec4)
+//    4 rows per workgroup (1 32-lane group per row).
+//    Grid: (ceildiv(rows, 4), T, 1), Local: (128, 1, 1)
+// ---------------------------------------------------------------------------
+#ifdef SHADER_muse_matvec_nvfp4
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer WBuf { uvec2 W[]; };
+layout(set = 0, binding = 1, std430) readonly buffer SBuf { uint S[]; };
+layout(set = 0, binding = 2, std430) readonly buffer S2Buf { float S2[]; };
+layout(set = 0, binding = 3, std430) readonly buffer XBuf { vec4 X[]; };
+layout(set = 0, binding = 4, std430) buffer YBuf { float Y[]; };
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint seqLen;
+    uint dstStride;
+} p;
+DEF_READERS(ms, S)
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint row = gl_WorkGroupID.x * 4u + sg;
+    uint tok = gl_WorkGroupID.y;
+    if (row >= p.rows || tok >= p.seqLen) return;
+
+    uint n_blks = p.cols >> 4u;
+    uint w_row = row * n_blks;
+    uint s_byte_row = row * n_blks;
+    uint x_base = tok * (p.cols >> 2u);
+
+    float acc = 0.0;
+    for (uint blk = lane; blk < n_blks; blk += 32u) {
+        float sc = muse_e4m3_to_f32(ms_u8(s_byte_row + blk));
+        uvec2 w2 = W[w_row + blk];
+        uint x_idx = x_base + (blk << 2u);
+
+        vec4 v0 = vec4(MUSE_FP4_E2M1[w2.x & 0x0Fu], MUSE_FP4_E2M1[(w2.x >> 4u) & 0x0Fu],
+                       MUSE_FP4_E2M1[(w2.x >> 8u) & 0x0Fu], MUSE_FP4_E2M1[(w2.x >> 12u) & 0x0Fu]);
+        vec4 v1 = vec4(MUSE_FP4_E2M1[(w2.x >> 16u) & 0x0Fu], MUSE_FP4_E2M1[(w2.x >> 20u) & 0x0Fu],
+                       MUSE_FP4_E2M1[(w2.x >> 24u) & 0x0Fu], MUSE_FP4_E2M1[(w2.x >> 28u) & 0x0Fu]);
+        vec4 v2 = vec4(MUSE_FP4_E2M1[w2.y & 0x0Fu], MUSE_FP4_E2M1[(w2.y >> 4u) & 0x0Fu],
+                       MUSE_FP4_E2M1[(w2.y >> 8u) & 0x0Fu], MUSE_FP4_E2M1[(w2.y >> 12u) & 0x0Fu]);
+        vec4 v3 = vec4(MUSE_FP4_E2M1[(w2.y >> 16u) & 0x0Fu], MUSE_FP4_E2M1[(w2.y >> 20u) & 0x0Fu],
+                       MUSE_FP4_E2M1[(w2.y >> 24u) & 0x0Fu], MUSE_FP4_E2M1[(w2.y >> 28u) & 0x0Fu]);
+
+        float blk_sum = dot(v0, X[x_idx]) + dot(v1, X[x_idx + 1u])
+                      + dot(v2, X[x_idx + 2u]) + dot(v3, X[x_idx + 3u]);
+        acc = fma(blk_sum, sc, acc);
+    }
+
+    float total = sum32(acc, tid) * S2[0];
+    if (lane == 0u) {
+        Y[tok * p.dstStride + row] = total;
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 4b. Fused NVFP4 MLP Gate + Up + SwiGLU (uvec2 + vec4)
+//     Grid: (ceildiv(rows, 4), T, 1), Local: (128, 1, 1)
+// ---------------------------------------------------------------------------
+#ifdef SHADER_muse_mlp_gate_up_swiglu_nvfp4
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer WgBuf { uvec2 Wg[]; };
+layout(set = 0, binding = 1, std430) readonly buffer SgBuf { uint Sg[]; };
+layout(set = 0, binding = 2, std430) readonly buffer S2gBuf { float S2g[]; };
+layout(set = 0, binding = 3, std430) readonly buffer WuBuf { uvec2 Wu[]; };
+layout(set = 0, binding = 4, std430) readonly buffer SuBuf { uint Su[]; };
+layout(set = 0, binding = 5, std430) readonly buffer S2uBuf { float S2u[]; };
+layout(set = 0, binding = 6, std430) readonly buffer XBuf { vec4 X[]; };
+layout(set = 0, binding = 7, std430) buffer YBuf { float Y[]; };
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint seqLen;
+    uint dstStride;
+} p;
+DEF_READERS(sg_r, Sg)
+DEF_READERS(su_r, Su)
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint row = gl_WorkGroupID.x * 4u + sg;
+    uint tok = gl_WorkGroupID.y;
+    if (row >= p.rows || tok >= p.seqLen) return;
+
+    uint n_blks = p.cols >> 4u;
+    uint w_row = row * n_blks;
+    uint s_byte_row = row * n_blks;
+    uint x_base = tok * (p.cols >> 2u);
+
+    float acc_g = 0.0;
+    float acc_u = 0.0;
+    for (uint blk = lane; blk < n_blks; blk += 32u) {
+        uint x_idx = x_base + (blk << 2u);
+        vec4 x0 = X[x_idx];
+        vec4 x1 = X[x_idx + 1u];
+        vec4 x2 = X[x_idx + 2u];
+        vec4 x3 = X[x_idx + 3u];
+
+        uvec2 g2 = Wg[w_row + blk];
+        float g_sum =
+            dot(vec4(MUSE_FP4_E2M1[g2.x & 0x0Fu], MUSE_FP4_E2M1[(g2.x >> 4u) & 0x0Fu],
+                     MUSE_FP4_E2M1[(g2.x >> 8u) & 0x0Fu], MUSE_FP4_E2M1[(g2.x >> 12u) & 0x0Fu]), x0) +
+            dot(vec4(MUSE_FP4_E2M1[(g2.x >> 16u) & 0x0Fu], MUSE_FP4_E2M1[(g2.x >> 20u) & 0x0Fu],
+                     MUSE_FP4_E2M1[(g2.x >> 24u) & 0x0Fu], MUSE_FP4_E2M1[(g2.x >> 28u) & 0x0Fu]), x1) +
+            dot(vec4(MUSE_FP4_E2M1[g2.y & 0x0Fu], MUSE_FP4_E2M1[(g2.y >> 4u) & 0x0Fu],
+                     MUSE_FP4_E2M1[(g2.y >> 8u) & 0x0Fu], MUSE_FP4_E2M1[(g2.y >> 12u) & 0x0Fu]), x2) +
+            dot(vec4(MUSE_FP4_E2M1[(g2.y >> 16u) & 0x0Fu], MUSE_FP4_E2M1[(g2.y >> 20u) & 0x0Fu],
+                     MUSE_FP4_E2M1[(g2.y >> 24u) & 0x0Fu], MUSE_FP4_E2M1[(g2.y >> 28u) & 0x0Fu]), x3);
+        acc_g = fma(g_sum, muse_e4m3_to_f32(sg_r_u8(s_byte_row + blk)), acc_g);
+
+        uvec2 u2 = Wu[w_row + blk];
+        float u_sum =
+            dot(vec4(MUSE_FP4_E2M1[u2.x & 0x0Fu], MUSE_FP4_E2M1[(u2.x >> 4u) & 0x0Fu],
+                     MUSE_FP4_E2M1[(u2.x >> 8u) & 0x0Fu], MUSE_FP4_E2M1[(u2.x >> 12u) & 0x0Fu]), x0) +
+            dot(vec4(MUSE_FP4_E2M1[(u2.x >> 16u) & 0x0Fu], MUSE_FP4_E2M1[(u2.x >> 20u) & 0x0Fu],
+                     MUSE_FP4_E2M1[(u2.x >> 24u) & 0x0Fu], MUSE_FP4_E2M1[(u2.x >> 28u) & 0x0Fu]), x1) +
+            dot(vec4(MUSE_FP4_E2M1[u2.y & 0x0Fu], MUSE_FP4_E2M1[(u2.y >> 4u) & 0x0Fu],
+                     MUSE_FP4_E2M1[(u2.y >> 8u) & 0x0Fu], MUSE_FP4_E2M1[(u2.y >> 12u) & 0x0Fu]), x2) +
+            dot(vec4(MUSE_FP4_E2M1[(u2.y >> 16u) & 0x0Fu], MUSE_FP4_E2M1[(u2.y >> 20u) & 0x0Fu],
+                     MUSE_FP4_E2M1[(u2.y >> 24u) & 0x0Fu], MUSE_FP4_E2M1[(u2.y >> 28u) & 0x0Fu]), x3);
+        acc_u = fma(u_sum, muse_e4m3_to_f32(su_r_u8(s_byte_row + blk)), acc_u);
+    }
+
+    float g = sum32(acc_g, tid) * S2g[0];
+    float u = sum32(acc_u, tid) * S2u[0];
+    if (lane == 0u) {
+        Y[tok * p.dstStride + row] = (g / (1.0 + exp(-g))) * u;
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 4c. 8-Token Register-Tiled NVFP4 Prefill GEMM (Vulkan)
+// ---------------------------------------------------------------------------
+#ifdef SHADER_muse_gemm_nvfp4
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer WBuf { uvec2 W[]; };
+layout(set = 0, binding = 1, std430) readonly buffer SBuf { uint S[]; };
+layout(set = 0, binding = 2, std430) readonly buffer S2Buf { float S2[]; };
+layout(set = 0, binding = 3, std430) readonly buffer XBuf { vec4 X[]; };
+layout(set = 0, binding = 4, std430) buffer YBuf { float Y[]; };
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint seqLen;
+    uint dstStride;
+} p;
+DEF_READERS(ms, S)
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint row = gl_WorkGroupID.x * 4u + sg;
+    uint t_base = gl_WorkGroupID.y * 8u;
+    if (row >= p.rows || t_base >= p.seqLen) return;
+
+    uint n_toks = min(8u, p.seqLen - t_base);
+    uint n_blks = p.cols >> 4u;
+    uint x_stride = p.cols >> 2u;
+    uint w_row = row * n_blks;
+    uint s_row = row * n_blks;
+
+    float acc[8];
+    for (uint t = 0u; t < 8u; ++t) acc[t] = 0.0;
+    for (uint blk = lane; blk < n_blks; blk += 32u) {
+        float sc = muse_e4m3_to_f32(ms_u8(s_row + blk));
+        uvec2 w2 = W[w_row + blk];
+        vec4 v0 = vec4(MUSE_FP4_E2M1[w2.x & 0x0Fu], MUSE_FP4_E2M1[(w2.x >> 4u) & 0x0Fu],
+                       MUSE_FP4_E2M1[(w2.x >> 8u) & 0x0Fu], MUSE_FP4_E2M1[(w2.x >> 12u) & 0x0Fu]) * sc;
+        vec4 v1 = vec4(MUSE_FP4_E2M1[(w2.x >> 16u) & 0x0Fu], MUSE_FP4_E2M1[(w2.x >> 20u) & 0x0Fu],
+                       MUSE_FP4_E2M1[(w2.x >> 24u) & 0x0Fu], MUSE_FP4_E2M1[(w2.x >> 28u) & 0x0Fu]) * sc;
+        vec4 v2 = vec4(MUSE_FP4_E2M1[w2.y & 0x0Fu], MUSE_FP4_E2M1[(w2.y >> 4u) & 0x0Fu],
+                       MUSE_FP4_E2M1[(w2.y >> 8u) & 0x0Fu], MUSE_FP4_E2M1[(w2.y >> 12u) & 0x0Fu]) * sc;
+        vec4 v3 = vec4(MUSE_FP4_E2M1[(w2.y >> 16u) & 0x0Fu], MUSE_FP4_E2M1[(w2.y >> 20u) & 0x0Fu],
+                       MUSE_FP4_E2M1[(w2.y >> 24u) & 0x0Fu], MUSE_FP4_E2M1[(w2.y >> 28u) & 0x0Fu]) * sc;
+        uint b_off = blk << 2u;
+        for (uint t = 0u; t < n_toks; ++t) {
+            uint x_idx = (t_base + t) * x_stride + b_off;
+            acc[t] += dot(v0, X[x_idx]) + dot(v1, X[x_idx + 1u])
+                    + dot(v2, X[x_idx + 2u]) + dot(v3, X[x_idx + 3u]);
+        }
+    }
+
+    float s2 = S2[0];
+    for (uint t = 0u; t < n_toks; ++t) {
+        float tot = sum32(acc[t], tid) * s2;
+        if (lane == 0u) {
+            Y[(t_base + t) * p.dstStride + row] = tot;
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 4d. 8-Token Register-Tiled Fused MLP Gate + Up + SwiGLU Prefill GEMM (Vulkan)
+// ---------------------------------------------------------------------------
+#ifdef SHADER_muse_mlp_gate_up_swiglu_gemm_nvfp4
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer WgBuf { uvec2 Wg[]; };
+layout(set = 0, binding = 1, std430) readonly buffer SgBuf { uint Sg[]; };
+layout(set = 0, binding = 2, std430) readonly buffer S2gBuf { float S2g[]; };
+layout(set = 0, binding = 3, std430) readonly buffer WuBuf { uvec2 Wu[]; };
+layout(set = 0, binding = 4, std430) readonly buffer SuBuf { uint Su[]; };
+layout(set = 0, binding = 5, std430) readonly buffer S2uBuf { float S2u[]; };
+layout(set = 0, binding = 6, std430) readonly buffer XBuf { vec4 X[]; };
+layout(set = 0, binding = 7, std430) buffer YBuf { float Y[]; };
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint seqLen;
+    uint dstStride;
+} p;
+DEF_READERS(sg_r, Sg)
+DEF_READERS(su_r, Su)
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint row = gl_WorkGroupID.x * 4u + sg;
+    uint t_base = gl_WorkGroupID.y * 8u;
+    if (row >= p.rows || t_base >= p.seqLen) return;
+
+    uint n_toks = min(8u, p.seqLen - t_base);
+    uint n_blks = p.cols >> 4u;
+    uint x_stride = p.cols >> 2u;
+    uint w_row = row * n_blks;
+    uint s_row = row * n_blks;
+
+    float acc_g[8];
+    float acc_u[8];
+    for (uint t = 0u; t < 8u; ++t) { acc_g[t] = 0.0; acc_u[t] = 0.0; }
+    for (uint blk = lane; blk < n_blks; blk += 32u) {
+        float scg = muse_e4m3_to_f32(sg_r_u8(s_row + blk));
+        uvec2 g2 = Wg[w_row + blk];
+        vec4 gv0 = vec4(MUSE_FP4_E2M1[g2.x & 0x0Fu], MUSE_FP4_E2M1[(g2.x >> 4u) & 0x0Fu],
+                        MUSE_FP4_E2M1[(g2.x >> 8u) & 0x0Fu], MUSE_FP4_E2M1[(g2.x >> 12u) & 0x0Fu]) * scg;
+        vec4 gv1 = vec4(MUSE_FP4_E2M1[(g2.x >> 16u) & 0x0Fu], MUSE_FP4_E2M1[(g2.x >> 20u) & 0x0Fu],
+                        MUSE_FP4_E2M1[(g2.x >> 24u) & 0x0Fu], MUSE_FP4_E2M1[(g2.x >> 28u) & 0x0Fu]) * scg;
+        vec4 gv2 = vec4(MUSE_FP4_E2M1[g2.y & 0x0Fu], MUSE_FP4_E2M1[(g2.y >> 4u) & 0x0Fu],
+                        MUSE_FP4_E2M1[(g2.y >> 8u) & 0x0Fu], MUSE_FP4_E2M1[(g2.y >> 12u) & 0x0Fu]) * scg;
+        vec4 gv3 = vec4(MUSE_FP4_E2M1[(g2.y >> 16u) & 0x0Fu], MUSE_FP4_E2M1[(g2.y >> 20u) & 0x0Fu],
+                        MUSE_FP4_E2M1[(g2.y >> 24u) & 0x0Fu], MUSE_FP4_E2M1[(g2.y >> 28u) & 0x0Fu]) * scg;
+
+        float scu = muse_e4m3_to_f32(su_r_u8(s_row + blk));
+        uvec2 u2 = Wu[w_row + blk];
+        vec4 uv0 = vec4(MUSE_FP4_E2M1[u2.x & 0x0Fu], MUSE_FP4_E2M1[(u2.x >> 4u) & 0x0Fu],
+                        MUSE_FP4_E2M1[(u2.x >> 8u) & 0x0Fu], MUSE_FP4_E2M1[(u2.x >> 12u) & 0x0Fu]) * scu;
+        vec4 uv1 = vec4(MUSE_FP4_E2M1[(u2.x >> 16u) & 0x0Fu], MUSE_FP4_E2M1[(u2.x >> 20u) & 0x0Fu],
+                        MUSE_FP4_E2M1[(u2.x >> 24u) & 0x0Fu], MUSE_FP4_E2M1[(u2.x >> 28u) & 0x0Fu]) * scu;
+        vec4 uv2 = vec4(MUSE_FP4_E2M1[u2.y & 0x0Fu], MUSE_FP4_E2M1[(u2.y >> 4u) & 0x0Fu],
+                        MUSE_FP4_E2M1[(u2.y >> 8u) & 0x0Fu], MUSE_FP4_E2M1[(u2.y >> 12u) & 0x0Fu]) * scu;
+        vec4 uv3 = vec4(MUSE_FP4_E2M1[(u2.y >> 16u) & 0x0Fu], MUSE_FP4_E2M1[(u2.y >> 20u) & 0x0Fu],
+                        MUSE_FP4_E2M1[(u2.y >> 24u) & 0x0Fu], MUSE_FP4_E2M1[(u2.y >> 28u) & 0x0Fu]) * scu;
+
+        uint b_off = blk << 2u;
+        for (uint t = 0u; t < n_toks; ++t) {
+            uint x_idx = (t_base + t) * x_stride + b_off;
+            vec4 x0 = X[x_idx], x1 = X[x_idx + 1u], x2 = X[x_idx + 2u], x3 = X[x_idx + 3u];
+            acc_g[t] += dot(gv0, x0) + dot(gv1, x1) + dot(gv2, x2) + dot(gv3, x3);
+            acc_u[t] += dot(uv0, x0) + dot(uv1, x1) + dot(uv2, x2) + dot(uv3, x3);
+        }
+    }
+
+    float s2g = S2g[0], s2u = S2u[0];
+    for (uint t = 0u; t < n_toks; ++t) {
+        float g = sum32(acc_g[t], tid) * s2g;
+        float u = sum32(acc_u[t], tid) * s2u;
+        if (lane == 0u) {
+            Y[(t_base + t) * p.dstStride + row] = (g / (1.0 + exp(-g))) * u;
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 4e. Fused Q + K + V + Gate NVFP4 Projection (Vulkan, 8-token tiled)
+// ---------------------------------------------------------------------------
+#ifdef SHADER_muse_qkvg_nvfp4
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer WqBuf { uvec2 Wq[]; };
+layout(set = 0, binding = 1, std430) readonly buffer SqBuf { uint Sq[]; };
+layout(set = 0, binding = 2, std430) readonly buffer S2qBuf { float S2q[]; };
+layout(set = 0, binding = 3, std430) readonly buffer WkBuf { uvec2 Wk[]; };
+layout(set = 0, binding = 4, std430) readonly buffer SkBuf { uint Sk[]; };
+layout(set = 0, binding = 5, std430) readonly buffer S2kBuf { float S2k[]; };
+layout(set = 0, binding = 6, std430) readonly buffer WvBuf { uvec2 Wv[]; };
+layout(set = 0, binding = 7, std430) readonly buffer SvBuf { uint Sv[]; };
+layout(set = 0, binding = 8, std430) readonly buffer S2vBuf { float S2v[]; };
+layout(set = 0, binding = 9, std430) readonly buffer WgBuf { uvec2 Wg[]; };
+layout(set = 0, binding = 10, std430) readonly buffer SgBuf { uint Sg[]; };
+layout(set = 0, binding = 11, std430) readonly buffer S2gBuf { float S2g[]; };
+layout(set = 0, binding = 12, std430) readonly buffer XBuf { vec4 X[]; };
+layout(set = 0, binding = 13, std430) buffer QOutBuf { float Q_out[]; };
+layout(set = 0, binding = 14, std430) buffer KOutBuf { float K_out[]; };
+layout(set = 0, binding = 15, std430) buffer VOutBuf { float V_out[]; };
+layout(set = 0, binding = 16, std430) buffer GOutBuf { float G_out[]; };
+layout(push_constant) uniform Push {
+    uint qDim;
+    uint kvDim;
+    uint cols;
+    uint seqLen;
+} p;
+DEF_READERS(sq_r, Sq)
+DEF_READERS(sk_r, Sk)
+DEF_READERS(sv_r, Sv)
+DEF_READERS(sg_r, Sg)
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint g_row = gl_WorkGroupID.x * 4u + sg;
+    uint t_base = gl_WorkGroupID.y * 8u;
+    uint total_rows = 2u * p.qDim + 2u * p.kvDim;
+    if (g_row >= total_rows || t_base >= p.seqLen) return;
+
+    uint which = 0u;
+    uint row = g_row;
+    if (g_row < p.qDim) {
+        which = 0u; row = g_row;
+    } else if (g_row < p.qDim + p.kvDim) {
+        which = 1u; row = g_row - p.qDim;
+    } else if (g_row < p.qDim + 2u * p.kvDim) {
+        which = 2u; row = g_row - p.qDim - p.kvDim;
+    } else {
+        which = 3u; row = g_row - p.qDim - 2u * p.kvDim;
+    }
+
+    uint n_toks = min(8u, p.seqLen - t_base);
+    uint n_blks = p.cols >> 4u;
+    uint x_stride = p.cols >> 2u;
+    uint w_row = row * n_blks;
+    uint s_row = row * n_blks;
+
+    float acc[8];
+    for (uint t = 0u; t < 8u; ++t) acc[t] = 0.0;
+    for (uint blk = lane; blk < n_blks; blk += 32u) {
+        uvec2 w2;
+        uint sb;
+        if (which == 0u) { w2 = Wq[w_row + blk]; sb = sq_r_u8(s_row + blk); }
+        else if (which == 1u) { w2 = Wk[w_row + blk]; sb = sk_r_u8(s_row + blk); }
+        else if (which == 2u) { w2 = Wv[w_row + blk]; sb = sv_r_u8(s_row + blk); }
+        else { w2 = Wg[w_row + blk]; sb = sg_r_u8(s_row + blk); }
+        float sc = muse_e4m3_to_f32(sb);
+        vec4 v0 = vec4(MUSE_FP4_E2M1[w2.x & 0x0Fu], MUSE_FP4_E2M1[(w2.x >> 4u) & 0x0Fu],
+                       MUSE_FP4_E2M1[(w2.x >> 8u) & 0x0Fu], MUSE_FP4_E2M1[(w2.x >> 12u) & 0x0Fu]) * sc;
+        vec4 v1 = vec4(MUSE_FP4_E2M1[(w2.x >> 16u) & 0x0Fu], MUSE_FP4_E2M1[(w2.x >> 20u) & 0x0Fu],
+                       MUSE_FP4_E2M1[(w2.x >> 24u) & 0x0Fu], MUSE_FP4_E2M1[(w2.x >> 28u) & 0x0Fu]) * sc;
+        vec4 v2 = vec4(MUSE_FP4_E2M1[w2.y & 0x0Fu], MUSE_FP4_E2M1[(w2.y >> 4u) & 0x0Fu],
+                       MUSE_FP4_E2M1[(w2.y >> 8u) & 0x0Fu], MUSE_FP4_E2M1[(w2.y >> 12u) & 0x0Fu]) * sc;
+        vec4 v3 = vec4(MUSE_FP4_E2M1[(w2.y >> 16u) & 0x0Fu], MUSE_FP4_E2M1[(w2.y >> 20u) & 0x0Fu],
+                       MUSE_FP4_E2M1[(w2.y >> 24u) & 0x0Fu], MUSE_FP4_E2M1[(w2.y >> 28u) & 0x0Fu]) * sc;
+        uint b_off = blk << 2u;
+        for (uint t = 0u; t < n_toks; ++t) {
+            uint x_idx = (t_base + t) * x_stride + b_off;
+            acc[t] += dot(v0, X[x_idx]) + dot(v1, X[x_idx + 1u])
+                    + dot(v2, X[x_idx + 2u]) + dot(v3, X[x_idx + 3u]);
+        }
+    }
+
+    float s2 = (which == 0u) ? S2q[0] : ((which == 1u) ? S2k[0] : ((which == 2u) ? S2v[0] : S2g[0]));
+    for (uint t = 0u; t < n_toks; ++t) {
+        float tot = sum32(acc[t], tid) * s2;
+        if (lane == 0u) {
+            if (which == 0u) Q_out[(t_base + t) * p.qDim + row] = tot;
+            else if (which == 1u) K_out[(t_base + t) * p.kvDim + row] = tot;
+            else if (which == 2u) V_out[(t_base + t) * p.kvDim + row] = tot;
+            else G_out[(t_base + t) * p.qDim + row] = tot;
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 5. QK Prep: Weightless FP32 QK-RMSNorm + qk_scale + Optional NEOX RoPE
+//    + Store K/V into FP16 KV Cache (packed 2 halfs per uint32).
+//    Grid: (heads + kv_heads, T, 1), Local: (128, 1, 1)
+// ---------------------------------------------------------------------------
+#ifdef SHADER_muse_qkv_prep
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) buffer QBuf { float Q_buf[]; };
+layout(set = 0, binding = 1, std430) buffer KBuf { float K_buf[]; };
+layout(set = 0, binding = 2, std430) readonly buffer VBuf { float V_buf[]; };
+layout(set = 0, binding = 3, std430) buffer KCacheBuf { uint K_cache[]; };
+layout(set = 0, binding = 4, std430) buffer VCacheBuf { uint V_cache[]; };
+layout(push_constant) uniform Push {
+    uint heads;
+    uint kvHeads;
+    uint headDim;
+    uint posBase;
+    uint seqLen;
+    uint window;
+    uint cacheSlots;
+    uint useRope;
+    float eps;
+    float qkScale;
+    float ropeBase;
+    uint pad0;
+} p;
+
+void main() {
+    uint h_idx = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (tok >= p.seqLen || h_idx >= p.heads + p.kvHeads) return;
+
+    uint hd = p.headDim;
+    uint half_hd = hd >> 1u;
+    uint pos = p.posBase + tok;
+
+    if (h_idx < p.heads) {
+        uint base = (tok * p.heads + h_idx) * hd;
+        float sq = 0.0;
+        for (uint i = tid; i < hd; i += 128u) {
+            float v = Q_buf[base + i];
+            sq += v * v;
+        }
+        float inv = inversesqrt(wg_sum(sq) / float(hd) + p.eps);
+        if (p.useRope != 0u) {
+            for (uint i = tid; i < half_hd; i += 128u) {
+                float x0 = Q_buf[base + i] * inv;
+                float x1 = Q_buf[base + i + half_hd] * inv;
+                float freq = pow(p.ropeBase, -float(2u * i) / float(hd));
+                float ang = float(pos) * freq;
+                float c = cos(ang);
+                float s = sin(ang);
+                Q_buf[base + i]           = (x0 * c - x1 * s) * p.qkScale;
+                Q_buf[base + i + half_hd] = (x0 * s + x1 * c) * p.qkScale;
+            }
+        } else {
+            for (uint i = tid; i < hd; i += 128u) {
+                Q_buf[base + i] = Q_buf[base + i] * inv * p.qkScale;
+            }
+        }
+    } else {
+        uint kvh = h_idx - p.heads;
+        uint base = (tok * p.kvHeads + kvh) * hd;
+        float sq = 0.0;
+        for (uint i = tid; i < hd; i += 128u) {
+            float val = K_buf[base + i];
+            sq += val * val;
+        }
+        float inv = inversesqrt(wg_sum(sq) / float(hd) + p.eps);
+
+        // Compute normalized (+ optional RoPE) K in-place first, then pack pairs to FP16
+        if (p.useRope != 0u) {
+            for (uint i = tid; i < half_hd; i += 128u) {
+                float x0 = K_buf[base + i] * inv;
+                float x1 = K_buf[base + i + half_hd] * inv;
+                float freq = pow(p.ropeBase, -float(2u * i) / float(hd));
+                float ang = float(pos) * freq;
+                float c = cos(ang);
+                float s = sin(ang);
+                K_buf[base + i]           = x0 * c - x1 * s;
+                K_buf[base + i + half_hd] = x0 * s + x1 * c;
+            }
+        } else {
+            for (uint i = tid; i < hd; i += 128u) {
+                K_buf[base + i] = K_buf[base + i] * inv;
+            }
+        }
+        barrier();
+
+        uint slot = (p.window > 0u) ? (pos % p.cacheSlots) : pos;
+        uint cache_u32_base = (kvh * p.cacheSlots + slot) * (hd >> 1u);
+        for (uint i = tid; i < half_hd; i += 128u) {
+            K_cache[cache_u32_base + i] = packHalf2x16(vec2(K_buf[base + 2u * i], K_buf[base + 2u * i + 1u]));
+            V_cache[cache_u32_base + i] = packHalf2x16(vec2(V_buf[base + 2u * i], V_buf[base + 2u * i + 1u]));
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 6. Causal GQA Attention + Fused Sigmoid Gate
+//    Grid: (heads, T, 1), Local: (128, 1, 1)
+// ---------------------------------------------------------------------------
+#ifdef SHADER_muse_attn_gated
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer QBuf { float Q[]; };
+layout(set = 0, binding = 1, std430) readonly buffer GateBuf { float Gate[]; };
+layout(set = 0, binding = 2, std430) readonly buffer KCacheBuf { uint K_cache[]; };
+layout(set = 0, binding = 3, std430) readonly buffer VCacheBuf { uint V_cache[]; };
+layout(set = 0, binding = 4, std430) buffer OutBuf { float Out[]; };
+layout(push_constant) uniform Push {
+    uint heads;
+    uint kvHeads;
+    uint headDim;
+    uint posBase;
+    uint seqLen;
+    uint window;
+    uint cacheSlots;
+    uint pad0;
+} p;
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (head >= p.heads || tok >= p.seqLen) return;
+
+    uint hd = p.headDim;
+    uint kvh = head / (p.heads / p.kvHeads);
+    uint cur_pos = p.posBase + tok;
+    uint start_pos = (p.window > 0u && cur_pos + 1u > p.window) ? (cur_pos + 1u - p.window) : 0u;
+    uint end_pos = cur_pos + 1u;
+
+    uint q_base = (tok * p.heads + head) * hd;
+    uint kc_head_base = kvh * p.cacheSlots * (hd >> 1u);
+
+    float q_val = (tid < hd) ? Q[q_base + tid] : 0.0;
+    float m = -3.402823466e+38;
+    float l = 0.0;
+    float acc = 0.0;
+
+    for (uint pos = start_pos; pos < end_pos; ++pos) {
+        uint slot = (p.window > 0u) ? (pos % p.cacheSlots) : pos;
+        uint slot_base = kc_head_base + slot * (hd >> 1u);
+
+        float k_val = 0.0;
+        float v_val = 0.0;
+        if (tid < hd) {
+            vec2 kp = unpackHalf2x16(K_cache[slot_base + (tid >> 1u)]);
+            vec2 vp = unpackHalf2x16(V_cache[slot_base + (tid >> 1u)]);
+            k_val = ((tid & 1u) != 0u) ? kp.y : kp.x;
+            v_val = ((tid & 1u) != 0u) ? vp.y : vp.x;
+        }
+        float score = wg_sum(q_val * k_val);
+        float m_new = max(m, score);
+        float alpha = exp(m - m_new);
+        float beta = exp(score - m_new);
+        l = l * alpha + beta;
+        acc = acc * alpha + beta * v_val;
+        m = m_new;
+    }
+
+    if (tid < hd) {
+        float attn_out = (l > 0.0) ? (acc / l) : 0.0;
+        float gate_val = 1.0 / (1.0 + exp(-Gate[q_base + tid]));
+        Out[q_base + tid] = attn_out * gate_val;
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 7. SwiGLU: out[i] = silu(gate[i]) * up[i]
+// ---------------------------------------------------------------------------
+#ifdef SHADER_muse_swiglu
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer GateBuf { float gate[]; };
+layout(set = 0, binding = 1, std430) readonly buffer UpBuf { float up[]; };
+layout(set = 0, binding = 2, std430) buffer OutBuf { float out_buf[]; };
+layout(push_constant) uniform Push {
+    uint count;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} p;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= p.count) return;
+    float g = gate[gid];
+    out_buf[gid] = (g / (1.0 + exp(-g))) * up[gid];
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 8. Final Logit Scaling + Softcapping
+// ---------------------------------------------------------------------------
+#ifdef SHADER_muse_logit_scale_softcap
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) buffer LogitsBuf { float logits[]; };
+layout(push_constant) uniform Push {
+    uint vocab;
+    float outputMultiplier;
+    float softcap;
+    uint pad0;
+} p;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= p.vocab) return;
+    float v = logits[gid] * p.outputMultiplier;
+    if (p.softcap > 0.0) {
+        v = p.softcap * tanh(v / p.softcap);
+    }
+    logits[gid] = v;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 9. On-GPU Greedy Argmax (Vulkan, 256 threads in 1 workgroup)
+// ---------------------------------------------------------------------------
+#ifdef SHADER_muse_argmax
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer LogitsBuf { float logits[]; };
+layout(set = 0, binding = 1, std430) buffer TokenOutBuf { uint token_out[]; };
+layout(push_constant) uniform Push {
+    uint vocab;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} p;
+shared float sh_val[256];
+shared uint sh_idx[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float best_v = -3.402823466e+38;
+    uint best_i = 0u;
+    for (uint i = tid; i < p.vocab; i += 256u) {
+        float v = logits[i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    sh_val[tid] = best_v;
+    sh_idx[tid] = best_i;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float ov = sh_val[tid + s];
+            uint oi = sh_idx[tid + s];
+            if (ov > sh_val[tid] || (ov == sh_val[tid] && oi < sh_idx[tid])) {
+                sh_val[tid] = ov;
+                sh_idx[tid] = oi;
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        token_out[0] = sh_idx[0];
+    }
+}
+#endif

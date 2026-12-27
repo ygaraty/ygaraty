@@ -143,6 +143,9 @@ def load_packed_metal_lib() -> ctypes.CDLL:
             ctypes.POINTER(ctypes.c_uint32),
         ]
         lib.yg_execute_profiled.restype = ctypes.c_int
+        if hasattr(lib, "metal_flush_archive"):
+            lib.metal_flush_archive.argtypes = [ctypes.c_void_p]
+            lib.metal_flush_archive.restype = None
         _CACHED_LIB = lib
         return lib
 
