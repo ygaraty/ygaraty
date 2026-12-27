@@ -184,3 +184,19 @@ download_bytes = 17401429896
 state_16k_kib = 292864
 repo = "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
 quant = "NVFP4"
+
+[models."pascal-mini-base"]
+family = "aspas_rlm_v11"
+layers = 12
+splits = [0, 12]
+memory_gb = 3
+modalities = ["text"]
+evidence = "ygaraty/models/pascal_runner.py"
+validation = "Native Metal FP16/FP32 Recurrent MoE (single safetensors; GPU-vs-CPU parity verified)"
+
+[models."pascal-mini-base".hf]
+metadata_repo = "aspaslabs/pascal-mini-base"
+download_bytes = 4393257624
+state_16k_kib = 98304
+repo = "aspaslabs/pascal-mini-base"
+quant = "FP16"

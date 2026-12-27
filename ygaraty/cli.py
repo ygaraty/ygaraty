@@ -125,6 +125,15 @@ def main(argv=None):
 
         pull_muse_glimmer_nvfp4(include_drafter="--no-drafter" not in args[2:])
         return 0
+    if len(args) >= 2 and args[0] == "pull" and args[1] in (
+        "pascal-mini",
+        "pascal-mini-base",
+        "aspaslabs/pascal-mini-base",
+    ):
+        from ygaraty.models.pascal_runner import pull_pascal_mini_base
+
+        pull_pascal_mini_base()
+        return 0
     try:
         from ygaraty.backends.webgpu.cli import main as server
     except ModuleNotFoundError as error:
