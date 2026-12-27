@@ -543,6 +543,141 @@ class TestMuseGlimmerNVFP4(unittest.TestCase):
         finally:
             lib.yg_close(gpu)
 
+    def test_official_chat_ui_and_streaming_endpoints(self) -> None:
+        """Verify MuseSession + muse_http_handler serve Ygaraty's official /chat UI and SSE streaming."""
+        import http.client
+        import struct
+        import threading
+        from http.server import ThreadingHTTPServer
+        from types import SimpleNamespace
+        from ygaraty.backends.native.muse_launch import MuseSession, muse_http_handler
+
+        class FakeTokenizer:
+            def token_to_id(self, s: str) -> int | None:
+                return 200001 if s == "<|eot|>" else None
+
+            def encode(self, text: str, add_special_tokens: bool = False) -> Any:
+                return SimpleNamespace(ids=[1, 2, 3])
+
+            def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+                words = {10: "Hello", 11: " Muse", 12: "!"}
+                return "".join(words.get(i, "") for i in ids)
+
+        class FakeEngine:
+            adapter = "Apple M5"
+            backend = "metal"
+            first = 0
+            last = 52
+            loaded_bytes = 15_670_000_000
+
+            def __init__(self) -> None:
+                self._seq = iter([10, 11, 12, 200001])
+
+            def reset(self) -> None:
+                self._seq = iter([10, 11, 12, 200001])
+
+            def step(self, pos: int, payload: bytes, *, seq_len: int = 1, include_head: bool = True, **_kw: Any):
+                if not include_head:
+                    return b"", 0.1
+                return struct.pack("<I", next(self._seq)), 0.1
+
+            def close(self) -> None:
+                pass
+
+        session = MuseSession(
+            FakeEngine(),
+            FakeTokenizer(),
+            api_key="test-secret",
+            no_auth=False,
+            context=8192,
+            use_tensor_gemm=True,
+        )
+        server = ThreadingHTTPServer(("127.0.0.1", 0), muse_http_handler(session))
+        port = server.server_address[1]
+        th = threading.Thread(target=server.serve_forever, daemon=True)
+        th.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            # 1. Official chat HTML + JS assets load without auth
+            conn.request("GET", "/chat")
+            r = conn.getresponse()
+            body = r.read().decode("utf-8")
+            self.assertEqual(r.status, 200)
+            self.assertIn("public_chat.mjs", body)
+
+            conn.request("GET", "/public_chat.mjs")
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            r.read()
+
+            # 2. Auth is enforced on /v1/models when no_auth=False
+            conn.request("GET", "/v1/models")
+            r = conn.getresponse()
+            self.assertEqual(r.status, 401)
+            r.read()
+
+            hdrs = {"Authorization": "Bearer test-secret"}
+            conn.request("GET", "/v1/models", headers=hdrs)
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            models = json.loads(r.read())
+            self.assertEqual(models["data"][0]["id"], "muse-glimmer-1.5-30b-nvfp4")
+
+            conn.request("GET", "/v1/status", headers=hdrs)
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            st = json.loads(r.read())
+            self.assertEqual(st["context_tokens"], 8192)
+            self.assertEqual(st["workers"][0]["adapter"], "Apple M5")
+
+            # 3. Streaming SSE chat completions
+            payload = json.dumps({
+                "model": "muse-glimmer-1.5-30b-nvfp4",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                "max_tokens": 16,
+            })
+            conn.request(
+                "POST",
+                "/v1/chat/completions",
+                body=payload,
+                headers={**hdrs, "Content-Type": "application/json"},
+            )
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            self.assertIn("text/event-stream", r.getheader("Content-Type", ""))
+            raw_sse = r.read().decode("utf-8")
+            self.assertIn("data: [DONE]", raw_sse)
+            chunks = []
+            for line in raw_sse.splitlines():
+                if line.startswith("data: ") and line != "data: [DONE]":
+                    ev = json.loads(line[6:])
+                    if ev["choices"] and "content" in ev["choices"][0]["delta"]:
+                        chunks.append(ev["choices"][0]["delta"]["content"])
+            self.assertEqual("".join(chunks), "Hello Muse!")
+            conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_repetition_loop_guard(self) -> None:
+        from ygaraty.models.muse_dflash2 import _has_repetition_loop
+
+        # Normal varied token sequence does not trigger
+        normal = list(range(100, 220))
+        self.assertFalse(_has_repetition_loop(normal))
+
+        # 2-3 normal repetitions of a short statement do not trigger
+        stmt = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
+        self.assertFalse(_has_repetition_loop(normal + stmt * 3))
+
+        # 6 verbatim repetitions of a 10-token printf line triggers cleanly
+        self.assertTrue(_has_repetition_loop(normal + stmt * 6))
+
+        # Single-token stutter (32x) triggers cleanly
+        self.assertTrue(_has_repetition_loop(normal + [42] * 32))
+
 
 if __name__ == "__main__":
     unittest.main()

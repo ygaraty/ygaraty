@@ -128,7 +128,9 @@ async def announce(session, args):
             await asyncio.to_thread(open_session, url, key, probe=False)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"  Desktop handoff unavailable: {error}", flush=True)
-    if getattr(args, "local_worker", False) and not getattr(args, "native_qwen4", False):
+    if getattr(args, "local_worker", False) and not (
+        getattr(args, "native_qwen4", False) or getattr(args, "native_muse", False)
+    ):
         env = dict(os.environ)
         if getattr(args, "local_gguf", None):
             env["YGARATY_GGUF"] = str(args.local_gguf)
@@ -184,7 +186,7 @@ async def announce(session, args):
         if not monitor.id:
             return
         try:
-            if getattr(args, "native_qwen4", False):
+            if getattr(args, "native_qwen4", False) or getattr(args, "native_muse", False):
                 monitor.update(session.session.chat_status())
             else:
                 details = session.details()
@@ -714,6 +716,13 @@ def run(args):
         and args.contributors is None
     ):
         args.contributors = 2
+    if (
+        getattr(args, "model", None)
+        and args.model.lower()
+        in {"muse-glimmer", "muse-glimmer-1.5-30b-nvfp4", "meta-models/muse-glimmer-1.5-30b-nvfp4"}
+        and args.contributors is None
+    ):
+        args.contributors = 1
     # As given (flags and config file), before preparation fills in paths
     # and defaults: what --save-config writes.
     args.given = dict(vars(args))
@@ -770,6 +779,13 @@ def _run(args, quiet_json=False):
     if args.model.lower() in {"qwen4", "qwen4-35b-a3b"} and not (args.bundle or args.bundle_url):
         from ..native.qwen4_launch import run
         return run(args)
+    if args.model.lower() in {
+        "muse-glimmer",
+        "muse-glimmer-1.5-30b-nvfp4",
+        "meta-models/muse-glimmer-1.5-30b-nvfp4",
+    } and not (args.bundle or args.bundle_url):
+        from ..native.muse_launch import run as run_muse
+        return run_muse(args)
 
     mode = getattr(args, "mode", "auto")
     if mode == "text":

@@ -628,30 +628,74 @@ class MuseDFlash2Drafter:
             self._mm_file = None
 
 
+def _has_repetition_loop(tokens: list[int]) -> bool:
+    """Detect unambiguous degenerate repetition loops (never triggers on normal code/prose)."""
+    n = len(tokens)
+    if n >= 32 and len(set(tokens[-32:])) == 1:
+        return True
+    # Check verbatim repeating periods of length 2..64 repeated 6+ times consecutively
+    if n >= 48:
+        max_p = min(64, n // 6)
+        for p in range(2, max_p + 1):
+            reps = 6 if p <= 16 else 4
+            if n < p * reps:
+                continue
+            unit = tokens[-p:]
+            if all(tokens[n - (k + 1) * p : n - k * p] == unit for k in range(1, reps)):
+                return True
+    return False
+
+
 def run_local_session_generate(
     engine: Any,
     drafter: MuseDFlash2Drafter | None,
     tokenizer: Any,
-    prompt: str,
+    prompt: str | None = None,
     *,
+    messages: list[dict[str, Any]] | None = None,
     system: str | None = None,
     max_tokens: int = 512,
     temperature: float = 0.0,
     top_p: float = 0.95,
     adaptive: bool = True,
+    on_text: Any = None,
+    cancel_event: Any = None,
 ) -> dict[str, Any]:
     """Generate on an already-loaded local `MuseGlimmerStageEngine` (+ optional `MuseDFlash2Drafter`)."""
     stops = {
         tok_id
-        for s in ("<|end_of_text|>", "<|eot|>")
+        for s in ("<|end_of_text|>", "<|eot|>", "<|eom|>", "<|start|>")
         if (tok_id := tokenizer.token_to_id(s)) is not None
     }
     stops.add(200001)
 
+    def _msg_text(content: Any) -> str:
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return "".join(
+                str(p.get("text", ""))
+                for p in content
+                if isinstance(p, dict) and p.get("type") == "text"
+            )
+        return ""
+
     parts = ["<|begin_of_text|>"]
-    if system:
-        parts.append(f"<|start|>system<|message|>{system}<|eot|>")
-    parts.append(f"<|start|>user<|message|>{prompt}<|eot|><|start|>assistant to=user<|message|>")
+    if messages:
+        for m in messages:
+            role = m.get("role", "user")
+            content = _msg_text(m.get("content", ""))
+            if role == "system":
+                parts.append(f"<|start|>system<|message|>{content}<|eot|>")
+            elif role == "assistant":
+                parts.append(f"<|start|>assistant to=user<|message|>{content}<|eot|>")
+            else:
+                parts.append(f"<|start|>user<|message|>{content}<|eot|>")
+        parts.append("<|start|>assistant to=user<|message|>")
+    else:
+        if system:
+            parts.append(f"<|start|>system<|message|>{system}<|eot|>")
+        parts.append(f"<|start|>user<|message|>{prompt or ''}<|eot|><|start|>assistant to=user<|message|>")
     ids = tokenizer.encode("".join(parts), add_special_tokens=False).ids
 
     engine.reset()
@@ -662,6 +706,8 @@ def run_local_session_generate(
     pos = 0
     prefix = ids[:-1]
     while pos < len(prefix):
+        if cancel_event is not None and cancel_event.is_set():
+            break
         rem = len(prefix) - pos
         chunk = next((b for b in (32, 16, 8, 4, 1) if b <= rem), 1)
         engine.step(pos, struct.pack(f"<{chunk}I", *prefix[pos : pos + chunk]), seq_len=chunk, include_head=False)
@@ -684,13 +730,34 @@ def run_local_session_generate(
     cur_tok = struct.unpack("<I", out)[0]
     pos = len(ids)
     generated: list[int] = []
+    emitted_len = 0
+
+    def _emit_delta(final: bool = False) -> None:
+        nonlocal emitted_len
+        if on_text is None or not generated:
+            return
+        full = tokenizer.decode(generated, skip_special_tokens=False)
+        if not final and full.endswith("\ufffd"):
+            return
+        if len(full) > emitted_len:
+            on_text(full[emitted_len:])
+            emitted_len = len(full)
+
     if cur_tok not in stops:
         generated.append(cur_tok)
+        _emit_delta()
 
     t_dec = time.perf_counter()
     use_spec = drafter is not None and temperature <= 0.0
+    ctx_limit = int(getattr(engine, "context", 0) or 0)
+    if ctx_limit > 0:
+        margin = drafter.block_size if use_spec and drafter is not None else 1
+        max_tokens = min(max_tokens, max(0, ctx_limit - len(ids) - margin))
+    stopped_reason = "stop"
     if not use_spec:
         while len(generated) < max_tokens and cur_tok not in stops:
+            if cancel_event is not None and cancel_event.is_set():
+                break
             out, _ = engine.step(
                 pos,
                 struct.pack("<I", cur_tok),
@@ -703,6 +770,9 @@ def run_local_session_generate(
             if nxt in stops:
                 break
             generated.append(nxt)
+            _emit_delta()
+            if _has_repetition_loop(generated):
+                break
             pos += 1
             cur_tok = nxt
     else:
@@ -711,6 +781,8 @@ def run_local_session_generate(
         ema_accept = 3.0
         b1_cooldown = 0
         while len(generated) < max_tokens and cur_tok not in stops:
+            if cancel_event is not None and cancel_event.is_set():
+                break
             if adaptive and b1_cooldown > 0:
                 out, _ = engine.step(pos, struct.pack("<I", cur_tok), seq_len=1, include_head=True)
                 drafter.commit_context(1, pos)
@@ -719,6 +791,9 @@ def run_local_session_generate(
                 if nxt in stops:
                     break
                 generated.append(nxt)
+                _emit_delta()
+                if _has_repetition_loop(generated):
+                    break
                 pos += 1
                 cur_tok = nxt
                 continue
@@ -741,11 +816,15 @@ def run_local_session_generate(
                 generated.append(t)
                 if len(generated) >= max_tokens:
                     break
-            if hit_stop:
+            _emit_delta()
+            if hit_stop or _has_repetition_loop(generated):
                 break
             pos += 1 + n_accept
             cur_tok = preds[n_accept]
 
+    if len(generated) >= max_tokens and cur_tok not in stops:
+        stopped_reason = "length"
+    _emit_delta(final=True)
     decode_s = time.perf_counter() - t_dec
     return {
         "text": tokenizer.decode(generated, skip_special_tokens=False),
@@ -753,6 +832,7 @@ def run_local_session_generate(
         "generated_tokens": len(generated),
         "prefill_s": prefill_s,
         "decode_s": decode_s,
+        "finish_reason": stopped_reason,
     }
 
 

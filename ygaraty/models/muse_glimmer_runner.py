@@ -1013,63 +1013,38 @@ def pull_muse_glimmer_nvfp4(
 
 
 def _run_serve(args: argparse.Namespace) -> int:
-    gen_lock = threading.Lock()
-    local_engine = None
-    local_drafter = None
-    local_tok = None
-    client = None
-
     if args.model_dir:
-        from tokenizers import Tokenizer
-        from ygaraty.backends.webgpu.checkpoints.safetensors_index import read_safetensors_dir
-        from ygaraty.models.muse_dflash2 import MuseDFlash2Drafter
+        from ygaraty.backends.native.muse_launch import load_muse_session, muse_http_handler
 
-        model_dir = Path(args.model_dir).expanduser().resolve()
-        drafter_dir = (
-            Path(args.drafter_dir).expanduser().resolve()
-            if args.drafter_dir
-            else (model_dir.parent / "Muse-Glimmer-1.5-30B-NVFP4-assistant")
-        )
-        has_drafter = drafter_dir.is_dir() and (drafter_dir / "model.safetensors").is_file()
-        use_tensor = _detect_m5_metal4() if args.tensor_gemm == "auto" else (args.tensor_gemm == "on")
-        tap_layers: tuple[int, ...] = ()
-        verify_sizes: tuple[int, ...] = ()
-        if has_drafter:
-            dc = read_safetensors_dir(drafter_dir).config["dflash_config"]
-            tap_layers = tuple(int(x) for x in dc["target_layer_ids"])
-            block_size = int(dc.get("block_size", 16))
-            verify_sizes = (8, block_size) if block_size > 8 else (block_size,)
-
-        local_engine = MuseGlimmerStageEngine(
-            model_dir,
-            first=0,
-            last=52,
-            backend="metal",
+        session = load_muse_session(
+            Path(args.model_dir),
+            drafter_dir=Path(args.drafter_dir) if args.drafter_dir else None,
+            no_auth=True,
             context=args.context,
-            use_tensor_gemm=use_tensor,
-            dflash_tap_layers=tap_layers,
-            verify_batches=verify_sizes,
+            tensor_gemm=args.tensor_gemm,
         )
-        if has_drafter:
-            local_drafter = MuseDFlash2Drafter(
-                drafter_dir, local_engine, use_tensor_gemm=use_tensor
-            )
-        local_tok = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
-        stage_info = [{
-            "adapter": local_engine.adapter,
-            "backend": local_engine.backend,
-            "first": 0,
-            "last": 52,
-            "dflash2": has_drafter,
-            "metal4_tensor_ops": use_tensor,
-        }]
-    else:
-        urls = [u.strip() for u in (args.stages or "").split(",") if u.strip()]
-        if not urls or not args.tokenizer:
-            raise ValueError("Provide either --model-dir (local single-worker) or --stages + --tokenizer")
-        tok_path = Path(args.tokenizer).expanduser().resolve()
-        client = DistributedMuseGlimmer(tok_path, urls)
-        stage_info = client.stage_info
+        server = _NoDelayHTTPServer((args.host, args.port), muse_http_handler(session))
+        print(
+            f"[muse-serve] Official Ygaraty Chat UI on http://{args.host}:{args.port}/chat "
+            f"(OpenAI API: /v1/chat/completions)",
+            flush=True,
+        )
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+            session.close()
+        return 0
+
+    gen_lock = threading.Lock()
+    urls = [u.strip() for u in (args.stages or "").split(",") if u.strip()]
+    if not urls or not args.tokenizer:
+        raise ValueError("Provide either --model-dir (local single-worker) or --stages + --tokenizer")
+    tok_path = Path(args.tokenizer).expanduser().resolve()
+    client = DistributedMuseGlimmer(tok_path, urls)
+    stage_info = client.stage_info
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *a: Any) -> None:
@@ -1107,24 +1082,10 @@ def _run_serve(args: argparse.Namespace) -> int:
             top_p = float(req.get("top_p", 0.95))
 
             with gen_lock:
-                if local_engine is not None and local_tok is not None:
-                    from ygaraty.models.muse_dflash2 import run_local_session_generate
-                    res = run_local_session_generate(
-                        local_engine,
-                        local_drafter,
-                        local_tok,
-                        user_msg,
-                        system=sys_msg,
-                        max_tokens=max_tokens,
-                        temperature=temperature,
-                        top_p=top_p,
-                    )
-                else:
-                    assert client is not None
-                    prompt_ids = client.format_prompt(user_msg, system=sys_msg, direct=True)
-                    res = client.generate(
-                        prompt_ids, max_tokens=max_tokens, temperature=temperature, top_p=top_p
-                    )
+                prompt_ids = client.format_prompt(user_msg, system=sys_msg, direct=True)
+                res = client.generate(
+                    prompt_ids, max_tokens=max_tokens, temperature=temperature, top_p=top_p
+                )
             out = {
                 "id": f"chatcmpl-muse-{int(time.time())}",
                 "object": "chat.completion",
@@ -1158,10 +1119,6 @@ def _run_serve(args: argparse.Namespace) -> int:
         pass
     finally:
         server.server_close()
-        if local_drafter is not None:
-            local_drafter.close()
-        if local_engine is not None:
-            local_engine.close()
     return 0
 
 
