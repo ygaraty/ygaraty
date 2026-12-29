@@ -16,7 +16,7 @@ from pathlib import Path
 # Older installed workers can mistake a macOS resource fork for the actual
 # quant. Apply the same exclusion during SSH inventory and in the run child.
 CACHE_HOOK = r"""
-from ygaraty.checkpoints import source as _cache_source
+from ygaraty.backends.webgpu.checkpoints import source as _cache_source
 if not hasattr(_cache_source, "_is_appledouble") and hasattr(_cache_source, "_group_gguf_paths"):
     _original_group = _cache_source._group_gguf_paths
     def _group_models(paths):
