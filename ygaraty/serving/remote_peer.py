@@ -292,16 +292,27 @@ def fingerprints(root):
                 return None
         return h.hexdigest()[:16]
 
-    return dict(chat_hash=digest(root / "browser" / name for name in CHAT_FILES),
+    bdir = _browser_dir(root)
+    return dict(chat_hash=digest(bdir / name for name in CHAT_FILES),
                 runtime_hash=digest(root / name for name in ("server.py", "factory.py", "http_api.py",
                                                               "model_registry.py", "models.toml")),
                 vision=(root.parent.parent / "multimodal/metal_vision.py").is_file())
 
 
+def _browser_dir(root):
+    cand = Path(root) / "browser"
+    if cand.is_dir():
+        return cand
+    from ygaraty.backends.webgpu.browser_assets import BROWSER_ROOT
+
+    return BROWSER_ROOT
+
+
 def chat_payload(root):
     import base64
 
-    return {name: base64.b64encode((root / "browser" / name).read_bytes()).decode("ascii")
+    bdir = _browser_dir(root)
+    return {name: base64.b64encode((bdir / name).read_bytes()).decode("ascii")
             for name in CHAT_FILES}
 
 
@@ -312,7 +323,7 @@ def stage_chat(root, folder, files):
     if set(files) != set(CHAT_FILES):
         raise ValueError("Invalid chat asset list")
     target = Path(folder) / "browser"
-    shutil.copytree(root / "browser", target)
+    shutil.copytree(_browser_dir(root), target)
     for name in CHAT_FILES:
         (target / name).write_bytes(base64.b64decode(files[name], validate=True))
     return target

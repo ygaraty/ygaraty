@@ -8,7 +8,7 @@ import socket
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from ...cli import package_version
+from ygaraty.cli import package_version
 from . import daemon, dashboard, recovery, remotes
 
 # Only these codes, never matching log lines, can enter a support report.
