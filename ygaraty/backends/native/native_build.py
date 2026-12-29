@@ -330,7 +330,12 @@ def load_packed_metal_lib() -> ctypes.CDLL:
         if _CACHED_PACKED_METAL is not None:
             return _CACHED_PACKED_METAL
         src = NATIVE_DIR / "agent" / "packed_metal.m"
-        h = hashlib.sha256(src.read_bytes()).hexdigest()[:16]
+        rt_src = NATIVE_DIR / "gpu_runtime_metal.m"
+        rt_hdr = NATIVE_DIR / "gpu_runtime.h"
+        h_obj = hashlib.sha256()
+        for p in (rt_hdr, rt_src, src):
+            h_obj.update(p.read_bytes())
+        h = h_obj.hexdigest()[:16]
         dylib = (
             default_cache_root()
             / f"packed-metal-{h}"
@@ -345,10 +350,12 @@ def load_packed_metal_lib() -> ctypes.CDLL:
                 "-shared",
                 "-fPIC",
                 "-fobjc-arc",
+                f"-I{NATIVE_DIR}",
                 "-framework",
                 "Foundation",
                 "-framework",
                 "Metal",
+                str(rt_src),
                 str(src),
                 "-o",
                 str(tmp),
@@ -398,7 +405,13 @@ def load_packed_vulkan_lib() -> ctypes.CDLL:
         if _CACHED_PACKED_VULKAN is not None:
             return _CACHED_PACKED_VULKAN
         src = NATIVE_DIR / "agent" / "vulkan_device.cpp"
-        h = hashlib.sha256(src.read_bytes()).hexdigest()[:16]
+        rt_src = NATIVE_DIR / "gpu_runtime_vulkan.c"
+        rt_hdr = NATIVE_DIR / "gpu_runtime.h"
+        vk_hdr = NATIVE_DIR / "gpu_runtime_vulkan.h"
+        h_obj = hashlib.sha256()
+        for p in (rt_hdr, vk_hdr, rt_src, src):
+            h_obj.update(p.read_bytes())
+        h = h_obj.hexdigest()[:16]
         so_path = (
             default_cache_root()
             / f"packed-vulkan-{h}"
@@ -406,7 +419,27 @@ def load_packed_vulkan_lib() -> ctypes.CDLL:
         )
         if not so_path.is_file():
             so_path.parent.mkdir(parents=True, exist_ok=True)
+            rt_obj = so_path.with_suffix(".rt.o")
             tmp = so_path.with_suffix(".tmp.so")
+            cc_res = subprocess.run(
+                [
+                    "cc",
+                    "-std=c11",
+                    "-O2",
+                    "-fPIC",
+                    f"-I{NATIVE_DIR}",
+                    "-c",
+                    str(rt_src),
+                    "-o",
+                    str(rt_obj),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if cc_res.returncode != 0:
+                raise RuntimeError(
+                    f"Failed to compile gpu_runtime_vulkan.c: {cc_res.stderr.strip()}"
+                )
             cmd = [
                 "c++",
                 "-std=c++17",
@@ -415,6 +448,8 @@ def load_packed_vulkan_lib() -> ctypes.CDLL:
                 "-fPIC",
                 "-Wno-missing-field-initializers",
                 "-pthread",
+                f"-I{NATIVE_DIR}",
+                str(rt_obj),
                 str(src),
                 "-lvulkan",
                 "-ldl",
@@ -422,6 +457,7 @@ def load_packed_vulkan_lib() -> ctypes.CDLL:
                 str(tmp),
             ]
             res = subprocess.run(cmd, capture_output=True, text=True)
+            rt_obj.unlink(missing_ok=True)
             if res.returncode != 0:
                 raise RuntimeError(
                     f"Failed to build libygaraty_packed_vulkan.so: {res.stderr.strip()}"

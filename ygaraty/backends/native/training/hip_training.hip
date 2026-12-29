@@ -7,62 +7,14 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <rocblas/rocblas.h>
+#include "../gpu_runtime.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 
-typedef struct {
-    uint32_t rows;
-    uint32_t cols;
-    uint32_t offset;
-    uint32_t stride;
-} YGView;
-
-typedef struct {
-    uint32_t m;
-    uint32_t n;
-    uint32_t k;
-    uint32_t op;
-    YGView a;
-    YGView b;
-    YGView c;
-    YGView dest;
-    float p0;
-    float p1;
-    float p2;
-    float p3;
-    float p4;
-    float p5;
-    uint32_t count;
-    uint32_t ignore_index;
-    uint32_t targets_offset;
-    uint32_t aux_index;
-} YGPointDims;
-
-typedef struct {
-    uint32_t n;
-    uint32_t ci;
-    uint32_t h;
-    uint32_t w;
-    uint32_t co;
-    uint32_t k;
-    uint32_t op;
-    uint32_t total;
-    uint32_t a_offset;
-    uint32_t b_offset;
-    uint32_t bias_offset;
-    uint32_t out_offset;
-} YGConvDims;
-
-typedef struct {
-    uint32_t kind; // 0=point, 1=matmul_f32, 2=matmul_f16, 3=conv
-    union {
-        YGPointDims point;
-        YGConvDims conv;
-    } u;
-} YGTrainOp;
+typedef YGViewDesc YGView;
 
 __device__ __forceinline__ uint32_t at_view(YGView v, uint32_t r, uint32_t col) {
     uint32_t rr = (v.rows == 1u) ? 0u : r;
@@ -1295,13 +1247,15 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
 }
 
 typedef struct {
-    int device_id;
-    char device_name[256];
+    YGGpuDevice *gpu;
+    YGGpuDeviceInfo info;
     hipStream_t stream;
     rocblas_handle blas;
+    YGGpuBuffer *arena_buf;
     float *host_arena;
     float *dev_arena;
     size_t arena_cap;
+    YGGpuBuffer *targets_buf;
     uint32_t *host_targets;
     uint32_t *dev_targets;
     size_t targets_cap;
@@ -1315,23 +1269,19 @@ extern "C" {
 
 void *yg_train_ctx_create(const char *unused) {
     (void)unused;
-    int count = 0;
-    if (hipGetDeviceCount(&count) != hipSuccess || count <= 0) return NULL;
+    YGGpuDevice *gpu = yg_gpu_open();
+    if (!gpu) return NULL;
     YGHipTrainContext *ctx = (YGHipTrainContext *)calloc(1, sizeof(YGHipTrainContext));
-    if (!ctx) return NULL;
-    ctx->device_id = 0;
-    if (hipSetDevice(ctx->device_id) != hipSuccess) { free(ctx); return NULL; }
-    hipDeviceProp_t prop;
-    memset(&prop, 0, sizeof(prop));
-    hipGetDeviceProperties(&prop, ctx->device_id);
-    snprintf(ctx->device_name, sizeof(ctx->device_name), "%s", prop.name[0] ? prop.name : "AMD ROCm GPU");
-    if (hipStreamCreate(&ctx->stream) != hipSuccess) { free(ctx); return NULL; }
+    if (!ctx) { yg_gpu_close(gpu); return NULL; }
+    ctx->gpu = gpu;
+    yg_gpu_info(gpu, &ctx->info);
+    ctx->stream = (hipStream_t)yg_gpu_native_queue(gpu);
     if (rocblas_create_handle(&ctx->blas) != rocblas_status_success) {
-        hipStreamDestroy(ctx->stream); free(ctx); return NULL;
+        yg_gpu_close(gpu); free(ctx); return NULL;
     }
     rocblas_set_stream(ctx->blas, ctx->stream);
     if (hipMalloc(&ctx->dev_fault, sizeof(uint32_t)) != hipSuccess) {
-        rocblas_destroy_handle(ctx->blas); hipStreamDestroy(ctx->stream); free(ctx); return NULL;
+        rocblas_destroy_handle(ctx->blas); yg_gpu_close(gpu); free(ctx); return NULL;
     }
     return ctx;
 }
@@ -1341,28 +1291,38 @@ void yg_train_ctx_destroy(void *raw_ctx) {
     YGHipTrainContext *ctx = (YGHipTrainContext *)raw_ctx;
     if (ctx->dev_fault) hipFree(ctx->dev_fault);
     if (ctx->dev_bf16) hipFree(ctx->dev_bf16);
-    if (ctx->dev_targets) hipFree(ctx->dev_targets);
-    if (ctx->host_targets) hipHostFree(ctx->host_targets);
-    if (ctx->dev_arena) hipFree(ctx->dev_arena);
-    if (ctx->host_arena) hipHostFree(ctx->host_arena);
+    if (ctx->targets_buf) yg_gpu_free(ctx->gpu, ctx->targets_buf);
+    if (ctx->arena_buf) yg_gpu_free(ctx->gpu, ctx->arena_buf);
     if (ctx->blas) rocblas_destroy_handle(ctx->blas);
-    if (ctx->stream) hipStreamDestroy(ctx->stream);
+    if (ctx->gpu) yg_gpu_close(ctx->gpu);
     free(ctx);
 }
 
 const char *yg_train_device_name(void *raw_ctx) {
-    return ((YGHipTrainContext *)raw_ctx)->device_name;
+    return ((YGHipTrainContext *)raw_ctx)->info.device_name;
+}
+
+YGGpuDevice *yg_train_gpu_device(void *raw_ctx) {
+    return raw_ctx ? ((YGHipTrainContext *)raw_ctx)->gpu : NULL;
+}
+
+int yg_train_device_info(void *raw_ctx, YGGpuDeviceInfo *out) {
+    YGHipTrainContext *ctx = (YGHipTrainContext *)raw_ctx;
+    if (!ctx || !ctx->gpu || !out) return -1;
+    yg_gpu_info(ctx->gpu, out);
+    return 0;
 }
 
 float *yg_train_ensure_arena(void *raw_ctx, size_t num_floats) {
     YGHipTrainContext *ctx = (YGHipTrainContext *)raw_ctx;
     size_t need = num_floats < 1024 ? 1024 : num_floats;
     if (need > ctx->arena_cap) {
-        if (ctx->host_arena) hipHostFree(ctx->host_arena);
-        if (ctx->dev_arena) hipFree(ctx->dev_arena);
-        if (hipHostMalloc(&ctx->host_arena, need * sizeof(float), 0) != hipSuccess) return NULL;
-        if (hipMalloc(&ctx->dev_arena, need * sizeof(float)) != hipSuccess) return NULL;
-        ctx->arena_cap = need;
+        if (ctx->arena_buf) yg_gpu_free(ctx->gpu, ctx->arena_buf);
+        ctx->arena_buf = yg_gpu_alloc(ctx->gpu, need * sizeof(float), YG_BUF_STORAGE | YG_BUF_HOST_VISIBLE);
+        if (!ctx->arena_buf) return NULL;
+        ctx->host_arena = (float *)yg_gpu_host_ptr(ctx->arena_buf);
+        ctx->dev_arena = (float *)yg_gpu_native_buffer(ctx->arena_buf);
+        ctx->arena_cap = yg_gpu_size(ctx->arena_buf) / sizeof(float);
     }
     return ctx->host_arena;
 }
@@ -1371,11 +1331,12 @@ uint32_t *yg_train_ensure_targets(void *raw_ctx, size_t num_u32) {
     YGHipTrainContext *ctx = (YGHipTrainContext *)raw_ctx;
     size_t need = num_u32 < 1024 ? 1024 : num_u32;
     if (need > ctx->targets_cap) {
-        if (ctx->host_targets) hipHostFree(ctx->host_targets);
-        if (ctx->dev_targets) hipFree(ctx->dev_targets);
-        if (hipHostMalloc(&ctx->host_targets, need * sizeof(uint32_t), 0) != hipSuccess) return NULL;
-        if (hipMalloc(&ctx->dev_targets, need * sizeof(uint32_t)) != hipSuccess) return NULL;
-        ctx->targets_cap = need;
+        if (ctx->targets_buf) yg_gpu_free(ctx->gpu, ctx->targets_buf);
+        ctx->targets_buf = yg_gpu_alloc(ctx->gpu, need * sizeof(uint32_t), YG_BUF_STORAGE | YG_BUF_HOST_VISIBLE);
+        if (!ctx->targets_buf) return NULL;
+        ctx->host_targets = (uint32_t *)yg_gpu_host_ptr(ctx->targets_buf);
+        ctx->dev_targets = (uint32_t *)yg_gpu_native_buffer(ctx->targets_buf);
+        ctx->targets_cap = yg_gpu_size(ctx->targets_buf) / sizeof(uint32_t);
     }
     ctx->targets_len = num_u32;
     return ctx->host_targets;
@@ -1383,20 +1344,14 @@ uint32_t *yg_train_ensure_targets(void *raw_ctx, size_t num_u32) {
 
 int yg_train_upload_arena(void *raw_ctx, size_t offset, size_t count) {
     YGHipTrainContext *ctx = (YGHipTrainContext *)raw_ctx;
-    if (!ctx || !ctx->dev_arena || count == 0) return 0;
-    return hipMemcpyAsync(
-        ctx->dev_arena + offset, ctx->host_arena + offset,
-        count * sizeof(float), hipMemcpyHostToDevice, ctx->stream
-    ) == hipSuccess ? 0 : -1;
+    if (!ctx || !ctx->arena_buf || count == 0) return 0;
+    return yg_gpu_upload(ctx->gpu, ctx->arena_buf, offset * sizeof(float), NULL, count * sizeof(float));
 }
 
 int yg_train_download_arena(void *raw_ctx, size_t offset, size_t count) {
     YGHipTrainContext *ctx = (YGHipTrainContext *)raw_ctx;
-    if (!ctx || !ctx->dev_arena || count == 0) return 0;
-    return hipMemcpy(
-        ctx->host_arena + offset, ctx->dev_arena + offset,
-        count * sizeof(float), hipMemcpyDeviceToHost
-    ) == hipSuccess ? 0 : -1;
+    if (!ctx || !ctx->arena_buf || count == 0) return 0;
+    return yg_gpu_download(ctx->gpu, ctx->arena_buf, offset * sizeof(float), NULL, count * sizeof(float));
 }
 
 int yg_train_execute_ops(void *raw_ctx, const YGTrainOp *ops, uint32_t num_ops) {

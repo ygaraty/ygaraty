@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "../gpu_runtime.h"
 #include "../stage_commands.h"
 #include <stdatomic.h>
 #include <sys/mman.h>
@@ -27,6 +28,8 @@ enum { Slots = 30 };
 @end
 @interface Context : NSObject {
 @public
+    YGGpuDevice *gpu;
+    YGGpuDeviceInfo info;
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLCommandBuffer> last;
@@ -53,9 +56,14 @@ static void commit(Context *c, id<MTLCommandBuffer> cmd) {
 }
 Stage *yg_open(void) {
     @autoreleasepool {
+        YGGpuDevice *gpu = yg_gpu_open();
+        if (!gpu) return NULL;
         Context *c=[Context new];
-        c->device=MTLCreateSystemDefaultDevice(); c->queue=[c->device newCommandQueue];
-        if (!c->queue) return NULL;
+        c->gpu = gpu;
+        yg_gpu_info(gpu, &c->info);
+        c->device=(__bridge id<MTLDevice>)yg_gpu_native_device(gpu);
+        c->queue=(__bridge id<MTLCommandQueue>)yg_gpu_native_queue(gpu);
+        if (!c->queue) { yg_gpu_close(gpu); return NULL; }
         c->buffers=[NSMutableArray arrayWithObject:NSNull.null];
         c->pipes=[NSMutableArray arrayWithObject:NSNull.null];
         c->groups=[NSMutableArray arrayWithObject:NSNull.null];
@@ -86,12 +94,22 @@ Stage *yg_open(void) {
         return (Stage *)CFBridgingRetain(c);
     }
 }
-void yg_close(Stage *s) { if (s) { yg_wait(s); CFBridgingRelease(s); } }
-void yg_name(Stage *s,char out[256]) { snprintf(out,256,"%s",ctx(s)->device.name.UTF8String); }
+void yg_close(Stage *s) {
+    if (s) {
+        yg_wait(s);
+        Context *c = ctx(s);
+        YGGpuDevice *gpu = c->gpu;
+        c->gpu = NULL;
+        CFBridgingRelease(s);
+        yg_gpu_close(gpu);
+    }
+}
+void yg_name(Stage *s,char out[256]) { snprintf(out,256,"%s",ctx(s)->info.device_name); }
 void yg_limits(Stage *s,uint64_t out[6]) {
-    id<MTLDevice> d=ctx(s)->device;
-    out[0]=out[1]=d.maxBufferLength; out[2]=Slots; out[3]=d.maxThreadgroupMemoryLength;
-    out[4]=d.maxThreadsPerThreadgroup.width; out[5]=0;
+    const YGGpuDeviceInfo *info = &ctx(s)->info;
+    out[0]=info->max_buffer_bytes; out[1]=info->max_storage_binding_bytes;
+    out[2]=info->max_storage_buffers_per_stage; out[3]=info->max_shared_memory_bytes;
+    out[4]=info->max_workgroup_invocations; out[5]=0;
 }
 static id<MTLBuffer> buffer(Context *c,uint32_t index) {
     if (!index || index>=c->buffers.count || c->buffers[index]==NSNull.null) return nil;
