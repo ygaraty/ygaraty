@@ -48,6 +48,118 @@ class TransformerTierSpec:
     lr_schedule: str = "inv_sqrt"  # "inv_sqrt" or "cosine"
     total_steps: int = 0  # total expected steps per worker for cosine decay
     min_lr_ratio: float = 0.1  # cosine floor as fraction of peak lr
+    optimizer: str = "adam"  # "adam" or "muon" (Muon on 2D hidden matrices, AdamW on emb/1D)
+    muon_lr_mult: float = 20.0  # Muon LR multiplier relative to spec.lr
+    muon_momentum: float = 0.95
+    muon_ns_steps: int = 5
+
+
+def _emit_optimizer_tasks(
+    tasks: list[Task],
+    spec: TransformerTierSpec,
+    weights: dict[str, np.ndarray],
+    parameters: dict[str, str],
+    state_parameters: dict[str, dict[str, str]],
+    grads: dict[str, str],
+) -> dict[str, str]:
+    """Append gradient clipping + AdamW or hybrid Muon+AdamW update tasks."""
+    updates: dict[str, str] = {}
+    opt_attrs = {"beta1": 0.9, "beta2": 0.98, "epsilon": 1e-8}
+    if spec.clip_norm > 0.0:
+        ss_inputs: list[Input] = []
+        for name, pid in parameters.items():
+            gid = grads[pid]
+            tasks.append(Task(f"ss_{pid}", "sum_squares", [Input(gid)], (1, 1)))
+            ss_inputs.append(Input(f"ss_{pid}"))
+        tasks.append(Task("gnorm_sq", "add_many", ss_inputs, (1, 1)))
+
+    for name, pid in parameters.items():
+        sh = weights[name].shape
+        gid = grads[pid]
+        mid = state_parameters["m"][name]
+        vid = state_parameters["v"][name]
+        if spec.clip_norm > 0.0:
+            tasks.append(
+                Task(f"cg_{pid}", "clip_gradient", [Input(gid), Input("gnorm_sq")], sh, {"clip_norm": spec.clip_norm})
+            )
+            gid = f"cg_{pid}"
+
+        use_muon = (
+            spec.optimizer == "muon"
+            and sh[0] > 1
+            and sh[1] > 1
+            and name not in ("tok_emb", "lm_head")
+        )
+        if use_muon:
+            rows, cols = int(sh[0]), int(sh[1])
+            beta = float(spec.muon_momentum)
+            m_tid = f"muon_m_{pid}"
+            u_tid = f"muon_u_{pid}"
+            tasks.append(Task(m_tid, "adam_m", [Input(mid), Input(gid)], sh, {"beta1": beta}))
+            tasks.append(Task(u_tid, "adam_m", [Input(m_tid), Input(gid)], sh, {"beta1": beta}))
+            tasks.append(Task(f"muon_ss_{pid}", "sum_squares", [Input(u_tid)], (1, 1)))
+            tasks.append(Task(f"muon_inv_{pid}", "inverse_norm", [Input(f"muon_ss_{pid}")], (1, 1), {"epsilon": 1e-7}))
+            x_tid = f"muon_x0_{pid}"
+            tasks.append(Task(x_tid, "mul", [Input(u_tid), Input(f"muon_inv_{pid}")], sh))
+            transposed = rows > cols
+            r, c = (cols, rows) if transposed else (rows, cols)
+            if transposed:
+                xt_init = f"muon_x0t_{pid}"
+                tasks.append(Task(xt_init, "transpose", [Input(x_tid)], (r, c)))
+                x_tid = xt_init
+            fp32 = {"precision": "fp32"}
+            for step_i in range(spec.muon_ns_steps):
+                xt = f"muon_xt_{pid}_{step_i}"
+                a = f"muon_a_{pid}_{step_i}"
+                a2 = f"muon_a2_{pid}_{step_i}"
+                ba = f"muon_ba_{pid}_{step_i}"
+                ca2 = f"muon_ca2_{pid}_{step_i}"
+                b = f"muon_b_{pid}_{step_i}"
+                bx = f"muon_bx_{pid}_{step_i}"
+                ax = f"muon_ax_{pid}_{step_i}"
+                x_nxt = f"muon_x_{pid}_{step_i + 1}"
+                tasks.append(Task(xt, "transpose", [Input(x_tid)], (c, r)))
+                tasks.append(Task(a, "matmul", [Input(x_tid), Input(xt)], (r, r), fp32))
+                tasks.append(Task(a2, "matmul", [Input(a), Input(a)], (r, r), fp32))
+                tasks.append(Task(ba, "scale", [Input(a)], (r, r), {"factor": -4.7750}))
+                tasks.append(Task(ca2, "scale", [Input(a2)], (r, r), {"factor": 2.0315}))
+                tasks.append(Task(b, "add", [Input(ba), Input(ca2)], (r, r)))
+                tasks.append(Task(bx, "matmul", [Input(b), Input(x_tid)], (r, c), fp32))
+                tasks.append(Task(ax, "scale", [Input(x_tid)], (r, c), {"factor": 3.4445}))
+                tasks.append(Task(x_nxt, "add", [Input(ax), Input(bx)], (r, c)))
+                x_tid = x_nxt
+            if transposed:
+                x_back = f"muon_xf_{pid}"
+                tasks.append(Task(x_back, "transpose", [Input(x_tid)], (rows, cols)))
+                x_tid = x_back
+            rms_scale = math.sqrt(max(1.0, rows / cols))
+            lr_scale = float(spec.muon_lr_mult) * rms_scale
+            w_in = pid
+            if spec.weight_decay > 0.0:
+                w_dec = f"muon_wd_{pid}"
+                tasks.append(
+                    Task(w_dec, "scale", [Input(pid)], sh, {"factor": 1.0 - spec.lr * spec.muon_lr_mult * spec.weight_decay})
+                )
+                w_in = w_dec
+            tasks.append(
+                Task(
+                    f"upd_w_{pid}",
+                    "sgd",
+                    [Input(w_in), Input(x_tid)],
+                    sh,
+                    {"learning_rate": spec.lr * lr_scale, "lr_scale": lr_scale},
+                )
+            )
+            updates[pid] = f"upd_w_{pid}"
+            updates[mid] = m_tid
+        else:
+            wd = spec.weight_decay if (sh[0] > 1 and sh[1] > 1) else 0.0
+            upd_attrs = {**opt_attrs, "learning_rate": spec.lr, "weight_decay": wd, "step": 1}
+            tasks.append(Task(f"upd_m_{pid}", "adam_m", [Input(mid), Input(gid)], sh, opt_attrs))
+            tasks.append(Task(f"upd_v_{pid}", "adam_v", [Input(vid), Input(gid)], sh, opt_attrs))
+            tasks.append(Task(f"upd_w_{pid}", "adam_update", [Input(pid), Input(f"upd_m_{pid}"), Input(f"upd_v_{pid}")], sh, upd_attrs))
+            updates[pid], updates[mid], updates[vid] = f"upd_w_{pid}", f"upd_m_{pid}", f"upd_v_{pid}"
+    return updates
 
 
 def inv_sqrt_lr(step: int, peak_lr: float, warmup_steps: int) -> float:
@@ -341,30 +453,7 @@ def build_transformer_step_plan(
     tasks.append(Task("g_tok_emb", "embedding_backward", [Input(d_cur)], (V, D), {"ids": tok.tolist()}))
     grads["tok_emb"] = "g_tok_emb"
 
-    updates: dict[str, str] = {}
-    opt_attrs = {"beta1": 0.9, "beta2": 0.98, "epsilon": 1e-8}
-    if spec.clip_norm > 0.0:
-        ss_inputs: list[Input] = []
-        for name, pid in parameters.items():
-            gid = grads[pid]
-            tasks.append(Task(f"ss_{pid}", "sum_squares", [Input(gid)], (1, 1)))
-            ss_inputs.append(Input(f"ss_{pid}"))
-        tasks.append(Task("gnorm_sq", "add_many", ss_inputs, (1, 1)))
-    for name, pid in parameters.items():
-        sh = weights[name].shape
-        gid, mid, vid = grads[pid], state_parameters["m"][name], state_parameters["v"][name]
-        if spec.clip_norm > 0.0:
-            tasks.append(
-                Task(f"cg_{pid}", "clip_gradient", [Input(gid), Input("gnorm_sq")], sh, {"clip_norm": spec.clip_norm})
-            )
-            gid = f"cg_{pid}"
-        # Apply decoupled AdamW weight decay only to 2D weight matrices (not 1D LayerNorm params)
-        wd = spec.weight_decay if (sh[0] > 1 and sh[1] > 1) else 0.0
-        upd_attrs = {**opt_attrs, "learning_rate": spec.lr, "weight_decay": wd, "step": 1}
-        tasks.append(Task(f"upd_m_{pid}", "adam_m", [Input(mid), Input(gid)], sh, opt_attrs))
-        tasks.append(Task(f"upd_v_{pid}", "adam_v", [Input(vid), Input(gid)], sh, opt_attrs))
-        tasks.append(Task(f"upd_w_{pid}", "adam_update", [Input(pid), Input(f"upd_m_{pid}"), Input(f"upd_v_{pid}")], sh, upd_attrs))
-        updates[pid], updates[mid], updates[vid] = f"upd_w_{pid}", f"upd_m_{pid}", f"upd_v_{pid}"
+    updates = _emit_optimizer_tasks(tasks, spec, weights, parameters, state_parameters, grads)
 
     plan = StepPlan(tasks, {"loss_seed": np.ones((1, 1), dtype=np.float32)}, parameters, updates, "loss", 1, state_parameters)
     moments = {k: {n: np.zeros_like(a) for n, a in weights.items()} for k in ("m", "v")}
@@ -670,27 +759,7 @@ def build_encdec_step_plan(
     tasks.append(Task("g_tok_emb", "add_many", [Input("g_lm_emb"), Input("g_dec_emb"), Input("g_enc_emb")], (V, D)))
     grads["tok_emb"] = "g_tok_emb"
 
-    updates: dict[str, str] = {}
-    opt_attrs = {"beta1": 0.9, "beta2": 0.98, "epsilon": 1e-8}
-    if spec.clip_norm > 0.0:
-        ss_inputs: list[Input] = []
-        for name, pid in parameters.items():
-            gid = grads[pid]
-            tasks.append(Task(f"ss_{pid}", "sum_squares", [Input(gid)], (1, 1)))
-            ss_inputs.append(Input(f"ss_{pid}"))
-        tasks.append(Task("gnorm_sq", "add_many", ss_inputs, (1, 1)))
-    for name, pid in parameters.items():
-        sh = weights[name].shape
-        gid, mid, vid = grads[pid], state_parameters["m"][name], state_parameters["v"][name]
-        if spec.clip_norm > 0.0:
-            tasks.append(Task(f"cg_{pid}", "clip_gradient", [Input(gid), Input("gnorm_sq")], sh, {"clip_norm": spec.clip_norm}))
-            gid = f"cg_{pid}"
-        wd = spec.weight_decay if (sh[0] > 1 and sh[1] > 1) else 0.0
-        upd_attrs = {**opt_attrs, "learning_rate": spec.lr, "weight_decay": wd, "step": 1}
-        tasks.append(Task(f"upd_m_{pid}", "adam_m", [Input(mid), Input(gid)], sh, opt_attrs))
-        tasks.append(Task(f"upd_v_{pid}", "adam_v", [Input(vid), Input(gid)], sh, opt_attrs))
-        tasks.append(Task(f"upd_w_{pid}", "adam_update", [Input(pid), Input(f"upd_m_{pid}"), Input(f"upd_v_{pid}")], sh, upd_attrs))
-        updates[pid], updates[mid], updates[vid] = f"upd_w_{pid}", f"upd_m_{pid}", f"upd_v_{pid}"
+    updates = _emit_optimizer_tasks(tasks, spec, weights, parameters, state_parameters, grads)
 
     enc_pos = np.tile(sinusoidal_pos_encoding(T_src, D), (spec.batch, 1))
     dec_pos = np.tile(sinusoidal_pos_encoding(T_dec, D), (spec.batch, 1))

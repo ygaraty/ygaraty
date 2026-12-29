@@ -706,6 +706,7 @@ class MetalTrainingExecutor:
         src_id_slices: list[tuple[int, int]] = []
         target_slices: list[tuple[int, int]] = []
         adam_op_indices: list[tuple[int, float, float]] = []
+        sgd_op_indices: list[tuple[int, float]] = []
         ce_op_indices: list[tuple[int, int]] = []
         dropout_op_indices: list[tuple[int, float]] = []
         causal_mha_op_indices: list[int] = []
@@ -778,6 +779,8 @@ class MetalTrainingExecutor:
             op.u.point = dims
             if op_code == 13:
                 adam_op_indices.append((len(ops), beta1, beta2))
+            elif op_code == 17:
+                sgd_op_indices.append((len(ops), float(attrs.get("lr_scale", 1.0))))
             elif op_code in (14, 15):
                 ce_op_indices.append((len(ops), ignore_u32))
             elif op_code == 27:
@@ -833,7 +836,8 @@ class MetalTrainingExecutor:
                     c=zero.to_c(),
                     dest=out.to_c(),
                 )
-                op = YGTrainOp(kind=matmul_kind)
+                mk = 1 if t.attrs.get("precision") == "fp32" else matmul_kind
+                op = YGTrainOp(kind=mk)
                 op.u.point = dims
                 ops.append(op)
                 matmul_count += 1
@@ -879,6 +883,8 @@ class MetalTrainingExecutor:
                 emit_point(0, [values[plan.updates[pid]]], weight_in_views[name])
         for kind in ("m", "v"):
             for name, sid in refs[kind].items():
+                if sid not in plan.updates:
+                    continue
                 emit_point(0, [values[plan.updates[sid]]], moment_in_views[kind][name])
 
         c_ops = (YGTrainOp * len(ops))(*ops)
@@ -921,6 +927,7 @@ class MetalTrainingExecutor:
             const_views=const_in_views,
             kept_views={tid: values[tid] for tid in (keep_ids or ()) if tid in values},
             adam_op_indices=adam_op_indices,
+            sgd_op_indices=sgd_op_indices,
             ce_op_indices=ce_op_indices,
             dropout_op_indices=dropout_op_indices,
             causal_mha_op_indices=causal_mha_op_indices,
@@ -1015,11 +1022,13 @@ class MetalTrainingExecutor:
             c_ops[idx].u.point.count = max(1, valid)
 
     def set_compiled_lr(self, compiled: dict, lr: float) -> None:
-        """Update Adam/AdamW learning rate across all parameter update ops in-place."""
+        """Update Adam/AdamW and Muon/SGD learning rates across all parameter update ops in-place."""
         c_ops = compiled["c_ops"]
         lr_f = float(lr)
         for idx, _, _ in compiled["adam_op_indices"]:
             c_ops[idx].u.point.p0 = lr_f
+        for idx, lr_scale in compiled.get("sgd_op_indices", ()):
+            c_ops[idx].u.point.p0 = lr_f * lr_scale
 
     def set_compiled_dropout(
         self, compiled: dict, *, seed: int = 0, training: bool = True
