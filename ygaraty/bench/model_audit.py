@@ -10,11 +10,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from ygaraty.compiler.gguf_planner import (
+    GIB,
+    WorkerProfile,
+    evaluate_stage,
+    extract_gguf_profile,
+)
+from ygaraty.compiler.kernel_registry import link_stage_image
+from ygaraty.compiler.tape_inference import lower_tape_to_stage_ir
 from ygaraty.models.qwen.qwen35_tape import build_qwen35_tape, preset_manifest
-
-from .gguf_planner import GIB, WorkerProfile, evaluate_stage, extract_gguf_profile
-from .kernel_registry import link_stage_image
-from .tape_inference import lower_tape_to_stage_ir
 
 APPLE_M5 = WorkerProfile(
     name="Apple M5 (24 GB)",

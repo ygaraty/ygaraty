@@ -786,3 +786,102 @@ def compile_qwen4_stage_ir(
         )
 
     return builder.finish()
+
+
+# GGML quantization block sizes: kind -> (elements_per_block, bytes_per_block)
+_GGML_BLOCK_SIZES: dict[str, tuple[int, int]] = {
+    "F32": (1, 4),
+    "F16": (1, 2),
+    "BF16": (1, 2),
+    "Q4_0": (32, 18),
+    "Q4_1": (32, 20),
+    "Q5_0": (32, 22),
+    "Q5_1": (32, 24),
+    "Q8_0": (32, 34),
+    "Q8_1": (32, 36),
+    "Q2_K": (256, 84),
+    "Q3_K": (256, 110),
+    "Q4_K": (256, 144),
+    "Q5_K": (256, 176),
+    "Q6_K": (256, 210),
+    "Q8_K": (256, 292),
+    "IQ2_XXS": (256, 66),
+    "IQ2_XS": (256, 74),
+    "IQ3_XXS": (256, 98),
+    "IQ1_S": (256, 50),
+    "IQ4_NL": (32, 18),
+    "IQ3_S": (256, 110),
+    "IQ2_S": (256, 82),
+    "IQ4_XS": (256, 136),
+    "IQ1_M": (256, 56),
+    "I8": (1, 1),
+    "I16": (1, 2),
+    "I32": (1, 4),
+    "I64": (1, 8),
+    "F64": (1, 8),
+}
+
+
+def _gguf_row_bytes(kind: str, cols: int) -> int:
+    block, size = _GGML_BLOCK_SIZES[kind]
+    if cols <= 0 or cols % block:
+        raise ValueError(f"Invalid {kind} row width {cols}")
+    return cols // block * size
+
+
+def add_admission(
+    builder: StageImageV2Builder, recipe: Mapping[str, Any]
+) -> None:
+    """Attach native GEMV and F16 round-trip admission test programs to a StageImageV2."""
+    from .kernel_registry import DENSE_GEMV
+
+    builder.data["cases"] = recipe["cases"]
+    for i, case in enumerate(recipe["cases"]):
+        rows, cols = case["shape"]
+        n = case["tokens"]
+        if not (
+            1 <= rows <= 4096
+            and 1 <= cols <= 32768
+            and 1 <= n <= 64
+            and case["row_bytes"] == _gguf_row_bytes(case["kind"], cols)
+        ):
+            raise ValueError("Invalid native admission matrix")
+        w, x, y = (f"admission_{i}_{key}" for key in ("w", "x", "y"))
+        builder.buffer(w, rows * case["row_bytes"], test=case["file"])
+        builder.buffer(x, n * cols * 4, test=case["x"])
+        output = builder.buffer(y, n * rows * 4)
+        program: list[dict[str, Any]] = []
+        builder.begin_batch(program)
+        builder.emit_dispatch(
+            DENSE_GEMV[case["kind"]],
+            [w, x, y],
+            (_ceildiv(rows, 4), n, 1),
+            push=[rows, cols, case["row_bytes"], n, 0, 0, 0, 0],
+        )
+        builder.data["tests"].append(
+            {"program": program, "output": output, "bytes": n * rows * 4}
+        )
+    size = recipe["half_bytes"]
+    if size % 8:
+        raise ValueError("Invalid half conversion fixture size")
+    builder.buffer("half_input", size, test=recipe["f16"])
+    bits = builder.buffer("half_bits", size // 2)
+    back = builder.buffer("half_back", size)
+    program = []
+    builder.begin_batch(program)
+    builder.emit_dispatch(
+        "q35_half_check",
+        ["half_input", "half_bits", "half_back"],
+        (_ceildiv(size // 4, 128), 1, 1),
+        push=[size // 4, 0, 0, 0],
+    )
+    builder.data.update(
+        f16={
+            "program": program,
+            "file": recipe["f16"],
+            "bytes": size,
+            "bits": bits,
+            "back": back,
+        },
+        testBuffers=len(builder.data["buffers"]),
+    )

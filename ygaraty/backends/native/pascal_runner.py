@@ -27,13 +27,9 @@ from typing import Any
 import numpy as np
 
 from ygaraty.backends.webgpu.checkpoints.safetensors_index import read_safetensors_dir
+from ygaraty.compiler.kernel_registry import METAL_PACKED_DIR
 
-METAL_KERNEL_PATH = (
-    Path(__file__).resolve().parents[1]
-    / "compiler"
-    / "metal_kernels"
-    / "pascal_rlm.metal"
-)
+METAL_KERNEL_PATH = METAL_PACKED_DIR / "pascal_rlm.metal"
 _YG_CMD_DISPATCH = 0
 _YG_CMD_PUSH_4 = 4
 _USAGE_STORAGE = 140
@@ -92,7 +88,7 @@ class PascalMetalEngine:
         num_loops: int | None = None,
         batch_sizes: tuple[int, ...] = (1, 4, 8, 16, 32),
     ) -> None:
-        from ygaraty.multimodal.metal_vision import load_packed_metal_lib
+        from ygaraty.backends.native.native_build import load_packed_metal_lib
 
         t0 = time.perf_counter()
         self.model_dir = Path(model_dir).expanduser().resolve()
@@ -722,7 +718,7 @@ class PascalContinuousBatcher:
         job.done.set()
 
     def _loop(self) -> None:
-        from ygaraty.models.muse_dflash2 import _has_repetition_loop
+        from ygaraty.backends.native.muse_dflash2 import _has_repetition_loop
 
         avail = sorted(self.engine._prefill_progs.keys(), reverse=True)
         while True:
@@ -847,7 +843,7 @@ def pascal_generate(
     cancel_event: Any = None,
 ) -> dict[str, Any]:
     """Plain-text completion for `aspaslabs/pascal-mini-base` (single-slot convenience helper)."""
-    from ygaraty.models.muse_dflash2 import _has_repetition_loop
+    from ygaraty.backends.native.muse_dflash2 import _has_repetition_loop
 
     eos_id = tokenizer.token_to_id("<|endoftext|>")
     stops = {eos_id} if eos_id is not None else set()

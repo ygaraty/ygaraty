@@ -181,7 +181,7 @@ def lower_muse_glimmer_to_stage_ir(
     )
 
     if admission:
-        from ygaraty.backends.native.tape_stage import add_admission
+        from ygaraty.compiler.stage_ir import add_admission
         add_admission(builder, admission)
 
     def _st(buf_name: str, tensor_name: str) -> str:

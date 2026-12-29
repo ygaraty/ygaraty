@@ -708,7 +708,7 @@ class MultimodalSupportTests(unittest.TestCase):
             self.assertEqual(fake_stage.captured[1].shape[1], hidden)
 
     def test_qwen35_2b_and_4b_presets_and_vision_tapes(self):
-        from ygaraty.compiler.model_audit import audit_qwen35_preset
+        from ygaraty.bench.model_audit import audit_qwen35_preset
         from ygaraty.models.qwen import build_qwen_vision_tape, preset_manifest
 
         for name, expected_layers, expected_hidden in (

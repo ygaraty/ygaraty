@@ -849,7 +849,7 @@ def speculative_generate_m5(
 ) -> dict[str, Any]:
     """Run Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 speculative decoding on single-worker Metal."""
     from tokenizers import Tokenizer
-    from ygaraty.models.muse_glimmer_runner import MuseGlimmerStageEngine
+    from ygaraty.backends.native.muse_glimmer_runner import MuseGlimmerStageEngine
 
     ckpt = read_safetensors_dir(drafter_dir)
     dc = ckpt.config["dflash_config"]

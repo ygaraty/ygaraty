@@ -12,7 +12,6 @@ import sys
 import tempfile
 import time
 import webbrowser
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -180,49 +179,13 @@ class PlacementError(ValueError):
 def resident_profile(header, model):
     from ygaraty.compiler.gguf_planner import extract_gguf_profile
 
-    profile = extract_gguf_profile(header, context=model["context"])
+    profile = extract_gguf_profile(
+        header,
+        context=model["context"],
+        all_experts_resident=True,
+    )
     if profile.num_layers != model["layers"]:
         raise ValueError("Worker GGUF has unexpected geometry")
-    if profile.family == "inkling2":
-        cfg = header["config"]
-        weights = header["tensors"]
-        # Native Inkling uses one FP16 key/value pair per layer visit.
-        kv = 4 * cfg["head_dim"] * cfg["kv_heads"] * model["context"]
-        head = weights["output_res_query.weight"]["nbytes"]
-        if "output.weight" not in weights:
-            head += weights["token_embd.weight"]["nbytes"]
-        profile = replace(
-            profile,
-            embed_bytes=profile.embed_bytes
-            + weights["token_embd_norm.weight"]["nbytes"],
-            head_bytes=profile.head_bytes + head,
-            layers=tuple(
-                replace(
-                    layer,
-                    kv_per_slot_bytes=kv
-                    * (
-                        cfg["passes"]
-                        if cfg["loop_start"] <= layer.index < cfg["loop_end"]
-                        else 1
-                    ),
-                )
-                for layer in profile.layers
-            ),
-        )
-    # Native split images keep all experts resident. Only active_weight_bytes
-    # should scale with routed tokens, never the placement memory budget.
-    if profile.experts > 1:
-        profile = replace(
-            profile,
-            layers=tuple(
-                replace(
-                    layer,
-                    trunk_bytes=layer.trunk_bytes + layer.moe_bytes,
-                    moe_bytes=0,
-                )
-                for layer in profile.layers
-            ),
-        )
     return profile
 
 

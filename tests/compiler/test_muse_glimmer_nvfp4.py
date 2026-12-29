@@ -291,7 +291,7 @@ class TestMuseGlimmerNVFP4(unittest.TestCase):
         if platform.system() != "Darwin":
             return
         from ygaraty.compiler.kernel_registry import METAL_PACKED_DIR
-        from ygaraty.multimodal.metal_vision import load_packed_metal_lib
+        from ygaraty.backends.native.native_build import load_packed_metal_lib
 
         lib = load_packed_metal_lib()
         gpu = lib.yg_open()
@@ -398,7 +398,7 @@ class TestMuseGlimmerNVFP4(unittest.TestCase):
     @unittest.skipUnless(platform.system() == "Darwin", "Metal GPU parity test requires macOS")
     def test_live_metal_gpu_parity_end_to_end(self) -> None:
         """Compile Muse-Glimmer Metal kernels and verify 4-layer decode logits match CPU."""
-        from ygaraty.multimodal.metal_vision import load_packed_metal_lib
+        from ygaraty.backends.native.native_build import load_packed_metal_lib
 
         lib = load_packed_metal_lib()
         gpu = lib.yg_open()
@@ -662,7 +662,7 @@ class TestMuseGlimmerNVFP4(unittest.TestCase):
             server.server_close()
 
     def test_repetition_loop_guard(self) -> None:
-        from ygaraty.models.muse_dflash2 import _has_repetition_loop
+        from ygaraty.backends.native.muse_dflash2 import _has_repetition_loop
 
         # Normal varied token sequence does not trigger
         normal = list(range(100, 220))

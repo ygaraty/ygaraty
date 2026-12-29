@@ -225,6 +225,7 @@ def extract_gguf_profile(
     *,
     context: int | None = None,
     drafter_bytes: int = 0,
+    all_experts_resident: bool = False,
 ) -> ModelProfile:
     """Extract a ModelProfile directly from a GGUF manifest (no bundle needed)."""
     config = manifest.get("config") or {}
@@ -289,6 +290,18 @@ def extract_gguf_profile(
     if emb and emb.get("shape"):
         vocab = int(emb["shape"][0])
 
+    family = str(
+        config.get("family")
+        or ("qwen4" if ple_bytes > 0 or experts > 1 else "dense")
+    )
+    if family == "inkling2":
+        if "token_embd_norm.weight" in tensors:
+            embed_bytes += _tensor_nbytes(tensors["token_embd_norm.weight"])
+        if "output_res_query.weight" in tensors:
+            head_bytes += _tensor_nbytes(tensors["output_res_query.weight"])
+        if "output.weight" not in tensors and "token_embd.weight" in tensors:
+            head_bytes += _tensor_nbytes(tensors["token_embd.weight"])
+
     active_frac = (
         min(1.0, float(top_k) / float(experts))
         if experts > 1 and top_k >= 1
@@ -301,7 +314,18 @@ def extract_gguf_profile(
         t_bytes = trunk_by_layer[i]
         m_bytes = moe_by_layer[i]
         active = t_bytes + int(round(m_bytes * active_frac))
-        kv_bytes = _kv_per_slot_for_layer(config, is_rec, ctx, layer_idx=i)
+        if all_experts_resident and experts > 1:
+            t_bytes += m_bytes
+            m_bytes = 0
+        if family == "inkling2":
+            # Native Inkling uses one FP16 key/value pair per layer visit.
+            kv_base = 4 * int(config["head_dim"]) * int(config["kv_heads"]) * ctx
+            loop_start = int(config.get("loop_start", 0))
+            loop_end = int(config.get("loop_end", 0))
+            passes = int(config.get("passes", 1))
+            kv_bytes = kv_base * (passes if loop_start <= i < loop_end else 1)
+        else:
+            kv_bytes = _kv_per_slot_for_layer(config, is_rec, ctx, layer_idx=i)
         layers.append(
             LayerProfile(
                 index=i,
@@ -313,10 +337,6 @@ def extract_gguf_profile(
             )
         )
 
-    family = str(
-        config.get("family")
-        or ("qwen4" if ple_bytes > 0 or experts > 1 else "dense")
-    )
     return ModelProfile(
         family=family,
         layers=tuple(layers),

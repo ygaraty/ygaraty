@@ -14,14 +14,12 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from ygaraty.models.qwen.qwen4_tape import build_qwen4_tape
-
 from .arena import allocate_arena
 from .kernel_registry import DENSE_GEMV
 from .shapes import ShapeTape
-from .stage_ir import StageImageV2Builder, _ceildiv
+from .stage_ir import StageImageV2Builder, _ceildiv, add_admission
 
-__all__ = ["build_qwen4_tape", "lower_tape_to_stage_ir"]
+__all__ = ["lower_tape_to_stage_ir"]
 
 
 def lower_tape_to_stage_ir(
@@ -63,7 +61,6 @@ def lower_tape_to_stage_ir(
     )
 
     if admission:
-        from ygaraty.backends.native.tape_stage import add_admission
         add_admission(builder, admission)
 
     def _gguf(buf_name: str, tensor_name: str | None) -> str | None:

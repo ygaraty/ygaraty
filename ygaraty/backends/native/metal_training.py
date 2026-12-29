@@ -345,8 +345,8 @@ def _state_refs(plan):
     }
 
 
-class MetalTrainingExecutor:
-    """Native Metal / Vulkan GPU executor for full-round resident Tape training."""
+class NativeTrainingExecutor:
+    """Native Metal / Vulkan / ROCm HIP GPU executor for resident Tape training."""
 
     def __init__(self, *, mixed_precision: bool = False, backend: str = "auto"):
         env_backend = os.environ.get("YGARATY_NATIVE_BACKEND", "").strip().lower()
@@ -1101,3 +1101,7 @@ class MetalTrainingExecutor:
             raise RuntimeError(f"Compiled GPU step failed with code {rc}")
         self._download_arena(compiled["loss_offset"], 1)
         return float(compiled["arena_np"][compiled["loss_offset"]]), dt
+
+
+# Backwards-compatible alias for callers importing MetalTrainingExecutor.
+MetalTrainingExecutor = NativeTrainingExecutor

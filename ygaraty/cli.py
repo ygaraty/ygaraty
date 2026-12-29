@@ -121,7 +121,7 @@ def main(argv=None):
         "muse-glimmer-1.5-30b-nvfp4",
         "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
     ):
-        from ygaraty.models.muse_glimmer_runner import pull_muse_glimmer_nvfp4
+        from ygaraty.backends.native.muse_glimmer_runner import pull_muse_glimmer_nvfp4
 
         pull_muse_glimmer_nvfp4(include_drafter="--no-drafter" not in args[2:])
         return 0
@@ -130,7 +130,7 @@ def main(argv=None):
         "pascal-mini-base",
         "aspaslabs/pascal-mini-base",
     ):
-        from ygaraty.models.pascal_runner import pull_pascal_mini_base
+        from ygaraty.backends.native.pascal_runner import pull_pascal_mini_base
 
         pull_pascal_mini_base()
         return 0

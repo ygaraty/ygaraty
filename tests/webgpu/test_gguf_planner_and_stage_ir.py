@@ -379,10 +379,8 @@ def test_unified_shapetape_and_arena_allocator_for_training_and_inference():
     from ygaraty.backends.webgpu.graph import ShapeTape as WebgpuShapeTape
     from ygaraty.compiler.arena import allocate_arena
     from ygaraty.compiler.shapes import ShapeTape as CompilerShapeTape
-    from ygaraty.compiler.tape_inference import (
-        build_qwen4_tape,
-        lower_tape_to_stage_ir,
-    )
+    from ygaraty.compiler.tape_inference import lower_tape_to_stage_ir
+    from ygaraty.models.qwen import build_qwen4_tape
 
     # Single unified ShapeTape across compiler and webgpu
     assert WebgpuShapeTape is CompilerShapeTape

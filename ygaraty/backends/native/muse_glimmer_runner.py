@@ -31,6 +31,10 @@ from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 
+from ygaraty.backends.native.native_build import (
+    load_packed_metal_lib,
+    load_packed_vulkan_lib,
+)
 from ygaraty.compiler.kernel_registry import METAL_PACKED_DIR
 from ygaraty.models.muse_glimmer_tape import (
     compile_muse_glimmer_stage,
@@ -39,107 +43,6 @@ from ygaraty.models.muse_glimmer_tape import (
 
 _YG_CMD_DISPATCH = 0
 _YG_CMD_PUSH_4 = 4
-_VULKAN_BUILD_LOCK = threading.Lock()
-_CACHED_VULKAN_LIB: ctypes.CDLL | None = None
-
-
-def load_packed_vulkan_lib() -> ctypes.CDLL:
-    """Compile (cached) and load `libygaraty_packed_vulkan.so` from `vulkan_device.cpp`."""
-    global _CACHED_VULKAN_LIB
-    if _CACHED_VULKAN_LIB is not None:
-        return _CACHED_VULKAN_LIB
-
-    with _VULKAN_BUILD_LOCK:
-        if _CACHED_VULKAN_LIB is not None:
-            return _CACHED_VULKAN_LIB
-
-        src = (
-            Path(__file__).resolve().parents[1]
-            / "backends"
-            / "native"
-            / "agent"
-            / "vulkan_device.cpp"
-        )
-        h = hashlib.sha256(src.read_bytes()).hexdigest()[:16]
-        base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-        so_path = base / "ygaraty" / "native" / f"muse-vulkan-{h}" / "libygaraty_packed_vulkan.so"
-        if not so_path.is_file():
-            so_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = so_path.with_suffix(".tmp.so")
-            cmd = [
-                "c++",
-                "-std=c++17",
-                "-O2",
-                "-shared",
-                "-fPIC",
-                "-Wno-missing-field-initializers",
-                "-pthread",
-                str(src),
-                "-lvulkan",
-                "-ldl",
-                "-o",
-                str(tmp),
-            ]
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            if res.returncode != 0:
-                raise RuntimeError(f"Failed to build libygaraty_packed_vulkan.so: {res.stderr.strip()}")
-            tmp.replace(so_path)
-
-        lib = ctypes.CDLL(str(so_path))
-        lib.yg_open.argtypes = []
-        lib.yg_open.restype = ctypes.c_void_p
-        lib.yg_close.argtypes = [ctypes.c_void_p]
-        lib.yg_close.restype = None
-        lib.yg_name.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
-        lib.yg_name.restype = None
-        lib.yg_buffer.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32]
-        lib.yg_buffer.restype = ctypes.c_uint32
-        lib.yg_release_buffer.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-        lib.yg_release_buffer.restype = None
-        lib.yg_write.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-        ]
-        lib.yg_write.restype = ctypes.c_int
-        lib.yg_wait.argtypes = [ctypes.c_void_p]
-        lib.yg_wait.restype = ctypes.c_int
-        lib.yg_map.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-        ]
-        lib.yg_map.restype = ctypes.c_int
-        lib.yg_spirv.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.c_size_t,
-            ctypes.c_char_p,
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.c_uint32,
-        ]
-        lib.yg_spirv.restype = ctypes.c_uint32
-        lib.yg_bind.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.c_uint32,
-        ]
-        lib.yg_bind.restype = ctypes.c_uint32
-        lib.yg_execute.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.c_uint32,
-            ctypes.c_int,
-            ctypes.POINTER(ctypes.c_double),
-        ]
-        lib.yg_execute.restype = ctypes.c_int
-
-        _CACHED_VULKAN_LIB = lib
-        return lib
 
 
 def _sample_logits(logits: np.ndarray, *, temperature: float = 0.0, top_p: float = 0.95) -> int:
@@ -210,7 +113,6 @@ class MuseGlimmerStageEngine:
         if self.backend == "vulkan":
             self.lib = load_packed_vulkan_lib()
         else:
-            from ygaraty.multimodal.metal_vision import load_packed_metal_lib
             self.lib = load_packed_metal_lib()
 
         self.gpu = self.lib.yg_open()

@@ -180,7 +180,7 @@ class MuseSession:
         on_text: Any = None,
         cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
-        from ygaraty.models.muse_dflash2 import run_local_session_generate
+        from ygaraty.backends.native.muse_dflash2 import run_local_session_generate
 
         messages = data.get("messages") or []
         if not isinstance(messages, list):
@@ -519,7 +519,7 @@ def _resolve_muse_dir(args: Any) -> Path:
         Path.home() / ".cache" / "ygaraty" / "models" / "Muse-Glimmer-1.5-30B-NVFP4"
     )
     if not (default_dir / "model.safetensors.index.json").is_file():
-        from ygaraty.models.muse_glimmer_runner import pull_muse_glimmer_nvfp4
+        from ygaraty.backends.native.muse_glimmer_runner import pull_muse_glimmer_nvfp4
 
         stage("Model", "Downloading Muse-Glimmer-1.5-30B-NVFP4")
         pull_muse_glimmer_nvfp4(default_dir, include_drafter=True)
@@ -539,8 +539,8 @@ def load_muse_session(
 ) -> MuseSession:
     from tokenizers import Tokenizer
     from ygaraty.backends.webgpu.checkpoints.safetensors_index import read_safetensors_dir
-    from ygaraty.models.muse_dflash2 import MuseDFlash2Drafter
-    from ygaraty.models.muse_glimmer_runner import (
+    from ygaraty.backends.native.muse_dflash2 import MuseDFlash2Drafter
+    from ygaraty.backends.native.muse_glimmer_runner import (
         MuseGlimmerStageEngine,
         _detect_m5_metal4,
     )

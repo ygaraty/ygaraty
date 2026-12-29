@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import os
 import platform
@@ -9,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -262,3 +264,180 @@ def ensure_qwen4_worker_binary(
         shutil.rmtree(tmp, ignore_errors=True)
         return None
     return binary if binary.is_file() else None
+
+
+_PACKED_METAL_LOCK = threading.Lock()
+_CACHED_PACKED_METAL: ctypes.CDLL | None = None
+_PACKED_VULKAN_LOCK = threading.Lock()
+_CACHED_PACKED_VULKAN: ctypes.CDLL | None = None
+
+
+def _bind_common_yg_api(lib: ctypes.CDLL) -> None:
+    lib.yg_open.argtypes = []
+    lib.yg_open.restype = ctypes.c_void_p
+    lib.yg_close.argtypes = [ctypes.c_void_p]
+    lib.yg_close.restype = None
+    lib.yg_name.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.yg_name.restype = None
+    lib.yg_buffer.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32]
+    lib.yg_buffer.restype = ctypes.c_uint32
+    lib.yg_release_buffer.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    lib.yg_release_buffer.restype = None
+    lib.yg_write.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+    ]
+    lib.yg_write.restype = ctypes.c_int
+    lib.yg_wait.argtypes = [ctypes.c_void_p]
+    lib.yg_wait.restype = ctypes.c_int
+    lib.yg_map.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+    ]
+    lib.yg_map.restype = ctypes.c_int
+    lib.yg_bind.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_uint32,
+    ]
+    lib.yg_bind.restype = ctypes.c_uint32
+    lib.yg_execute.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_uint32,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    lib.yg_execute.restype = ctypes.c_int
+
+
+def load_packed_metal_lib() -> ctypes.CDLL:
+    """Compile (cached) and load `libygaraty_packed_metal.dylib` from `packed_metal.m`."""
+    global _CACHED_PACKED_METAL
+    if _CACHED_PACKED_METAL is not None:
+        return _CACHED_PACKED_METAL
+    if platform.system() != "Darwin":
+        raise RuntimeError(
+            "libygaraty_packed_metal.dylib is only supported on macOS Apple Silicon"
+        )
+    with _PACKED_METAL_LOCK:
+        if _CACHED_PACKED_METAL is not None:
+            return _CACHED_PACKED_METAL
+        src = NATIVE_DIR / "agent" / "packed_metal.m"
+        h = hashlib.sha256(src.read_bytes()).hexdigest()[:16]
+        dylib = (
+            default_cache_root()
+            / f"packed-metal-{h}"
+            / "libygaraty_packed_metal.dylib"
+        )
+        if not dylib.is_file():
+            dylib.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dylib.with_suffix(".tmp.dylib")
+            cmd = [
+                "clang",
+                "-O2",
+                "-shared",
+                "-fPIC",
+                "-fobjc-arc",
+                "-framework",
+                "Foundation",
+                "-framework",
+                "Metal",
+                str(src),
+                "-o",
+                str(tmp),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f"Failed to build libygaraty_packed_metal.dylib: {res.stderr.strip()}"
+                )
+            tmp.replace(dylib)
+
+        lib = ctypes.CDLL(str(dylib))
+        _bind_common_yg_api(lib)
+        lib.metal_pipeline.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_uint32,
+        ]
+        lib.metal_pipeline.restype = ctypes.c_uint32
+        lib.yg_execute_profiled.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.yg_execute_profiled.restype = ctypes.c_int
+        if hasattr(lib, "metal_flush_archive"):
+            lib.metal_flush_archive.argtypes = [ctypes.c_void_p]
+            lib.metal_flush_archive.restype = None
+        _CACHED_PACKED_METAL = lib
+        return lib
+
+
+def load_packed_vulkan_lib() -> ctypes.CDLL:
+    """Compile (cached) and load `libygaraty_packed_vulkan.so` from `vulkan_device.cpp`."""
+    global _CACHED_PACKED_VULKAN
+    if _CACHED_PACKED_VULKAN is not None:
+        return _CACHED_PACKED_VULKAN
+    with _PACKED_VULKAN_LOCK:
+        if _CACHED_PACKED_VULKAN is not None:
+            return _CACHED_PACKED_VULKAN
+        src = NATIVE_DIR / "agent" / "vulkan_device.cpp"
+        h = hashlib.sha256(src.read_bytes()).hexdigest()[:16]
+        so_path = (
+            default_cache_root()
+            / f"packed-vulkan-{h}"
+            / "libygaraty_packed_vulkan.so"
+        )
+        if not so_path.is_file():
+            so_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = so_path.with_suffix(".tmp.so")
+            cmd = [
+                "c++",
+                "-std=c++17",
+                "-O2",
+                "-shared",
+                "-fPIC",
+                "-Wno-missing-field-initializers",
+                "-pthread",
+                str(src),
+                "-lvulkan",
+                "-ldl",
+                "-o",
+                str(tmp),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f"Failed to build libygaraty_packed_vulkan.so: {res.stderr.strip()}"
+                )
+            tmp.replace(so_path)
+
+        lib = ctypes.CDLL(str(so_path))
+        _bind_common_yg_api(lib)
+        lib.yg_spirv.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_uint32,
+        ]
+        lib.yg_spirv.restype = ctypes.c_uint32
+        _CACHED_PACKED_VULKAN = lib
+        return lib

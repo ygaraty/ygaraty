@@ -223,7 +223,7 @@ def lower_inkling2_to_stage_ir(
     builder.data["x"] = builder.names["x"]
     builder.data["token"] = builder.names["token"]
     if admission:
-        from ygaraty.backends.native.tape_stage import add_admission
+        from ygaraty.compiler.stage_ir import add_admission
         add_admission(builder, admission)
 
     decode_program: list[dict[str, Any]] = []

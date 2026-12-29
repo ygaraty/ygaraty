@@ -58,7 +58,7 @@ class PascalSession:
         slots: int | None = None,
         model_id: str = MODEL_ID,
     ) -> None:
-        from ygaraty.models.pascal_runner import PascalContinuousBatcher
+        from ygaraty.backends.native.pascal_runner import PascalContinuousBatcher
 
         self.engine = engine
         self.tokenizer = tokenizer
@@ -178,7 +178,7 @@ class PascalSession:
         on_text: Any = None,
         cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
-        from ygaraty.models.pascal_runner import pascal_generate
+        from ygaraty.backends.native.pascal_runner import pascal_generate
 
         messages = data.get("messages") or []
         if not isinstance(messages, list):
@@ -296,7 +296,7 @@ def _resolve_pascal_dir(args: Any) -> Path:
         return p.parent if p.is_file() else p
     default_dir = Path.home() / ".cache" / "ygaraty" / "models" / "pascal-mini-base"
     if not (default_dir / "model.safetensors").is_file():
-        from ygaraty.models.pascal_runner import pull_pascal_mini_base
+        from ygaraty.backends.native.pascal_runner import pull_pascal_mini_base
 
         stage("Model", "Downloading aspaslabs/pascal-mini-base")
         pull_pascal_mini_base(default_dir)
@@ -314,7 +314,7 @@ def load_pascal_session(
     num_loops: int | None = None,
 ) -> PascalSession:
     from tokenizers import Tokenizer
-    from ygaraty.models.pascal_runner import PascalMetalEngine
+    from ygaraty.backends.native.pascal_runner import PascalMetalEngine
 
     model_dir = Path(model_dir).expanduser().resolve()
     engine = PascalMetalEngine(
