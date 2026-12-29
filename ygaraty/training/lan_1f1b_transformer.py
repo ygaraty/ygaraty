@@ -69,14 +69,52 @@ def init_full_transformer_weights(
     return weights
 
 
+def plan_pipeline_stages(
+    spec: PipelineModelSpec,
+    meshes,
+    *,
+    inter_link_gb_s: float = 1.0,
+) -> list[tuple[int, int]]:
+    """Use `compiler.planners.training_planner.plan_inter_op_dp` to partition layers."""
+    from ygaraty.compiler.planners.training_planner import (
+        TrainingModelSpec,
+        plan_inter_op_dp,
+    )
+
+    t_spec = TrainingModelSpec(
+        name="PipelineCausalTransformer",
+        num_layers=spec.layers,
+        hidden=spec.hidden,
+        ffn_hidden=spec.ffn,
+        heads=spec.heads,
+        vocab=spec.vocab,
+        seq_len=spec.seq_len,
+        global_batch=spec.micro_batch * spec.num_microbatches,
+        mixed_precision=True,
+        optimizer="adam",
+    )
+    island_plan = plan_inter_op_dp(
+        t_spec,
+        list(meshes),
+        inter_stage_bw_gb_s=inter_link_gb_s,
+        microbatch_candidates=(spec.num_microbatches,),
+    )
+    if island_plan is not None and island_plan.stages:
+        return [(s.first_layer, s.last_layer) for s in island_plan.stages]
+    return partition_layers(spec.layers, len(meshes))
+
+
 def partition_layers(
     total_layers: int,
     num_stages: int,
     *,
     stage_counts: list[int] | None = None,
     stage_capacities: list[float] | None = None,
+    stage_plans=None,
 ) -> list[tuple[int, int]]:
-    """Partition layers equally, by explicit counts, or by Alpa GPU capacity weights."""
+    """Partition layers from an Alpa `PipelineStagePlan`, explicit counts, or capacities."""
+    if stage_plans is not None:
+        return [(int(s.first_layer), int(s.last_layer)) for s in stage_plans]
     if stage_counts is not None:
         if len(stage_counts) != num_stages or sum(stage_counts) != total_layers or any(c < 1 for c in stage_counts):
             raise ValueError(f"Invalid layer split {stage_counts} for {total_layers} layers / {num_stages} stages")
@@ -156,19 +194,22 @@ def build_stage_plan(
         constants["h_in"] = np.zeros((BT, D), dtype=np.float32)
         cur = "h_in"
 
+    from ygaraty.training.transformer_graph import (
+        emit_causal_block_bwd,
+        emit_causal_block_fwd,
+    )
+
     for l in range(l0, l1):
-        p = f"l{l}_"
-        tasks.append(Task(f"ln1_{l}", "layer_norm", [Input(cur), Input(f"{p}ln1_g"), Input(f"{p}ln1_b")], (BT, D), {"epsilon": 1e-5}))
-        tasks.append(Task(f"qkv_{l}", "matmul", [Input(f"ln1_{l}"), Input(f"{p}wqkv")], (BT, 3 * D)))
-        tasks.append(Task(f"ctx_{l}", "mha_causal_fwd", [Input(f"qkv_{l}")], (BT, D), {"seq_len": spec.seq_len, "head_dim": Dh, "scale": scale}))
-        tasks.append(Task(f"ao_{l}", "matmul", [Input(f"ctx_{l}"), Input(f"{p}wo")], (BT, D)))
-        tasks.append(Task(f"res1_{l}", "add", [Input(cur), Input(f"ao_{l}")], (BT, D)))
-        tasks.append(Task(f"ln2_{l}", "layer_norm", [Input(f"res1_{l}"), Input(f"{p}ln2_g"), Input(f"{p}ln2_b")], (BT, D), {"epsilon": 1e-5}))
-        tasks.append(Task(f"ff1_{l}", "matmul", [Input(f"ln2_{l}"), Input(f"{p}w1")], (BT, FFN)))
-        tasks.append(Task(f"act_{l}", "relu", [Input(f"ff1_{l}")], (BT, FFN)))
-        tasks.append(Task(f"ff2_{l}", "matmul", [Input(f"act_{l}"), Input(f"{p}w2")], (BT, D)))
-        tasks.append(Task(f"h_{l+1}", "add", [Input(f"res1_{l}"), Input(f"ff2_{l}")], (BT, D)))
-        cur = f"h_{l+1}"
+        cur = emit_causal_block_fwd(
+            tasks,
+            l,
+            cur,
+            bt=BT,
+            seq_len=spec.seq_len,
+            hidden=D,
+            ffn=FFN,
+            heads=spec.heads,
+        )
 
     grads: dict[str, str] = {}
     if is_last:
@@ -198,42 +239,19 @@ def build_stage_plan(
         d_cur = "dh_out"
 
     for l in range(l1 - 1, l0 - 1, -1):
-        p = f"l{l}_"
-        h_prev = ("h_in" if (not is_first and l == l0) else f"h_{l}")
-        tasks.append(Task(f"act_t_{l}", "transpose", [Input(f"act_{l}")], (FFN, BT)))
-        tasks.append(Task(f"g_{p}w2", "matmul", [Input(f"act_t_{l}"), Input(d_cur)], (FFN, D)))
-        grads[f"{p}w2"] = f"g_{p}w2"
-        tasks.append(Task(f"w2_t_{l}", "transpose", [Input(f"{p}w2")], (D, FFN)))
-        tasks.append(Task(f"d_act_{l}", "matmul", [Input(d_cur), Input(f"w2_t_{l}")], (BT, FFN)))
-        tasks.append(Task(f"d_ff1_{l}", "relu_backward", [Input(f"ff1_{l}"), Input(f"d_act_{l}")], (BT, FFN)))
-        tasks.append(Task(f"ln2_t_{l}", "transpose", [Input(f"ln2_{l}")], (D, BT)))
-        tasks.append(Task(f"g_{p}w1", "matmul", [Input(f"ln2_t_{l}"), Input(f"d_ff1_{l}")], (D, FFN)))
-        grads[f"{p}w1"] = f"g_{p}w1"
-        tasks.append(Task(f"w1_t_{l}", "transpose", [Input(f"{p}w1")], (FFN, D)))
-        tasks.append(Task(f"d_ln2_{l}", "matmul", [Input(f"d_ff1_{l}"), Input(f"w1_t_{l}")], (BT, D)))
-        tasks.append(Task(f"d_res1_ln2_{l}", "layer_norm_backward", [Input(f"res1_{l}"), Input(f"{p}ln2_g"), Input(f"d_ln2_{l}")], (BT, D), {"epsilon": 1e-5, "index": 0}))
-        tasks.append(Task(f"g_{p}ln2_g", "layer_norm_backward", [Input(f"res1_{l}"), Input(f"{p}ln2_g"), Input(f"d_ln2_{l}")], (1, D), {"epsilon": 1e-5, "index": 1}))
-        tasks.append(Task(f"g_{p}ln2_b", "layer_norm_backward", [Input(f"res1_{l}"), Input(f"{p}ln2_g"), Input(f"d_ln2_{l}")], (1, D), {"epsilon": 1e-5, "index": 2}))
-        grads[f"{p}ln2_g"], grads[f"{p}ln2_b"] = f"g_{p}ln2_g", f"g_{p}ln2_b"
-        tasks.append(Task(f"d_res1_{l}", "add", [Input(d_cur), Input(f"d_res1_ln2_{l}")], (BT, D)))
-
-        tasks.append(Task(f"ctx_t_{l}", "transpose", [Input(f"ctx_{l}")], (D, BT)))
-        tasks.append(Task(f"g_{p}wo", "matmul", [Input(f"ctx_t_{l}"), Input(f"d_res1_{l}")], (D, D)))
-        grads[f"{p}wo"] = f"g_{p}wo"
-        tasks.append(Task(f"wo_t_{l}", "transpose", [Input(f"{p}wo")], (D, D)))
-        tasks.append(Task(f"d_ctx_{l}", "matmul", [Input(f"d_res1_{l}"), Input(f"wo_t_{l}")], (BT, D)))
-        tasks.append(Task(f"d_qkv_{l}", "mha_causal_bwd", [Input(f"qkv_{l}"), Input(f"d_ctx_{l}")], (BT, 3 * D), {"seq_len": spec.seq_len, "head_dim": Dh, "scale": scale}))
-        tasks.append(Task(f"ln1_t_{l}", "transpose", [Input(f"ln1_{l}")], (D, BT)))
-        tasks.append(Task(f"g_{p}wqkv", "matmul", [Input(f"ln1_t_{l}"), Input(f"d_qkv_{l}")], (D, 3 * D)))
-        grads[f"{p}wqkv"] = f"g_{p}wqkv"
-        tasks.append(Task(f"wqkv_t_{l}", "transpose", [Input(f"{p}wqkv")], (3 * D, D)))
-        tasks.append(Task(f"d_ln1_{l}", "matmul", [Input(f"d_qkv_{l}"), Input(f"wqkv_t_{l}")], (BT, D)))
-        tasks.append(Task(f"d_h_ln1_{l}", "layer_norm_backward", [Input(h_prev), Input(f"{p}ln1_g"), Input(f"d_ln1_{l}")], (BT, D), {"epsilon": 1e-5, "index": 0}))
-        tasks.append(Task(f"g_{p}ln1_g", "layer_norm_backward", [Input(h_prev), Input(f"{p}ln1_g"), Input(f"d_ln1_{l}")], (1, D), {"epsilon": 1e-5, "index": 1}))
-        tasks.append(Task(f"g_{p}ln1_b", "layer_norm_backward", [Input(h_prev), Input(f"{p}ln1_g"), Input(f"d_ln1_{l}")], (1, D), {"epsilon": 1e-5, "index": 2}))
-        grads[f"{p}ln1_g"], grads[f"{p}ln1_b"] = f"g_{p}ln1_g", f"g_{p}ln1_b"
-        tasks.append(Task(f"d_h_{l}", "add", [Input(f"d_res1_{l}"), Input(f"d_h_ln1_{l}")], (BT, D)))
-        d_cur = f"d_h_{l}"
+        h_prev = "h_in" if (not is_first and l == l0) else f"h_{l}"
+        d_cur = emit_causal_block_bwd(
+            tasks,
+            grads,
+            l,
+            h_prev,
+            d_cur,
+            bt=BT,
+            seq_len=spec.seq_len,
+            hidden=D,
+            ffn=FFN,
+            heads=spec.heads,
+        )
 
     dh_in_id: str | None = None
     if is_first:

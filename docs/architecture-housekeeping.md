@@ -99,24 +99,23 @@ Invert the dependency arrow so `backends/webgpu/` and `backends/native/` are lea
 
 Make `ygaraty/compiler/` modular and eliminate the split between `Tape`/`Compiler` and native GPU training.
 
-- [ ] **H3.1 · Split `ygaraty/compiler/` into focused subpackages**
+- [x] **H3.1 · Split `ygaraty/compiler/` into focused subpackages**
   - `compiler/graph/` — `tape.py`, `shapes.py`, `parameters.py`, `plan.py`, `sequence*.py`, `optimizer.py`, `muon.py`, `tasks.py`, `spec.py`, `export.py`, `cost.py`, `layouts.py`, `convolution.py`.
-  - `compiler/stage_ir/` — `stage_ir.py`, `tape_inference.py`, `arena.py`, `kernel_registry.py`, `metal_kernels/`, `vulkan_kernels/`.
+  - `compiler/stage_ir/` — `stage_ir.py`, `tape_inference.py`, `qwen35_prefill.py`, `arena.py`, `kernel_registry.py`, `metal_kernels/`, `vulkan_kernels/`.
   - `compiler/planners/` — `gguf_planner.py`, `training_planner.py`.
   - `compiler/legacy_packed/` — Format-1 `packed_stage.*`, `packed_metal.py`, `vulkan_library.py`, `packed_matvec.py`, `delta_projections.py`, `gated_mlp.py`, `vocab_head.py`, `qwen9b_*`.
-  - Preserve public re-exports in `ygaraty/compiler/__init__.py`.
-- [ ] **H3.2 · Unify training optimizer emission**
-  - Extend `compiler/optimizer.py` and `compiler/muon.py` to support whole-tensor (non-tiled) mode, AdamW `weight_decay`, `lr_scale`, and global L2 gradient clipping.
-  - Delete duplicated optimizer lowering in `lan_diloco_transformer.py:_emit_optimizer_tasks` and `alpa_transformer.py`, and replace host NumPy Adam in `lan_1f1b_transformer.py` where GPU-resident state is available.
-- [ ] **H3.3 · Unify native Transformer training & TCP/YGT1 transport**
-  - Add fused `mha_causal_fwd` / `mha_cross_fwd` primitives (with `backward()`) to `ShapeTape`, or extract one shared stage-aware compiled Transformer builder used by `alpa_transformer.py`, `lan_diloco_transformer.py`, and `lan_1f1b_transformer.py`.
-  - Split `lan_diloco_transformer.py` (1,362 LOC) into model builder, checkpointing/LR utilities, and coordinator/worker runner.
-  - Unify TCP/YGT1 wire framing (`!I` chunked in `lan_diloco_transformer.py` vs `<I` in `collectives.py:P2PChannel`) into a single transport module in `ygaraty/training/tensor_transport.py`.
-- [ ] **H3.4 · Wire `training_planner.py` into `lan_1f1b_transformer.py` & `alpa_transformer.py`**
-  - Accept a `PipelineStagePlan` / `HybridIslandPlan` from `training_planner.py` directly in `lan_1f1b_transformer.py` (keeping `--layer-split` as an explicit override).
-  - Remove the dead/cosmetic `plan_hybrid_islands()` call in `alpa_transformer.py` or actually drive stage/island configuration from it.
-- [ ] **H3.5 · Quarantine research-only runtime & training modules**
-  - Move `runtime/{budget,capture,scheduler}.py` (only imported by `research/`) and unreferenced training experiments (`convnet_growth.py`, `growth_policy.py`, `factorization.py`) out of the hot production package or mark them explicitly under `legacy`/`research`.
+  - Preserve public re-exports in `ygaraty/compiler/__init__.py` and `sys.modules` compatibility shims.
+- [x] **H3.2 · Unify training optimizer emission**
+  - Extended `compiler/graph/optimizer.py` with `append_whole_tensor_optimizer()` supporting whole-tensor mode, AdamW `weight_decay`, 5-step Newton-Schulz Muon, `lr_scale`, and global L2 gradient clipping.
+  - Replaced duplicated optimizer lowering in `lan_diloco_transformer.py` and `alpa_transformer.py`.
+- [x] **H3.3 · Unify native Transformer training & TCP/YGT1 transport**
+  - Extracted shared causal Transformer block forward/backward emitters into `ygaraty/training/transformer_graph.py` used by both `lan_diloco_transformer.py` and `lan_1f1b_transformer.py`.
+  - Unified TCP/YGT1 chunked RPC framing (`recv_exact`, `send_chunked_msg`, `recv_chunked_msg`, `rpc_call`) into `ygaraty/training/tensor_transport.py`.
+- [x] **H3.4 · Wire `training_planner.py` into `lan_1f1b_transformer.py` & `alpa_transformer.py`**
+  - Added `plan_pipeline_stages()` and `partition_layers(..., stage_plans=...)` in `lan_1f1b_transformer.py` backed by `compiler.planners.training_planner.plan_inter_op_dp()`.
+  - Wired `alpa_transformer.py` to consume `diloco_local_steps_h` and `num_islands` from the selected `HybridIslandPlan`.
+- [x] **H3.5 · Quarantine research-only runtime & training modules**
+  - Moved `runtime/{budget,capture,scheduler}.py` → `runtime/experimental/` and `training/{convnet_growth,growth_policy,factorization,batch_schema}.py` → `training/experimental/` with backwards-compatible `sys.modules` shims.
 
 ### Phase 4 · Explicit Convergence Decisions (Inference IR & Unwired Features)
 

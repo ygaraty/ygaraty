@@ -1,7 +1,7 @@
 // Offline recorder for the portable WebGPU image.
 import fs from 'node:fs';
 import path from 'node:path';
-import {recordStage} from '../../../compiler/packed_stage.mjs';
+import {recordStage} from '../../../compiler/legacy_packed/packed_stage.mjs';
 
 const [bundle, output, index="0", preparedManifest] = process.argv.slice(2);
 const data = JSON.parse(fs.readFileSync(bundle));
