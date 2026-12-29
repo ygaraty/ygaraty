@@ -2,7 +2,7 @@
 import ctypes
 import os
 
-from ..webgpu._legacy.join_capabilities import matching_stages
+from ygaraty.serving.join_capabilities import matching_stages
 from .qwen35_context import VERIFIED, WINDOW, stage_identity
 
 

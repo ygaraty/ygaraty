@@ -24,7 +24,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from ygaraty.backends.webgpu.checkpoints.safetensors_index import read_safetensors_dir
+from ygaraty.checkpoints.safetensors_index import read_safetensors_dir
 from ygaraty.compiler.kernel_registry import link_stage_image
 from ygaraty.compiler.stage_ir import StageImageV2Builder, _ceildiv
 

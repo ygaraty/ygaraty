@@ -28,7 +28,7 @@ def inspect_bienenelfe_gguf(
     path: str | Path, *, context: int = 16384
 ) -> dict[str, Any]:
     """Read raw Bienenelfe-1 GGUF headers directly into a StageImageV2 manifest."""
-    from ygaraty.backends.webgpu.checkpoints import gguf_remote
+    from ygaraty.checkpoints import gguf_remote
 
     p = Path(path).expanduser().resolve()
     expected = [p.with_name(n) for n in gguf_remote.split_names(p.name)]

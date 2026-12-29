@@ -78,22 +78,22 @@ Low-risk, high-signal cleanups that fix immediate bugs, misleading names, and up
 
 Invert the dependency arrow so `backends/webgpu/` and `backends/native/` are leaf backends under a shared control plane.
 
-- [ ] **H2.1 · Extract `ygaraty/checkpoints/` from `ygaraty/backends/webgpu/checkpoints/`**
+- [x] **H2.1 · Extract `ygaraty/checkpoints/` from `ygaraty/backends/webgpu/checkpoints/`**
   - Move GGUF/safetensors readers, family metadata, chat templates, and tokenizer adapters into a backend-neutral `ygaraty/checkpoints/` package.
   - Keep compatibility shims in `ygaraty/backends/webgpu/checkpoints/` during transition, then migrate all imports in `models/`, `multimodal/`, and `backends/native/`.
-- [ ] **H2.2 · Extract `ygaraty/serving/` from `ygaraty/backends/webgpu/`**
+- [x] **H2.2 · Extract `ygaraty/serving/` from `ygaraty/backends/webgpu/`**
   - Move backend-neutral CLI, launcher, daemon, managed sessions, SSH fleet (`remotes.py`, `split_run.py`, `remote_peer.py`), terminal chat, history, profiles, model registry (`model_registry.py`, `models.toml`), and coordinator (`server.py`, `http_api.py`).
   - Promote live modules out of `backends/webgpu/_legacy/` (`qwen_protocol.py`, `conversations.py`, `chat_slots.py`, `transport.py`, `prepared.py`, `join_capabilities.py`) into `ygaraty/serving/` and retire the misleading `_legacy/` name.
   - Keep `ygaraty/backends/webgpu/` focused strictly on browser WebGPU assets, `distribution.py`, and WebGPU backend adapters.
-- [ ] **H2.3 · Unify the 4 OpenAI/Chat HTTP servers via `backend_contracts`**
-  - Define a single shared HTTP host (`ygaraty/serving/server.py` + `http_api.py`) backed by `ygaraty/backend_contracts`.
+- [x] **H2.3 · Unify the 4 OpenAI/Chat HTTP servers via `backend_contracts`**
+  - Define a single shared HTTP host (`ygaraty/serving/native_http.py` alongside `ygaraty/serving/server.py` + `http_api.py`) backed by `ygaraty/backend_contracts`.
   - Implement thin session adapters for `StandardSession`, `Qwen4Session`, `MuseSession`, and `PascalSession`.
   - Delete duplicated `ThreadingHTTPServer` / CORS / Bearer auth / SSE / `/chat` asset handlers in `qwen4_session.py`, `muse_launch.py`, `pascal_launch.py`, and `muse_glimmer_runner.py`.
-- [ ] **H2.4 · Organize `ygaraty/backends/native/` into subpackages**
+- [x] **H2.4 · Organize `ygaraty/backends/native/` into subpackages**
   - `backends/native/agent/` — C contributor binaries & device drivers (`agent.c`, `packed_metal.m`, `vulkan_device.cpp`).
-  - `backends/native/training/` — `training_executor.py`, `metal_training.*`, `vulkan_training.*`, `hip_training.hip`.
-  - `backends/native/engines/` — specialized in-process native engines (`qwen4/`, `muse/`, `pascal/`).
-  - `backends/native/legacy/` — quarantine hardcoded 0.8B F32/BF16 prototypes (`qwen_model.*`, `attention_layer.*`, `delta_layer.*`, `array_stage.py`, `opencl_stage.py`, `contributor_worker.py`) for deprecation.
+  - `backends/native/training/` — `executor.py`, `metal_training.*`, `vulkan_training.*`, `hip_training.hip`.
+  - `backends/native/engines/` — specialized in-process native engines (`muse_*`, `pascal_*`).
+  - `backends/native/legacy/` — quarantine hardcoded 0.8B F32/BF16 prototypes (`qwen_model.*`, `attention_layer.*`, `delta_layer.*`, `array_stage.py`, `opencl_stage.py`, `contributor_worker.py`, `metal_image.py`, `client.py`) for deprecation.
 
 ### Phase 3 · Split `compiler/` & Unify Training Stack
 

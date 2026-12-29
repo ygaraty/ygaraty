@@ -34,7 +34,7 @@ def inspect_inkling2_gguf(
     path: str | Path, *, context: int = 4096
 ) -> dict[str, Any]:
     """Read raw Inkling-2 GGUF headers directly into a StageImageV2 manifest."""
-    from ygaraty.backends.webgpu.checkpoints import gguf_remote, inkling2_gguf
+    from ygaraty.checkpoints import gguf_remote, inkling2_gguf
 
     p = Path(path).expanduser().resolve()
     expected = [p.with_name(n) for n in gguf_remote.split_names(p.name)]

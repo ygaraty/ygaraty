@@ -121,7 +121,7 @@ def main(argv=None):
         "muse-glimmer-1.5-30b-nvfp4",
         "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
     ):
-        from ygaraty.backends.native.muse_glimmer_runner import pull_muse_glimmer_nvfp4
+        from ygaraty.backends.native.engines.muse_glimmer_runner import pull_muse_glimmer_nvfp4
 
         pull_muse_glimmer_nvfp4(include_drafter="--no-drafter" not in args[2:])
         return 0
@@ -130,12 +130,12 @@ def main(argv=None):
         "pascal-mini-base",
         "aspaslabs/pascal-mini-base",
     ):
-        from ygaraty.backends.native.pascal_runner import pull_pascal_mini_base
+        from ygaraty.backends.native.engines.pascal_runner import pull_pascal_mini_base
 
         pull_pascal_mini_base()
         return 0
     try:
-        from ygaraty.backends.webgpu.cli import main as server
+        from ygaraty.serving.cli import main as server
     except ModuleNotFoundError as error:
         if error.name != "numpy":
             raise
@@ -147,7 +147,7 @@ def main(argv=None):
         return 1
 
     if args[0] == "_complete":
-        from ygaraty.backends.webgpu.completion import candidates
+        from ygaraty.serving.completion import candidates
 
         for value in candidates(args[1:]):
             print(value)

@@ -134,7 +134,7 @@ def compile_session_image(recipe, *, backend="metal", projection_tile=None, tens
             )
             v_drafts = 0
         else:
-            from ..webgpu.memory import qwen_geometry
+            from ygaraty.serving.memory import qwen_geometry
             geometry = qwen_geometry(cfg)
             recurrent_by_idx = {l["index"]: l["type"] == "linear" for l in manifest["layers"]}
             config = dict(cfg, family="qwen35", hc=1, heads=geometry["heads"],

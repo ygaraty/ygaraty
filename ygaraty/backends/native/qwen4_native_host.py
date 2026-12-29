@@ -2,7 +2,7 @@
 
 Drives ``libqwen4_metal_stage.dylib`` (Apple Silicon Metal) and
 ``libqwen4_vulkan_stage.so`` (Linux Vulkan) directly without Deno or Node,
-using ``ygaraty.backends.webgpu.checkpoints.qwen4_ple`` for host-side PLE
+using ``ygaraty.checkpoints.qwen4_ple`` for host-side PLE
 n-gram lookups and persistent HTTP/HTTPS connections to the coordinator.
 """
 

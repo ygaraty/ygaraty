@@ -47,7 +47,7 @@ def detect_worker_capabilities(backend: str = "auto") -> dict:
     """Build a WorkerProfile-compatible capability payload for /qwen4/join."""
     import platform
 
-    from ..webgpu.diagnostics import _system_ram_gib
+    from ygaraty.serving.diagnostics import _system_ram_gib
 
     ram_gib = float(_system_ram_gib() or 16.0)
     sysname = platform.system()
@@ -65,7 +65,7 @@ def detect_worker_capabilities(backend: str = "auto") -> dict:
 
 def fetch_pinned_cert(base_url: str, expected_spki: str, dest: Path) -> Path:
     """Fetch the LAN server's leaf certificate and verify its SPKI SHA-256 pin."""
-    from ..webgpu.lan import certificate_pin
+    from ygaraty.serving.lan import certificate_pin
 
     parsed = urlsplit(base_url)
     host = parsed.hostname

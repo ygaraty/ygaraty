@@ -26,7 +26,7 @@ def inspect_qwen35_gguf(
     path: str | Path, *, context: int = 16384
 ) -> dict[str, Any]:
     """Read raw Qwen3.5 / S5 GGUF headers into a direct-execution manifest."""
-    from ygaraty.backends.webgpu.checkpoints import gguf_remote
+    from ygaraty.checkpoints import gguf_remote
 
     p = Path(path).expanduser().resolve()
     expected = [p.with_name(n) for n in gguf_remote.split_names(p.name)]

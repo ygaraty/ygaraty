@@ -59,7 +59,7 @@ def main(argv=None, *, assigned=False):
     if args.target == "metal" and stages[args.stage]["manifest"]["config"]["layers"] == 24:
         if args.stage or args.generic_query or args.attention_group or args.prefill_gate_up or args.prefill_down:
             parser.error("Metal 0.8B expects one complete stage and its built-in kernel selection")
-        from .metal_image import prepare
+        from .legacy.metal_image import prepare
         args.output.write_text(json.dumps(prepare(args.bundle)))
         return
     # Match the coordinator when an older public bundle contains a legacy plan.
