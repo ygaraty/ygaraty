@@ -18,6 +18,8 @@ class WorkloadEntry:
     family: str
     pull_handler: Callable[[list[str]], int] | None = None
     launch_handler: Callable[..., Any] | None = None
+    tape_builder: str | None = None
+    legacy_runner: str | None = None
 
 
 _WORKLOADS: list[WorkloadEntry] = []
@@ -62,6 +64,20 @@ def resolve_launch_handler(
 ) -> Callable[..., Any] | None:
     entry = resolve_workload(model, family=family)
     return entry.launch_handler if entry is not None else None
+
+
+def resolve_tape_builder(
+    model: str | None = None, *, family: str | None = None
+) -> Callable[..., Any] | None:
+    """Resolve the canonical ShapeTape builder callable for a registered workload."""
+    import importlib
+
+    entry = resolve_workload(model, family=family)
+    if entry is None or not entry.tape_builder:
+        return None
+    mod_name, fn_name = entry.tape_builder.rsplit(":", 1)
+    mod = importlib.import_module(mod_name)
+    return getattr(mod, fn_name)
 
 
 _INITIALIZED = False
@@ -111,6 +127,8 @@ def _ensure_builtins() -> None:
             family="qwen4",
             pull_handler=None,
             launch_handler=_launch_qwen4,
+            tape_builder="ygaraty.models.qwen.qwen4_tape:build_qwen4_tape",
+            legacy_runner="ygaraty/backends/native/agent/qwen4_worker.c",
         )
     )
     register_workload(
@@ -124,6 +142,8 @@ def _ensure_builtins() -> None:
             family="muse_glimmer",
             pull_handler=_pull_muse,
             launch_handler=_launch_muse,
+            tape_builder="ygaraty.models.muse_glimmer_tape:build_muse_glimmer_tape",
+            legacy_runner="ygaraty/backends/native/engines/muse_glimmer_runner.py",
         )
     )
     register_workload(
@@ -137,5 +157,7 @@ def _ensure_builtins() -> None:
             family="pascal_rlm",
             pull_handler=_pull_pascal,
             launch_handler=_launch_pascal,
+            tape_builder="ygaraty.models.pascal_tape:build_pascal_tape",
+            legacy_runner="ygaraty/backends/native/engines/pascal_runner.py",
         )
     )
