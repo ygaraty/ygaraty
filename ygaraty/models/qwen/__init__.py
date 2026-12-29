@@ -14,8 +14,6 @@ from .qwen35_direct import (
 from .qwen35_tape import (
     QWEN35_PRESETS,
     build_qwen35_tape,
-    compile_qwen35_distribution,
-    compile_qwen35_stage,
     preset_manifest,
 )
 from .qwen_vision_tape import (
@@ -31,8 +29,6 @@ __all__ = [
     "build_qwen_vision_tape",
     "compile_qwen3moe_direct_stage",
     "compile_qwen35_direct_stage",
-    "compile_qwen35_distribution",
-    "compile_qwen35_stage",
     "compile_qwen_vision_stage",
     "inspect_qwen3moe_gguf",
     "inspect_qwen35_gguf",
