@@ -5,7 +5,6 @@ from __future__ import annotations
 import copy
 import struct
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any
 
 from ..arena import allocate_arena

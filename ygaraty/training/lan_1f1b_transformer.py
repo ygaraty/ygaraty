@@ -173,8 +173,6 @@ def build_stage_plan(
     l0, l1 = layer_range
     BT = spec.micro_batch * spec.seq_len
     D, FFN, V = spec.hidden, spec.ffn, spec.vocab
-    Dh = D // spec.heads
-    scale = 1.0 / math.sqrt(Dh)
     is_first = stage_id == 0
     is_last = stage_id == num_stages - 1
 

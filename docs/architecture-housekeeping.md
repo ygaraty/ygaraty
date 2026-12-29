@@ -113,7 +113,7 @@ Make `ygaraty/compiler/` modular and eliminate the split between `Tape`/`Compile
   - Unified TCP/YGT1 chunked RPC framing (`recv_exact`, `send_chunked_msg`, `recv_chunked_msg`, `rpc_call`) into `ygaraty/training/tensor_transport.py`.
 - [x] **H3.4 · Wire `training_planner.py` into `lan_1f1b_transformer.py` & `alpa_transformer.py`**
   - Added `plan_pipeline_stages()` and `partition_layers(..., stage_plans=...)` in `lan_1f1b_transformer.py` backed by `compiler.planners.training_planner.plan_inter_op_dp()`.
-  - Wired `alpa_transformer.py` to consume `diloco_local_steps_h` and `num_islands` from the selected `HybridIslandPlan`.
+  - Wired `alpa_transformer.py` to consume `local_steps_h` and `num_islands` from the selected `HybridIslandPlan`.
 - [x] **H3.5 · Quarantine research-only runtime & training modules**
   - Moved `runtime/{budget,capture,scheduler}.py` → `runtime/experimental/` and `training/{convnet_growth,growth_policy,factorization,batch_schema}.py` → `training/experimental/` with backwards-compatible `sys.modules` shims.
 

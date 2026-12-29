@@ -14,10 +14,8 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import hashlib
 import http.client
 import json
-import os
 import socket
 import struct
 import subprocess

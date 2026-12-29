@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import json
 import os
 import secrets
@@ -11,16 +10,13 @@ import socket
 import ssl
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import urlsplit
-
-from ygaraty.backend_contracts.models import SessionState
 
 from ygaraty.backends.progress import stage
-from ygaraty.backends.webgpu.browser_assets import BROWSER_ROOT, CHAT_VENDOR, chat_origin
+from ygaraty.backends.webgpu.browser_assets import CHAT_VENDOR
 from ygaraty.serving.lan import check_address, lan_address, lan_certificate
 from ygaraty.serving.sharing import serve_launch
 

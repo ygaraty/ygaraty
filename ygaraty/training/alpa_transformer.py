@@ -449,7 +449,7 @@ def run_hybrid_diloco_metal_training(
     )
     selected_plan = alpa_plans[0] if alpa_plans else None
     if selected_plan is not None:
-        local_steps = int(selected_plan.diloco_local_steps_h)
+        local_steps = int(selected_plan.local_steps_h)
         num_islands = int(selected_plan.num_islands)
 
     # 2. Initialize global weights & DiLoCo coordinator

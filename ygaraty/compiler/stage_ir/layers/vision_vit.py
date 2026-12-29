@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import struct
 from collections.abc import Mapping
 from pathlib import Path
@@ -13,6 +14,14 @@ from ..stage_ir import StageImageV2Builder, _ceildiv
 
 def _f32_bits(val: float) -> int:
     return struct.unpack("<I", struct.pack("<f", float(val)))[0]
+
+
+def _gemm_kernel(kind: str) -> str:
+    if kind == "BF16":
+        return "vision_bf16_gemm"
+    if kind == "F32":
+        return "vision_f32_gemm"
+    raise ValueError(f"Unsupported vision linear weight format for StageImageV2: {kind!r}")
 
 
 def lower_vision_vit_tape(

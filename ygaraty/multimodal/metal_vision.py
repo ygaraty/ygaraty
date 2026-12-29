@@ -8,6 +8,7 @@ the full Qwen2.5-VL / Qwen3.5 / Qwen4 ViT + spatial merger in one `MTLCommandBuf
 from __future__ import annotations
 
 import ctypes
+import threading
 from pathlib import Path
 
 import numpy as np

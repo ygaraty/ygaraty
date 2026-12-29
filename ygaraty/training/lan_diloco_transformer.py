@@ -11,7 +11,6 @@ import math
 import os
 import re
 import socket
-import struct
 import threading
 import time
 from collections import Counter
@@ -252,8 +251,6 @@ def build_transformer_step_plan(
     rng = np.random.default_rng(seed)
     BT = spec.batch * spec.seq_len
     D, FFN, V = spec.hidden, spec.ffn, spec.vocab
-    Dh = D // spec.heads
-    scale = 1.0 / math.sqrt(Dh)
     s = 1.0 / math.sqrt(D)
 
     weights = {
@@ -369,8 +366,6 @@ def build_encdec_step_plan(
     BS = spec.batch * T_src
     BT = spec.batch * T_dec
     D, FFN, V = spec.hidden, spec.ffn, spec.vocab
-    Dh = D // spec.heads
-    scale = 1.0 / math.sqrt(Dh)
     s = 1.0 / math.sqrt(D)
     n_enc, n_dec = spec.enc_layers, spec.layers
 

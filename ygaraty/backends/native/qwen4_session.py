@@ -11,19 +11,18 @@ import json
 import math
 import os
 import secrets
-import socket
 import ssl
 import struct
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import numpy as np
 
-from ..webgpu.browser_assets import CHAT_VENDOR, chat_origin
+from ..webgpu.browser_assets import CHAT_VENDOR
 
 CHAT_ASSETS = {
     **CHAT_VENDOR,

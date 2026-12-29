@@ -598,6 +598,8 @@ def check(specs=None):
             EOFError,
         ):
             pass
+    from ygaraty.backends.webgpu import browser_assets
+
     print(
         json.dumps(
             dict(

@@ -19,7 +19,6 @@ Backwards-compatible extension of the format-1 resident dispatch image emitted b
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from pathlib import Path
 from typing import Any
 
 FORMAT_V1 = 1

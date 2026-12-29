@@ -16,7 +16,6 @@ Follows `inkling2_gguf.py` (DO-95) operation-by-operation:
 
 from __future__ import annotations
 
-import copy
 import struct
 from collections.abc import Mapping
 from pathlib import Path

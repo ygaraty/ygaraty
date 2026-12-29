@@ -17,8 +17,6 @@ Architecture (`muse_glimmer` / `MuseGlimmerForConditionalGeneration`):
 
 from __future__ import annotations
 
-import copy
-import math
 import struct
 from collections.abc import Mapping
 from pathlib import Path
