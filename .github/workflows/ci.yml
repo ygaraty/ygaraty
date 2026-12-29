@@ -45,6 +45,7 @@ jobs:
         run: |
           npm run check
           python tools/webgpu/inference_schema.py --check
+          python tools/native/generate_training_kernels.py --check
       - name: Check installer
         run: python tools/test_installer.py
       - name: Test core, inference and WebGPU protocols

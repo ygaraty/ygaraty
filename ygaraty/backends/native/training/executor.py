@@ -21,6 +21,7 @@ from pathlib import Path
 import numpy as np
 
 from ..native_build import default_cache_root
+from .kernel_codegen import CONV_OPS, POINT_OPS
 
 NATIVE_DIR = Path(__file__).resolve().parent
 METAL_SRC = NATIVE_DIR / "metal_training.metal"
@@ -28,53 +29,6 @@ OBJC_SRC = NATIVE_DIR / "metal_training.m"
 VULKAN_COMP = NATIVE_DIR / "vulkan_training.comp"
 VULKAN_C = NATIVE_DIR / "vulkan_training.c"
 HIP_SRC = NATIVE_DIR / "hip_training.hip"
-
-POINT_OPS = {
-    "copy": 0,
-    "broadcast": 0,
-    "add": 1,
-    "add_bias": 1,
-    "mul": 2,
-    "scale": 3,
-    "relu": 4,
-    "relu_backward": 5,
-    "transpose": 6,
-    "sum": 7,
-    "sum_squares": 8,
-    "reduce_rows": 9,
-    "inverse_norm": 10,
-    "adam_m": 11,
-    "adam_v": 12,
-    "adam_update": 13,
-    "cross_entropy": 14,
-    "ce_backward": 15,
-    "clip_gradient": 16,
-    "sgd": 17,
-    "softmax": 18,
-    "softmax_backward": 19,
-    "layer_norm": 20,
-    "layer_norm_backward": 21,
-    "embedding": 22,
-    "embedding_backward": 23,
-    "causal_mask": 24,
-    "mha_causal_fwd": 25,
-    "mha_causal_bwd": 26,
-    "dropout": 27,
-    "mha_cross_fwd": 28,
-    "mha_cross_bwd_q": 29,
-    "mha_cross_bwd_kv": 30,
-}
-
-CONV_OPS = {
-    "conv2d": 0,
-    "conv2d_input_grad": 1,
-    "conv2d_weight_grad": 2,
-    "conv2d_bias_grad": 3,
-    "maxpool2d": 4,
-    "maxpool2d_grad": 5,
-    "avgpool2d": 6,
-    "avgpool2d_grad": 7,
-}
 
 
 class YGViewDesc(ctypes.Structure):
