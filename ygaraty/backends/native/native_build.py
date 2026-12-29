@@ -221,10 +221,75 @@ def ensure_native_stage(
     return None
 
 
+def ensure_agent_binary(
+    *, backend: str = "auto", cache_root: Path | None = None, quiet: bool = False
+) -> Path | None:
+    """Build and cache the unified `ygaraty-agent` C binary (Metal or Vulkan).
+
+    Backed by the shared `yg_gpu_*` runtime (`gpu_runtime_metal.m` /
+    `gpu_runtime_vulkan.c`), replacing model-specific worker binaries such as
+    `qwen4_worker.c`.
+    """
+    resolved = detect_backend(backend)
+    agent_dir = NATIVE_DIR / "agent"
+    if resolved == "metal":
+        script = agent_dir / "build_packed_metal.sh"
+        sources = (
+            "gpu_runtime.h",
+            "gpu_runtime_metal.m",
+            "stage_commands.h",
+            "agent/agent.c",
+            "agent/packed_metal.m",
+            "agent/build_packed_metal.sh",
+        )
+    elif resolved == "vulkan":
+        script = agent_dir / "build_vulkan.sh"
+        sources = (
+            "gpu_runtime.h",
+            "gpu_runtime_vulkan.h",
+            "gpu_runtime_vulkan.c",
+            "stage_commands.h",
+            "agent/agent.c",
+            "agent/vulkan_device.cpp",
+            "agent/build_vulkan.sh",
+        )
+    else:
+        return None
+    if not script.is_file() or not shutil.which("pkg-config"):
+        return None
+    base = cache_root or default_cache_root()
+    digest = source_digest(sources)
+    out_dir = base / f"ygaraty-agent-{resolved}-{platform.machine()}-{digest}"
+    binary = out_dir / "ygaraty-agent"
+    if binary.is_file():
+        stage("Agent", f"Reusing cached ygaraty-agent ({resolved})", quiet=quiet)
+        return binary
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix="yg-agent-build-", dir=out_dir.parent))
+    try:
+        subprocess.run(
+            ["sh", str(script), str(tmp / "ygaraty-agent")],
+            check=True,
+            stdout=subprocess.DEVNULL if quiet else None,
+            stderr=subprocess.DEVNULL if quiet else None,
+        )
+        if out_dir.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+        else:
+            tmp.rename(out_dir)
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        return None
+    return binary if binary.is_file() else None
+
+
 def ensure_qwen4_worker_binary(
     *, cache_root: Path | None = None, quiet: bool = False
 ) -> Path | None:
-    """Build and cache the zero-Python standalone C Qwen4 contributor binary."""
+    """[Legacy] Build and cache the Qwen4-specific C contributor binary.
+
+    Prefer ``ensure_agent_binary()`` for new StageIR v2 workloads.
+    """
     agent_dir = NATIVE_DIR / "agent"
     src = agent_dir / "qwen4_worker.c"
     script = agent_dir / "build_qwen4_worker.sh"
