@@ -2,7 +2,7 @@
 #if __has_include(<vulkan/vulkan.h>)
 #include <vulkan/vulkan.h>
 #else
-#include "vulkan_min.h"
+#include "../vk_min.h"
 #endif
 #include <algorithm>
 #include <array>

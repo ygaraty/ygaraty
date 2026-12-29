@@ -198,19 +198,11 @@ YGGpuDevice *yg_gpu_open(void) {
     dev->info.backend = YG_BACKEND_VULKAN;
     snprintf(dev->info.device_name, sizeof(dev->info.device_name), "%s",
              chosen_props.deviceName[0] ? chosen_props.deviceName : "Vulkan GPU");
-#if __has_include(<vulkan/vulkan.h>)
     dev->info.max_buffer_bytes = chosen_props.limits.maxStorageBufferRange;
     dev->info.max_storage_binding_bytes = chosen_props.limits.maxStorageBufferRange;
     dev->info.max_storage_buffers_per_stage = chosen_props.limits.maxPerStageDescriptorStorageBuffers;
     dev->info.max_shared_memory_bytes = chosen_props.limits.maxComputeSharedMemorySize;
     dev->info.max_workgroup_invocations = chosen_props.limits.maxComputeWorkGroupInvocations;
-#else
-    dev->info.max_buffer_bytes = 128ull * 1024ull * 1024ull;
-    dev->info.max_storage_binding_bytes = 128ull * 1024ull * 1024ull;
-    dev->info.max_storage_buffers_per_stage = 16u;
-    dev->info.max_shared_memory_bytes = 32768u;
-    dev->info.max_workgroup_invocations = 1024u;
-#endif
     dev->info.supports_fp16 = 1u;
     dev->info.supports_bf16 = 0u;
     return dev;

@@ -4,7 +4,7 @@
 // lm_head, argmax) inside ONE SINGLE VkCommandBuffer using 64-bit BDA push
 // constants and wave32 subgroup reductions.
 #define _POSIX_C_SOURCE 200809L
-#include "qwen4_vk_min.h"
+#include "vk_min.h"
 #include "qwen4_sampler.h"
 #include <ctype.h>
 #include <fcntl.h>

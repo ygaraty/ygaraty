@@ -30,7 +30,7 @@ METAL_SOURCES = (
 VULKAN_SOURCES = (
     "qwen4_vulkan_stage.c",
     "qwen4_vulkan_stage.comp",
-    "qwen4_vk_min.h",
+    "vk_min.h",
     "qwen4_metal_iq_tables.h",
     "qwen4_sampler.h",
     "build_vulkan_stage.sh",

@@ -5,7 +5,7 @@
 #if __has_include(<vulkan/vulkan.h>)
 #include <vulkan/vulkan.h>
 #else
-#include "qwen4_vk_min.h"
+#include "vk_min.h"
 #endif
 #endif
 

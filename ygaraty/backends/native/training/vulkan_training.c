@@ -7,51 +7,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Minimal descriptor-set ABI additions (keeps zero vulkan-headers dependency when using qwen4_vk_min.h).
-#if !__has_include(<vulkan/vulkan.h>)
-typedef uint64_t VkDescriptorPool;
-typedef uint64_t VkDescriptorSet;
-#define VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO 32
-#define VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO 33
-#define VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO 34
-#define VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET 35
-#define VK_DESCRIPTOR_TYPE_STORAGE_BUFFER 7
-
-typedef struct {
-    uint32_t binding, descriptorType, descriptorCount;
-    VkFlags stageFlags;
-    const void *pImmutableSamplers;
-} VkDescriptorSetLayoutBinding;
-typedef struct {
-    VkStructureType sType; const void *pNext; VkFlags flags;
-    uint32_t bindingCount; const VkDescriptorSetLayoutBinding *pBindings;
-} VkDescriptorSetLayoutCreateInfo;
-typedef struct { uint32_t type, descriptorCount; } VkDescriptorPoolSize;
-typedef struct {
-    VkStructureType sType; const void *pNext; VkFlags flags;
-    uint32_t maxSets, poolSizeCount; const VkDescriptorPoolSize *pPoolSizes;
-} VkDescriptorPoolCreateInfo;
-typedef struct {
-    VkStructureType sType; const void *pNext;
-    VkDescriptorPool descriptorPool; uint32_t descriptorSetCount;
-    const VkDescriptorSetLayout *pSetLayouts;
-} VkDescriptorSetAllocateInfo;
-typedef struct { VkBuffer buffer; VkDeviceSize offset, range; } VkDescriptorBufferInfo;
-typedef struct {
-    VkStructureType sType; const void *pNext;
-    VkDescriptorSet dstSet; uint32_t dstBinding, dstArrayElement, descriptorCount, descriptorType;
-    const void *pImageInfo; const VkDescriptorBufferInfo *pBufferInfo; const void *pTexelBufferView;
-} VkWriteDescriptorSet;
-
-VkResult vkCreateDescriptorSetLayout(VkDevice, const VkDescriptorSetLayoutCreateInfo *, const void *, VkDescriptorSetLayout *);
-void vkDestroyDescriptorSetLayout(VkDevice, VkDescriptorSetLayout, const void *);
-VkResult vkCreateDescriptorPool(VkDevice, const VkDescriptorPoolCreateInfo *, const void *, VkDescriptorPool *);
-void vkDestroyDescriptorPool(VkDevice, VkDescriptorPool, const void *);
-VkResult vkAllocateDescriptorSets(VkDevice, const VkDescriptorSetAllocateInfo *, VkDescriptorSet *);
-void vkUpdateDescriptorSets(VkDevice, uint32_t, const VkWriteDescriptorSet *, uint32_t, const void *);
-void vkCmdBindDescriptorSets(VkCommandBuffer, uint32_t, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet *, uint32_t, const uint32_t *);
-#endif
-
 typedef struct {
     YGGpuDevice *gpu;
     YGGpuDeviceInfo info;
@@ -336,27 +291,7 @@ int yg_train_execute_ops(void *raw_ctx, const YGTrainOp *ops, uint32_t num_ops) 
         if (op->kind == 0) {
             uint32_t total = op->u.point.m * op->u.point.n;
             if (total == 0) continue;
-            uint32_t op_code = op->u.point.op;
-            uint32_t fast_groups = 0;
-            if (op_code == 8u || op_code == 14u) {
-                fast_groups = 1u;
-            } else if (op_code == 15u || op_code == 20u || (op_code == 21u && op->u.point.aux_index == 0u)) {
-                fast_groups = op->u.point.m;
-            } else if (op_code == 21u && op->u.point.aux_index == 1u) {
-                fast_groups = (op->u.point.n + 255u) / 256u;
-            } else if ((op_code == 25u || op_code == 26u) && op->u.point.count > 0u && op->u.point.count <= 2048u && op->u.point.aux_index > 0u && op->u.point.aux_index <= 64u) {
-                uint32_t T = op->u.point.count;
-                uint32_t Dh = op->u.point.aux_index;
-                uint32_t D = (op_code == 25u) ? op->u.point.n : op->u.point.b.cols;
-                fast_groups = (op->u.point.m / T) * (D / Dh);
-            } else if ((op_code == 28u || op_code == 29u || op_code == 30u) && op->u.point.count > 0u && op->u.point.count <= 2048u && op->u.point.ignore_index > 0u && op->u.point.aux_index > 0u && op->u.point.aux_index <= 64u) {
-                uint32_t Tq = op->u.point.count;
-                uint32_t Tkv = op->u.point.ignore_index;
-                uint32_t Dh = op->u.point.aux_index;
-                uint32_t D = (op_code == 30u) ? op->u.point.a.cols : op->u.point.n;
-                uint32_t B = (op_code == 30u) ? (op->u.point.m / Tkv) : (op->u.point.m / Tq);
-                fast_groups = B * (D / Dh);
-            }
+            uint32_t fast_groups = yg_train_fast_groups(&op->u.point);
             if (fast_groups > 0u) {
                 vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->psoRowFast);
                 vkCmdPushConstants(ctx->cmd, ctx->pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,

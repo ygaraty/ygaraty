@@ -700,6 +700,29 @@ def emit_conv_f32_body(t: Dialect) -> str:
     arena[d.out_offset + i] = sum;"""
 
 
+def _emit_ln_stats_256(t: Dialect, row_expr: str, indent: str = "        ") -> str:
+    """Emit shared 256-thread LayerNorm mean + inv-std computation for ``row_expr``."""
+    u = t.u32
+    f0 = t.f("0.0")
+    bar = t.barrier_stmt
+    return (
+        f"{indent}float sum = {f0};\n"
+        f"{indent}for ({u} j = tid; j < cols; j += 256u) sum += arena[at_view(d.a, {row_expr}, j)];\n"
+        f"{indent}s0[tid] = sum;\n"
+        f"{t.reduce_256_sum('s0', indent)}\n"
+        f"{indent}float mean = s0[0] / float(cols);\n"
+        f"{indent}{bar}\n"
+        f"{indent}float vsum = {f0};\n"
+        f"{indent}for ({u} j = tid; j < cols; j += 256u) {{\n"
+        f"{indent}    float diff = arena[at_view(d.a, {row_expr}, j)] - mean;\n"
+        f"{indent}    vsum += diff * diff;\n"
+        f"{indent}}}\n"
+        f"{indent}s0[tid] = vsum;\n"
+        f"{t.reduce_256_sum('s0', indent)}\n"
+        f"{indent}float inv = {t.rsqrt('s0[0] / float(cols) + d.p3')};"
+    )
+
+
 def emit_row_fast_f32_body(t: Dialect) -> str:
     """Emit the shared body of ``row_fast_f32`` for dialect ``t``."""
     u = t.u32
@@ -794,20 +817,7 @@ def emit_row_fast_f32_body(t: Dialect) -> str:
     }} else if (op == 20u) {{
         {u} r = tg_id;
         {u} cols = d.a.cols;
-        float sum = {f0};
-        for ({u} j = tid; j < cols; j += 256u) sum += arena[at_view(d.a, r, j)];
-        s0[tid] = sum;
-{t.reduce_256_sum("s0")}
-        float mean = s0[0] / float(cols);
-        {bar}
-        float vsum = {f0};
-        for ({u} j = tid; j < cols; j += 256u) {{
-            float diff = arena[at_view(d.a, r, j)] - mean;
-            vsum += diff * diff;
-        }}
-        s0[tid] = vsum;
-{t.reduce_256_sum("s0")}
-        float inv = {t.rsqrt("s0[0] / float(cols) + d.p3")};
+{_emit_ln_stats_256(t, "r")}
         for ({u} j = tid; j < cols; j += 256u) {{
             float norm = (arena[at_view(d.a, r, j)] - mean) * inv;
             float outv = norm * arena[at_view(d.b, 0u, j)] + arena[at_view(d.c, 0u, j)];
@@ -816,20 +826,7 @@ def emit_row_fast_f32_body(t: Dialect) -> str:
     }} else if (op == 21u && d.aux_index == 0u) {{
         {u} r = tg_id;
         {u} cols = d.a.cols;
-        float sum = {f0};
-        for ({u} j = tid; j < cols; j += 256u) sum += arena[at_view(d.a, r, j)];
-        s0[tid] = sum;
-{t.reduce_256_sum("s0")}
-        float mean = s0[0] / float(cols);
-        {bar}
-        float vsum = {f0};
-        for ({u} j = tid; j < cols; j += 256u) {{
-            float diff = arena[at_view(d.a, r, j)] - mean;
-            vsum += diff * diff;
-        }}
-        s0[tid] = vsum;
-{t.reduce_256_sum("s0")}
-        float inv = {t.rsqrt("s0[0] / float(cols) + d.p3")};
+{_emit_ln_stats_256(t, "r")}
         {bar}
         float gm = {f0};
         float gnm = {f0};
@@ -854,20 +851,7 @@ def emit_row_fast_f32_body(t: Dialect) -> str:
         {u} col = tg_id * 256u + tid;
         float acc = {f0};
         for ({u} r = 0u; r < d.a.rows; r++) {{
-            float sum = {f0};
-            for ({u} j = tid; j < cols; j += 256u) sum += arena[at_view(d.a, r, j)];
-            s0[tid] = sum;
-{t.reduce_256_sum("s0", "            ")}
-            float mean = s0[0] / float(cols);
-            {bar}
-            float vsum = {f0};
-            for ({u} j = tid; j < cols; j += 256u) {{
-                float diff = arena[at_view(d.a, r, j)] - mean;
-                vsum += diff * diff;
-            }}
-            s0[tid] = vsum;
-{t.reduce_256_sum("s0", "            ")}
-            float inv = {t.rsqrt("s0[0] / float(cols) + d.p3")};
+{_emit_ln_stats_256(t, "r", "            ")}
             {bar}
             if (col < cols) {{
                 float norm = (arena[at_view(d.a, r, col)] - mean) * inv;
@@ -1239,7 +1223,97 @@ def emit_row_fast_f32_body(t: Dialect) -> str:
 # Backend-specific wrappers (hardware GEMM + ABI glue)
 # ---------------------------------------------------------------------------
 
-_METAL_PREAMBLE = textwrap.dedent("""\
+def _emit_metal_simd_gemm(
+    name: str,
+    elem_type: str,
+    frag_type: str,
+    zero_lit: str,
+    cast_open: str,
+    cast_close: str,
+    comment: str,
+) -> str:
+    return f"""// {comment}
+kernel void {name}(
+    device float *arena [[buffer(0)]],
+    constant PointDims &d [[buffer(1)]],
+    device atomic_uint *fault [[buffer(2)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]]
+) {{
+    constexpr uint BM = 32;
+    constexpr uint BN = 32;
+    constexpr uint BK = 32;
+
+    threadgroup {elem_type} As[BM][BK];
+    threadgroup {elem_type} Bs[BK][BN];
+
+    uint block_row = tgpig.y * BM;
+    uint block_col = tgpig.x * BN;
+
+    uint sg_row = (sgid / 2u) * 16u;
+    uint sg_col = (sgid % 2u) * 16u;
+
+    simdgroup_float8x8 acc[2][2];
+    for (uint i = 0; i < 2; i++) {{
+        for (uint j = 0; j < 2; j++) {{
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }}
+    }}
+
+    for (uint k0 = 0; k0 < d.k; k0 += BK) {{
+        for (uint idx = tid; idx < BM * BK; idx += 128u) {{
+            uint r = idx >> 5u;
+            uint c = idx & 31u;
+            uint gr = block_row + r;
+            uint gc = k0 + c;
+            As[r][c] = (gr < d.m && gc < d.k) ? {cast_open}arena[at_view(d.a, gr, gc)]{cast_close} : {zero_lit};
+        }}
+        for (uint idx = tid; idx < BK * BN; idx += 128u) {{
+            uint r = idx >> 5u;
+            uint c = idx & 31u;
+            uint gr = k0 + r;
+            uint gc = block_col + c;
+            Bs[r][c] = (gr < d.k && gc < d.n) ? {cast_open}arena[at_view(d.b, gr, gc)]{cast_close} : {zero_lit};
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0; kk < BK; kk += 8u) {{
+            {frag_type} a_frag[2];
+            {frag_type} b_frag[2];
+            simdgroup_load(a_frag[0], &As[sg_row + 0][kk], BK);
+            simdgroup_load(a_frag[1], &As[sg_row + 8][kk], BK);
+            simdgroup_load(b_frag[0], &Bs[kk][sg_col + 0], BN);
+            simdgroup_load(b_frag[1], &Bs[kk][sg_col + 8], BN);
+            simdgroup_multiply_accumulate(acc[0][0], a_frag[0], b_frag[0], acc[0][0]);
+            simdgroup_multiply_accumulate(acc[0][1], a_frag[0], b_frag[1], acc[0][1]);
+            simdgroup_multiply_accumulate(acc[1][0], a_frag[1], b_frag[0], acc[1][0]);
+            simdgroup_multiply_accumulate(acc[1][1], a_frag[1], b_frag[1], acc[1][1]);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+
+    threadgroup float Cs[BM][BN];
+    simdgroup_store(acc[0][0], &Cs[sg_row + 0][sg_col + 0], BN);
+    simdgroup_store(acc[0][1], &Cs[sg_row + 0][sg_col + 8], BN);
+    simdgroup_store(acc[1][0], &Cs[sg_row + 8][sg_col + 0], BN);
+    simdgroup_store(acc[1][1], &Cs[sg_row + 8][sg_col + 8], BN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < BM * BN; idx += 128u) {{
+        uint r = idx >> 5u;
+        uint c = idx & 31u;
+        uint gr = block_row + r;
+        uint gc = block_col + c;
+        if (gr < d.m && gc < d.n) {{
+            store_checked(arena, d.dest, gr, gc, Cs[r][c], fault);
+        }}
+    }}
+}}
+"""
+
+
+_METAL_HEADER = textwrap.dedent("""\
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;
@@ -1299,166 +1373,9 @@ inline void store_checked(device float *arena, ViewDesc dest, uint r, uint col, 
     }
     arena[dest.offset + r * dest.stride + col] = val;
 }
+""")
 
-// Hardware-accelerated 32x32x32 tiled GEMM using Apple Silicon simdgroup_matrix (FP32)
-// Threadgroup: 128 threads = 4 simdgroups (2x2 layout of 16x16 per simdgroup, zero register spill)
-kernel void matmul_simd_f32(
-    device float *arena [[buffer(0)]],
-    constant PointDims &d [[buffer(1)]],
-    device atomic_uint *fault [[buffer(2)]],
-    uint2 tgpig [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sgid [[simdgroup_index_in_threadgroup]]
-) {
-    constexpr uint BM = 32;
-    constexpr uint BN = 32;
-    constexpr uint BK = 32;
-
-    threadgroup float As[BM][BK];
-    threadgroup float Bs[BK][BN];
-
-    uint block_row = tgpig.y * BM;
-    uint block_col = tgpig.x * BN;
-
-    uint sg_row = (sgid / 2u) * 16u;
-    uint sg_col = (sgid % 2u) * 16u;
-
-    simdgroup_float8x8 acc[2][2];
-    for (uint i = 0; i < 2; i++) {
-        for (uint j = 0; j < 2; j++) {
-            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        }
-    }
-
-    for (uint k0 = 0; k0 < d.k; k0 += BK) {
-        for (uint idx = tid; idx < BM * BK; idx += 128u) {
-            uint r = idx >> 5u;
-            uint c = idx & 31u;
-            uint gr = block_row + r;
-            uint gc = k0 + c;
-            As[r][c] = (gr < d.m && gc < d.k) ? arena[at_view(d.a, gr, gc)] : 0.0f;
-        }
-        for (uint idx = tid; idx < BK * BN; idx += 128u) {
-            uint r = idx >> 5u;
-            uint c = idx & 31u;
-            uint gr = k0 + r;
-            uint gc = block_col + c;
-            Bs[r][c] = (gr < d.k && gc < d.n) ? arena[at_view(d.b, gr, gc)] : 0.0f;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint kk = 0; kk < BK; kk += 8u) {
-            simdgroup_float8x8 a_frag[2];
-            simdgroup_float8x8 b_frag[2];
-            simdgroup_load(a_frag[0], &As[sg_row + 0][kk], BK);
-            simdgroup_load(a_frag[1], &As[sg_row + 8][kk], BK);
-            simdgroup_load(b_frag[0], &Bs[kk][sg_col + 0], BN);
-            simdgroup_load(b_frag[1], &Bs[kk][sg_col + 8], BN);
-            simdgroup_multiply_accumulate(acc[0][0], a_frag[0], b_frag[0], acc[0][0]);
-            simdgroup_multiply_accumulate(acc[0][1], a_frag[0], b_frag[1], acc[0][1]);
-            simdgroup_multiply_accumulate(acc[1][0], a_frag[1], b_frag[0], acc[1][0]);
-            simdgroup_multiply_accumulate(acc[1][1], a_frag[1], b_frag[1], acc[1][1]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    threadgroup float Cs[BM][BN];
-    simdgroup_store(acc[0][0], &Cs[sg_row + 0][sg_col + 0], BN);
-    simdgroup_store(acc[0][1], &Cs[sg_row + 0][sg_col + 8], BN);
-    simdgroup_store(acc[1][0], &Cs[sg_row + 8][sg_col + 0], BN);
-    simdgroup_store(acc[1][1], &Cs[sg_row + 8][sg_col + 8], BN);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint idx = tid; idx < BM * BN; idx += 128u) {
-        uint r = idx >> 5u;
-        uint c = idx & 31u;
-        uint gr = block_row + r;
-        uint gc = block_col + c;
-        if (gr < d.m && gc < d.n) {
-            store_checked(arena, d.dest, gr, gc, Cs[r][c], fault);
-        }
-    }
-}
-
-// Mixed-precision FP16-compute / FP32-accumulate 32x32x32 GEMM
-kernel void matmul_simd_f16_accum_f32(
-    device float *arena [[buffer(0)]],
-    constant PointDims &d [[buffer(1)]],
-    device atomic_uint *fault [[buffer(2)]],
-    uint2 tgpig [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sgid [[simdgroup_index_in_threadgroup]]
-) {
-    constexpr uint BM = 32;
-    constexpr uint BN = 32;
-    constexpr uint BK = 32;
-
-    threadgroup half As[BM][BK];
-    threadgroup half Bs[BK][BN];
-
-    uint block_row = tgpig.y * BM;
-    uint block_col = tgpig.x * BN;
-
-    uint sg_row = (sgid / 2u) * 16u;
-    uint sg_col = (sgid % 2u) * 16u;
-
-    simdgroup_float8x8 acc[2][2];
-    for (uint i = 0; i < 2; i++) {
-        for (uint j = 0; j < 2; j++) {
-            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        }
-    }
-
-    for (uint k0 = 0; k0 < d.k; k0 += BK) {
-        for (uint idx = tid; idx < BM * BK; idx += 128u) {
-            uint r = idx >> 5u;
-            uint c = idx & 31u;
-            uint gr = block_row + r;
-            uint gc = k0 + c;
-            As[r][c] = (gr < d.m && gc < d.k) ? half(arena[at_view(d.a, gr, gc)]) : half(0.0h);
-        }
-        for (uint idx = tid; idx < BK * BN; idx += 128u) {
-            uint r = idx >> 5u;
-            uint c = idx & 31u;
-            uint gr = k0 + r;
-            uint gc = block_col + c;
-            Bs[r][c] = (gr < d.k && gc < d.n) ? half(arena[at_view(d.b, gr, gc)]) : half(0.0h);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint kk = 0; kk < BK; kk += 8u) {
-            simdgroup_half8x8 a_frag[2];
-            simdgroup_half8x8 b_frag[2];
-            simdgroup_load(a_frag[0], &As[sg_row + 0][kk], BK);
-            simdgroup_load(a_frag[1], &As[sg_row + 8][kk], BK);
-            simdgroup_load(b_frag[0], &Bs[kk][sg_col + 0], BN);
-            simdgroup_load(b_frag[1], &Bs[kk][sg_col + 8], BN);
-            simdgroup_multiply_accumulate(acc[0][0], a_frag[0], b_frag[0], acc[0][0]);
-            simdgroup_multiply_accumulate(acc[0][1], a_frag[0], b_frag[1], acc[0][1]);
-            simdgroup_multiply_accumulate(acc[1][0], a_frag[1], b_frag[0], acc[1][0]);
-            simdgroup_multiply_accumulate(acc[1][1], a_frag[1], b_frag[1], acc[1][1]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    threadgroup float Cs[BM][BN];
-    simdgroup_store(acc[0][0], &Cs[sg_row + 0][sg_col + 0], BN);
-    simdgroup_store(acc[0][1], &Cs[sg_row + 0][sg_col + 8], BN);
-    simdgroup_store(acc[1][0], &Cs[sg_row + 8][sg_col + 0], BN);
-    simdgroup_store(acc[1][1], &Cs[sg_row + 8][sg_col + 8], BN);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint idx = tid; idx < BM * BN; idx += 128u) {
-        uint r = idx >> 5u;
-        uint c = idx & 31u;
-        uint gr = block_row + r;
-        uint gc = block_col + c;
-        if (gr < d.m && gc < d.n) {
-            store_checked(arena, d.dest, gr, gc, Cs[r][c], fault);
-        }
-    }
-}
-
+_METAL_CAST_F16 = textwrap.dedent("""\
 // Fast vectorized FP32 -> FP16 conversion for MPS mixed-precision GEMM
 kernel void cast_f32_to_f16(
     device const float *src [[buffer(0)]],
@@ -1470,6 +1387,32 @@ kernel void cast_f32_to_f16(
     dst[cfg.y + gid] = half(src[cfg.x + gid]);
 }
 """)
+
+_METAL_PREAMBLE = (
+    _METAL_HEADER
+    + "\n"
+    + _emit_metal_simd_gemm(
+        "matmul_simd_f32",
+        "float",
+        "simdgroup_float8x8",
+        "0.0f",
+        "",
+        "",
+        "Hardware-accelerated 32x32x32 tiled GEMM using Apple Silicon simdgroup_matrix (FP32)",
+    )
+    + "\n"
+    + _emit_metal_simd_gemm(
+        "matmul_simd_f16_accum_f32",
+        "half",
+        "simdgroup_half8x8",
+        "half(0.0h)",
+        "half(",
+        ")",
+        "Mixed-precision FP16-compute / FP32-accumulate 32x32x32 GEMM",
+    )
+    + "\n"
+    + _METAL_CAST_F16
+)
 
 
 def render_metal() -> str:
@@ -2083,26 +2026,7 @@ int yg_train_execute_ops(void *raw_ctx, const YGTrainOp *ops, uint32_t num_ops) 
                 }
                 continue;
             }
-            uint32_t fast_groups = 0u;
-            if (op_code == 8u || op_code == 14u) {
-                fast_groups = 1u;
-            } else if (op_code == 15u || op_code == 20u || (op_code == 21u && op->u.point.aux_index == 0u)) {
-                fast_groups = op->u.point.m;
-            } else if (op_code == 21u && op->u.point.aux_index == 1u) {
-                fast_groups = (op->u.point.n + 255u) / 256u;
-            } else if ((op_code == 25u || op_code == 26u) && op->u.point.count > 0u && op->u.point.count <= 2048u && op->u.point.aux_index > 0u && op->u.point.aux_index <= 64u) {
-                uint32_t T = op->u.point.count;
-                uint32_t Dh = op->u.point.aux_index;
-                uint32_t D = (op_code == 25u) ? op->u.point.n : op->u.point.b.cols;
-                fast_groups = (op->u.point.m / T) * (D / Dh);
-            } else if ((op_code == 28u || op_code == 29u || op_code == 30u) && op->u.point.count > 0u && op->u.point.count <= 2048u && op->u.point.ignore_index > 0u && op->u.point.aux_index > 0u && op->u.point.aux_index <= 64u) {
-                uint32_t Tq = op->u.point.count;
-                uint32_t Tkv = op->u.point.ignore_index;
-                uint32_t Dh = op->u.point.aux_index;
-                uint32_t D = (op_code == 30u) ? op->u.point.a.cols : op->u.point.n;
-                uint32_t B = (op_code == 30u) ? (op->u.point.m / Tkv) : (op->u.point.m / Tq);
-                fast_groups = B * (D / Dh);
-            }
+            uint32_t fast_groups = yg_train_fast_groups(&op->u.point);
             if (fast_groups > 0u) {
                 hipLaunchKernelGGL(
                     row_fast_f32, dim3(fast_groups), dim3(256), 0, ctx->stream,

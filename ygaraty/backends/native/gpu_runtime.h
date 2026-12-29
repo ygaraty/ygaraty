@@ -117,6 +117,40 @@ typedef struct {
     } u;
 } YGTrainOp;
 
+/* Shared 256-thread fast-path threadgroup count across Metal, Vulkan, and HIP.
+ * Returns 0 when the op should dispatch via the general point_f32 kernel. */
+static inline uint32_t yg_train_fast_groups(const YGPointDims *p) {
+    uint32_t op_code = p->op;
+    if (op_code == 8u || op_code == 14u) {
+        return 1u;
+    }
+    if (op_code == 15u || op_code == 20u || (op_code == 21u && p->aux_index == 0u)) {
+        return p->m;
+    }
+    if (op_code == 21u && p->aux_index == 1u) {
+        return (p->n + 255u) / 256u;
+    }
+    if ((op_code == 25u || op_code == 26u) &&
+        p->count > 0u && p->count <= 2048u &&
+        p->aux_index > 0u && p->aux_index <= 64u) {
+        uint32_t T = p->count;
+        uint32_t Dh = p->aux_index;
+        uint32_t D = (op_code == 25u) ? p->n : p->b.cols;
+        return (p->m / T) * (D / Dh);
+    }
+    if ((op_code == 28u || op_code == 29u || op_code == 30u) &&
+        p->count > 0u && p->count <= 2048u &&
+        p->ignore_index > 0u && p->aux_index > 0u && p->aux_index <= 64u) {
+        uint32_t Tq = p->count;
+        uint32_t Tkv = p->ignore_index;
+        uint32_t Dh = p->aux_index;
+        uint32_t D = (op_code == 30u) ? p->a.cols : p->n;
+        uint32_t B = (op_code == 30u) ? (p->m / Tkv) : (p->m / Tq);
+        return B * (D / Dh);
+    }
+    return 0u;
+}
+
 /* Unified native training executor C ABI (implemented on top of yg_gpu_*). */
 void *yg_train_ctx_create(const char *shader_path);
 void yg_train_ctx_destroy(void *raw_ctx);

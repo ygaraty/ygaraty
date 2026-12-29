@@ -61,7 +61,6 @@ inline void store_checked(device float *arena, ViewDesc dest, uint r, uint col, 
 }
 
 // Hardware-accelerated 32x32x32 tiled GEMM using Apple Silicon simdgroup_matrix (FP32)
-// Threadgroup: 128 threads = 4 simdgroups (2x2 layout of 16x16 per simdgroup, zero register spill)
 kernel void matmul_simd_f32(
     device float *arena [[buffer(0)]],
     constant PointDims &d [[buffer(1)]],
