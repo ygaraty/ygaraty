@@ -26,7 +26,7 @@ class PublicApiTests(unittest.TestCase):
         self.assertIs(Trainer, trainer)
         package_root = Path(ygaraty.__file__).parent
         for name in (
-            "compiler.optimizer",
+            "compiler.graph.optimizer",
             "analysis.metrics",
             "runtime.local",
             "training.coordinator",
@@ -37,6 +37,10 @@ class PublicApiTests(unittest.TestCase):
                 Path(module.__file__).resolve(),
                 (package_root / (name.replace(".", "/") + ".py")).resolve(),
             )
+        self.assertIs(
+            importlib.import_module("ygaraty.compiler.optimizer"),
+            importlib.import_module("ygaraty.compiler.graph.optimizer"),
+        )
 
     def test_cli_dispatch_and_help(self):
         from ygaraty.cli import main
