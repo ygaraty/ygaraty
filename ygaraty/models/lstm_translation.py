@@ -17,7 +17,7 @@ import math
 
 import numpy as np
 
-from ygaraty.compiler.layouts import C_STATE, H_OUT, H_STATE
+from ygaraty.compiler.graph.layouts import C_STATE, H_OUT, H_STATE
 from ygaraty.compiler.parameters import Parameters
 from ygaraty.compiler.shapes import ShapeTape
 from ygaraty.compiler.tape import Tape

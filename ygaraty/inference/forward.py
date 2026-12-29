@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from ..compiler.plan import Input, Task
-from ..compiler.spec import TapeSpecBuilder
+from ..compiler.graph.spec import TapeSpecBuilder
 from ..compiler.tape import Tape
 
 

@@ -17,7 +17,7 @@ import os
 
 import numpy as np
 
-from ygaraty.compiler.layouts import (
+from ygaraty.compiler.graph.layouts import (
     DECODER_PARAMS,
     ENCODER_PARAMS,
     packed_layout,

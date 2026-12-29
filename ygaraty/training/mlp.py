@@ -16,7 +16,7 @@ import numpy as np
 
 from ygaraty.compiler.optimizer import adam_options, with_optimizer
 from ygaraty.compiler.plan import split
-from ygaraty.compiler.sequence import resolve_views
+from ygaraty.compiler.graph.sequence import resolve_views
 from ygaraty.compiler.shapes import ShapeTape, regions
 from ygaraty.models.synthetic import initial_block
 from ygaraty.training.transformer import StepPlan

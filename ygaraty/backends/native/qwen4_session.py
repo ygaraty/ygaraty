@@ -5,24 +5,31 @@ weight delivery. Contributors use verified local GGUF and C/wgpu compute.
 """
 
 import codecs
-import hashlib
 import hmac
-import json
-import math
 import os
 import secrets
-import ssl
 import struct
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
-from http.server import ThreadingHTTPServer
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import numpy as np
 
 from ..webgpu.browser_assets import CHAT_VENDOR
+from .qwen4_session_cli import (
+    add_parser as add_parser,
+    handler as handler,
+    load_session as load_session,
+    remote_inputs as remote_inputs,
+    serve as serve,
+)
+from .qwen4_slots import (
+    ChatSlot as ChatSlot,
+    Slot as Slot,
+    manifest_identity as manifest_identity,
+    model_identity as model_identity,
+)
 
 CHAT_ASSETS = {
     **CHAT_VENDOR,
@@ -35,155 +42,6 @@ DEFAULT_REPLY_TOKENS = 2048
 MAX_REPLY_TOKENS = 8192
 MAX_BODY = 2 << 20
 MAX_MULTIMODAL_BODY = 32 << 20
-
-
-def model_identity(manifest):
-    """Hash the actual local weights, not just filenames or tensor shapes."""
-    hashes = []
-    for name in manifest["paths"]:
-        with open(name, "rb") as source:
-            hashes.append(hashlib.file_digest(source, "sha256").hexdigest())
-    return manifest_identity(manifest, hashes)
-
-
-def manifest_identity(manifest, hashes):
-    metadata = {k: v for k, v in manifest.items() if k != "paths"}
-    metadata["shards"] = hashes
-    return hashlib.sha256(
-        json.dumps(metadata, sort_keys=True).encode()
-    ).hexdigest()
-
-
-class Slot:
-    def __init__(self, first, last):
-        self.first, self.last = first, last
-        self.worker = None
-        self.ready = False
-        self.condition = threading.Condition()
-        self.pending = None
-        self.inflight = None
-        self.reply = None
-        self.failed = False
-        self.sequence = 0
-        self.polling = False
-        self.gpu_peak_bytes = 0
-        self.activation_batch = False
-        self.activation_batch_max = 4
-        self.prefix_fork = False
-        self.prefill_batch = 1
-        self.prefill_hidden = False
-        self.mtp_verify = False
-        self.mtp_head = False
-        self.capabilities = None
-        self.seen = 0.0
-
-    def call(self, operation, body=b"", position=0, timeout=120):
-        with self.condition:
-            if not self.worker or not self.ready or self.failed:
-                raise RuntimeError("Contributor is not ready")
-            if self.pending or self.inflight:
-                raise RuntimeError("Contributor already has work")
-            self.sequence += 1
-            self.reply = None
-            self.pending = (self.sequence, operation, position, body)
-            self.condition.notify_all()
-            if not self.condition.wait_for(
-                lambda: self.reply is not None or self.failed, timeout
-            ):
-                self.failed = True
-                self.condition.notify_all()
-                raise TimeoutError(
-                    "Contributor timed out; restart the session"
-                )
-            if self.failed:
-                raise RuntimeError("Contributor failed; restart the session")
-            return self.reply
-
-    def exchange(self, task_id, body, elapsed, digest):
-        with self.condition:
-            if self.polling:
-                raise ValueError("Duplicate worker poll")
-            if self.failed:
-                raise ValueError("Worker is retired")
-            if task_id:
-                if self.inflight is None or task_id != self.inflight[0]:
-                    raise ValueError("Stale or duplicate result")
-                operation = self.inflight[1]
-                self.reply = (body, elapsed, digest, operation)
-                self.inflight = None
-                self.condition.notify_all()
-            elif self.inflight:
-                raise ValueError("Missing result")
-            self.polling = True
-            self.seen = time.monotonic()
-            try:
-                self.condition.wait_for(
-                    lambda: self.pending is not None or self.failed, 15
-                )
-                if self.failed:
-                    raise ValueError("Worker is retired")
-                task = self.pending
-                self.pending = None
-                self.inflight = task
-                return task
-            finally:
-                self.polling = False
-                self.seen = time.monotonic()
-
-
-class ChatSlot:
-    """Serialize a worker's queue and combine ready decode rows across chats."""
-
-    def __init__(self, slot, final, width):
-        self.slot, self.final, self.width = slot, final, width
-        self.condition = threading.Condition()
-        self.pending = []
-        self.busy = False
-
-    def call(self, chat, operation, body=b"", position=0, decode=False):
-        result = Future()
-        ticket = (chat, operation, body, position, decode, result)
-        max_batch = max(1, min(4, int(os.environ.get("YGARATY_DECODE_BATCH_MAX", "2"))))
-        with self.condition:
-            self.pending.append(ticket)
-            self.condition.notify_all()
-            self.condition.wait_for(lambda: result.done() or
-                                    (not self.busy and self.pending[0] is ticket))
-            if result.done():
-                return result.result()
-            self.busy = True
-            if decode:
-                self.condition.wait_for(lambda: len(self.pending) >= max_batch, timeout=0.004)
-            group = [ticket]
-            if decode:
-                for t in self.pending[1:]:
-                    if len(group) >= max_batch:
-                        break
-                    if t[4] and t[1] == operation:
-                        group.append(t)
-            self.pending = [t for t in self.pending if t not in group]
-        try:
-            if len(group) == 1:
-                reply = self.slot.call("chat-" + operation, body, position * 4 + chat)
-                result.set_result((*reply, 1))
-            else:
-                packet = b"".join(struct.pack("<II", t[0], t[3]) + t[2] for t in group)
-                raw, seconds, _, _ = self.slot.call("decode-batch", packet, len(group))
-                stride = 4 if self.final else self.width
-                if len(raw) != len(group) * stride:
-                    self.slot.failed = True
-                    raise ValueError("Invalid decode batch response size")
-                for i, t in enumerate(group):
-                    t[5].set_result((raw[i*stride:(i+1)*stride], seconds, "", operation, len(group)))
-        except Exception as error:
-            for t in group:
-                if not t[5].done():
-                    t[5].set_exception(error)
-        finally:
-            with self.condition:
-                self.busy = False
-                self.condition.notify_all()
-        return result.result()
 
 
 class Session:
@@ -1246,190 +1104,3 @@ class Session:
                         self.warm_slots[chat] = retain
                     self.active_conversations.discard(conversation)
                     self.available.add(chat)
-
-
-def handler(session):
-    from urllib.parse import parse_qs
-
-    from ygaraty.serving.native_http import native_openai_handler
-
-    if not hasattr(session, "model_id"):
-        session.model_id = "qwen4"
-
-    def _qwen4_extra_route(req_handler, post, path, body):
-        if path == "/qwen4/join" and post:
-            return session.join(json.loads(body))
-        if path.startswith("/qwen4/stage-image/") and not post:
-            raw_slot = path[len("/qwen4/stage-image/") :]
-            if not raw_slot.isdigit():
-                raise ValueError("Invalid slot index")
-            qs = parse_qs(urlsplit(req_handler.path).query)
-            target = (qs.get("target") or ["portable"])[0]
-            return session.stage_image(int(raw_slot), target=target)
-        if path in ("/qwen4/ready", "/qwen4/leave", "/qwen4/exchange") and post:
-            slot = session.find(req_handler.headers.get("X-Worker", ""))
-            if path == "/qwen4/ready":
-                slot.ready = True
-                session.maybe_start_warmup()
-                return dict(ok=True)
-            if path == "/qwen4/leave":
-                with slot.condition:
-                    slot.failed = True
-                    slot.condition.notify_all()
-                return dict(ok=True)
-            task_id = int(req_handler.headers.get("X-Task", "0"))
-            elapsed = float(req_handler.headers.get("X-Seconds", "0"))
-            digest = req_handler.headers.get("X-Logits-SHA256", "")
-            if not math.isfinite(elapsed) or elapsed < 0:
-                raise ValueError("Invalid timing")
-            if digest and (
-                len(digest) != 64
-                or any(c not in "0123456789abcdef" for c in digest)
-            ):
-                raise ValueError("Invalid logits digest")
-            peak = int(req_handler.headers.get("X-GPU-Peak-Bytes", "0"))
-            if not 0 <= peak < 2**53:
-                raise ValueError("Invalid GPU memory high-water mark")
-            slot.gpu_peak_bytes = max(slot.gpu_peak_bytes, peak)
-            task = slot.exchange(task_id, body, elapsed, digest)
-            if task is None:
-                req_handler.send(204)
-                return None
-            number, operation, position, payload = task
-            req_handler.send(
-                200,
-                payload,
-                {
-                    "X-Task": number,
-                    "X-Operation": operation,
-                    "X-Position": position,
-                },
-            )
-            return None
-        req_handler.send(404)
-        return None
-
-    return native_openai_handler(
-        session,
-        worker_auth_prefix="/qwen4/",
-        extra_route=_qwen4_extra_route,
-        socket_timeout=150,
-        redirect_root=False,
-    )
-
-
-def add_parser(commands):
-    p = commands.add_parser(
-        "serve", help="Experimental Qwen4 native contributor session"
-    )
-    p.add_argument("--gguf", type=Path, required=True)
-    p.add_argument("--num-workers", type=int, choices=(1, 2), required=True)
-    p.add_argument("--max-chats", type=int, choices=(1, 2, 4), default=1)
-    p.add_argument("--split", type=int, default=28)
-    p.add_argument("--bind", required=True)
-    p.add_argument("--port", type=int, default=18876)
-    p.add_argument("--cert", type=Path, required=True)
-    p.add_argument("--key", type=Path, required=True)
-    p.add_argument("--auth-file", type=Path, required=True)
-    p.add_argument("--api-key-file", type=Path, required=True)
-    return p
-
-
-def remote_inputs(metadata):
-    """Decode a trusted SSH snapshot without opening any worker paths."""
-    from ..webgpu.checkpoints.gguf_remote import Header
-    from ..webgpu.checkpoints.qwen4_tokenizer import TextTokenizer
-
-    try:
-        manifest = metadata["manifest"]
-        hashes = metadata["shards"]
-        vocab = metadata["vocab"]
-        if (metadata["version"] != 1
-                or set(manifest) != {"config", "tensors", "ngram"}
-                or manifest["config"]["layers"] != 40
-                or manifest["tensors"]["token_embd.weight"]["shape"][0] != 248320
-                or not isinstance(hashes, list) or not hashes
-                or any(len(h) != 64 or len(bytes.fromhex(h)) != 32 for h in hashes)
-                or not isinstance(vocab["tokenizer.ggml.tokens"], list)):
-            raise ValueError
-        tokenizer = TextTokenizer(Header(version=3, metadata=vocab))
-        return manifest, manifest_identity(manifest, hashes), tokenizer
-    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
-        raise ValueError("Invalid Qwen4 metadata from SSH worker") from error
-
-
-def load_session(
-    gguf,
-    workers,
-    split,
-    key,
-    api_key,
-    max_chats,
-    context=None,
-    *,
-    warmup=False,
-    mtp_drafts=1,
-    no_auth=False,
-    auto_plan=False,
-    metadata=None,
-):
-    from ..webgpu.checkpoints.qwen4_gguf import Model
-    from ..webgpu.checkpoints.qwen4_tokenizer import TextTokenizer
-
-    if min(len(key), len(api_key)) < 32 or key == api_key:
-        raise ValueError(
-            "Use distinct contributor and API keys of 32+ characters"
-        )
-    if metadata is not None:
-        if gguf is not None or workers != 1:
-            raise ValueError("SSH metadata requires one remote Qwen4 worker")
-        manifest, identity, tokenizer = remote_inputs(metadata)
-    else:
-        with Model(gguf) as model:
-            manifest = model.manifest()
-        identity = model_identity(manifest)
-        tokenizer = TextTokenizer.from_gguf(gguf)
-    if context is not None:
-        if not isinstance(context, int) or not 1 <= context <= 131072:
-            raise ValueError("Context must be between 1 and 131072")
-        manifest["config"]["context"] = context
-    return Session(
-        manifest,
-        identity,
-        tokenizer,
-        workers,
-        split,
-        key,
-        api_key,
-        max_chats,
-        warmup=warmup,
-        mtp_drafts=mtp_drafts,
-        no_auth=no_auth,
-        auto_plan=auto_plan,
-    )
-
-
-def serve(args):
-    key, api_key = (
-        p.read_text().strip() for p in (args.auth_file, args.api_key_file)
-    )
-    session = load_session(args.gguf, args.num_workers, args.split, key, api_key, args.max_chats)
-    server = ThreadingHTTPServer((args.bind, args.port), handler(session))
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(args.cert, args.key)
-    server.socket = context.wrap_socket(server.socket, server_side=True)
-    print(
-        f"Qwen4 session: https://{args.bind}:{args.port}/qwen4#family=qwen4&key={key}",
-        flush=True,
-    )
-    print(
-        f"Up to {args.max_chats} concurrent chats, greedy text; contributors need local GGUF weights.",
-        flush=True,
-    )
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
-    return 0

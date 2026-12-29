@@ -488,7 +488,7 @@ class Tape:
         inputs after the memory. `residual`: the task returns only
         the layer's residual update, y - x.
         """
-        from ygaraty.compiler.layouts import (
+        from ygaraty.compiler.graph.layouts import (
             DECODER_PARAMS,
             ENCODER_PARAMS,
         )
@@ -1423,7 +1423,7 @@ class Tape:
         whose packed output holds the input's gradient, the memory's
         (decoder) and every parameter's (packed_layout).
         """
-        from ygaraty.compiler.layouts import packed_layout
+        from ygaraty.compiler.graph.layouts import packed_layout
 
         contributions = {}
         owned = bool(nodes) and nodes[0].attrs.get("owned", False)
