@@ -86,6 +86,33 @@ def lower_tape_to_stage_ir(
             manifest,
             max_patches=layer_opts.get("max_patches"),
         )
+    # Generic op-registry path for any custom/new ShapeTape composed from registered ops
+    # (when not using the packed Qwen3.5/Qwen3-MoE/Qwen4 GGUF lowerer below).
+    from .op_registry import can_lower_via_op_registry, lower_registered_tape
+
+    if not (
+        tape_ops
+        & {
+            "grouped_attention",
+            "qwen3moe_attention",
+            "qsa_sparse_attention",
+            "gated_delta",
+            "causal_conv1d",
+            "fused_qkv_gate_ab",
+            "fused_attn_qkv",
+            "qwen3moe_router",
+            "ple_inject",
+            "hc_mix",
+        }
+    ) and can_lower_via_op_registry(tape):
+        return lower_registered_tape(
+            tape,
+            manifest,
+            first=first,
+            last=last,
+            context=context,
+            target=target,
+        )
 
     cfg = manifest["config"]
     tensors = manifest["tensors"]
