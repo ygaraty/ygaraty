@@ -719,7 +719,14 @@ def run(args):
     if (
         getattr(args, "model", None)
         and args.model.lower()
-        in {"muse-glimmer", "muse-glimmer-1.5-30b-nvfp4", "meta-models/muse-glimmer-1.5-30b-nvfp4"}
+        in {
+            "muse-glimmer",
+            "muse-glimmer-1.5-30b-nvfp4",
+            "meta-models/muse-glimmer-1.5-30b-nvfp4",
+            "pascal-mini",
+            "pascal-mini-base",
+            "aspaslabs/pascal-mini-base",
+        }
         and args.contributors is None
     ):
         args.contributors = 1
@@ -786,6 +793,13 @@ def _run(args, quiet_json=False):
     } and not (args.bundle or args.bundle_url):
         from ..native.muse_launch import run as run_muse
         return run_muse(args)
+    if args.model.lower() in {
+        "pascal-mini",
+        "pascal-mini-base",
+        "aspaslabs/pascal-mini-base",
+    } and not (args.bundle or args.bundle_url):
+        from ..native.pascal_launch import run as run_pascal
+        return run_pascal(args)
 
     mode = getattr(args, "mode", "auto")
     if mode == "text":
