@@ -238,3 +238,83 @@ def emit_causal_block_bwd(
     d_prev = f"d_h_{l}"
     tasks.append(Task(d_prev, "add", [Input(f"d_res1_{l}"), Input(f"d_h_ln1_{l}")], (bt, hidden)))
     return d_prev
+
+
+def build_causal_transformer_tape(
+    *,
+    vocab: int,
+    hidden: int,
+    ffn: int,
+    heads: int,
+    layers: int,
+    seq_len: int,
+    batch: int = 1,
+    dropout: float = 0.0,
+    label_smoothing: float = 0.0,
+    ignore_index: int = -100,
+    first_layer: int = 0,
+    last_layer: int | None = None,
+):
+    """Build a differentiable forward `ShapeTape` for a causal Transformer stage.
+
+    Uses first-class `ShapeTape.mha_causal` and `ShapeTape.dropout` so
+    `tape.backward(loss)` generates the complete reverse-mode gradient graph
+    automatically without hand-writing backward `Task` lists.
+    """
+    from ygaraty.compiler.graph.shapes import ShapeTape
+
+    last_l = layers if last_layer is None else int(last_layer)
+    bt = batch * seq_len
+    dh = hidden // heads
+    tape = ShapeTape()
+
+    def _param(name: str, shape: tuple[int, int]) -> str:
+        return tape.declare(name, shape, {"kind": "parameter"}, parameter=True)
+
+    if first_layer == 0:
+        tok_emb = _param("tok_emb", (vocab, hidden))
+        cur = tape.embedding(tok_emb, [0] * bt, name="h_0")
+    else:
+        cur = tape.declare("h_in", (bt, hidden), {"kind": "input"})
+
+    for l in range(first_layer, last_l):
+        p = f"l{l}_"
+        ln1_g = _param(f"{p}ln1_g", (1, hidden))
+        ln1_b = _param(f"{p}ln1_b", (1, hidden))
+        wqkv = _param(f"{p}wqkv", (hidden, 3 * hidden))
+        wo = _param(f"{p}wo", (hidden, hidden))
+        ln2_g = _param(f"{p}ln2_g", (1, hidden))
+        ln2_b = _param(f"{p}ln2_b", (1, hidden))
+        w1 = _param(f"{p}w1", (hidden, ffn))
+        w2 = _param(f"{p}w2", (ffn, hidden))
+
+        ln1 = tape.layer_norm(cur, ln1_g, ln1_b)
+        qkv = tape.matmul(ln1, wqkv)
+        ctx = tape.mha_causal(qkv, seq_len=seq_len, head_dim=dh)
+        ao = tape.matmul(ctx, wo)
+        if dropout > 0.0:
+            ao = tape.dropout(ao, prob=dropout, tag=2 * l + 1)
+        res1 = tape.add(cur, ao)
+
+        ln2 = tape.layer_norm(res1, ln2_g, ln2_b)
+        ff1 = tape.matmul(ln2, w1)
+        act = tape.relu(ff1)
+        ff2 = tape.matmul(act, w2)
+        if dropout > 0.0:
+            ff2 = tape.dropout(ff2, prob=dropout, tag=2 * l + 2)
+        cur = tape.add(res1, ff2)
+
+    loss_id = None
+    if last_l == layers:
+        ln_f_g = _param("ln_f_g", (1, hidden))
+        ln_f_b = _param("ln_f_b", (1, hidden))
+        lm_head = _param("lm_head", (hidden, vocab))
+        ln_f = tape.layer_norm(cur, ln_f_g, ln_f_b)
+        logits = tape.matmul(ln_f, lm_head)
+        loss_id = tape.cross_entropy(
+            logits,
+            [0] * bt,
+            label_smoothing=label_smoothing,
+            ignore_index=ignore_index,
+        )
+    return tape, cur, loss_id

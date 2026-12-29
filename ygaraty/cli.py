@@ -116,24 +116,11 @@ def main(argv=None):
         from ygaraty.bench.cli import main as bench_main
 
         return bench_main(args[1:])
-    if len(args) >= 2 and args[0] == "pull" and args[1] in (
-        "muse-glimmer",
-        "muse-glimmer-1.5-30b-nvfp4",
-        "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
-    ):
-        from ygaraty.backends.native.engines.muse_glimmer_runner import pull_muse_glimmer_nvfp4
+    if len(args) >= 2 and args[0] == "pull":
+        from ygaraty.serving.workload_registry import resolve_pull_handler
 
-        pull_muse_glimmer_nvfp4(include_drafter="--no-drafter" not in args[2:])
-        return 0
-    if len(args) >= 2 and args[0] == "pull" and args[1] in (
-        "pascal-mini",
-        "pascal-mini-base",
-        "aspaslabs/pascal-mini-base",
-    ):
-        from ygaraty.backends.native.engines.pascal_runner import pull_pascal_mini_base
-
-        pull_pascal_mini_base()
-        return 0
+        if (pull_fn := resolve_pull_handler(args[1])) is not None:
+            return pull_fn(args[2:])
     try:
         from ygaraty.serving.cli import main as server
     except ModuleNotFoundError as error:

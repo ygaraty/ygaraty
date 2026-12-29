@@ -40,7 +40,7 @@ def lower_tape_to_stage_ir(
     """Lower any inference ShapeTape into a validated format-2 Stage Image IR."""
     # Dispatch specialized layer families strictly by Tape ops (never model names).
     tape_ops = {n.op for n in tape.nodes}
-    if tape_ops & {"loop_attention", "loop_moe"}:
+    if tape_ops & {"loop_mix", "nope_attn", "loop_attention", "loop_moe"}:
         from .layers.loop_transformer import lower_loop_transformer_tape
 
         return lower_loop_transformer_tape(
@@ -52,7 +52,7 @@ def lower_tape_to_stage_ir(
             admission=admission,
             sections=layer_opts.get("sections"),
         )
-    if "nvfp4_dense_block" in tape_ops:
+    if tape_ops & {"nvfp4_matmul", "gated_attn", "nvfp4_dense_block"}:
         from .layers.nvfp4_dense import lower_nvfp4_dense_tape
 
         return lower_nvfp4_dense_tape(
@@ -67,6 +67,16 @@ def lower_tape_to_stage_ir(
             use_tensor_gemm=bool(layer_opts.get("use_tensor_gemm", False)),
             dflash_tap_layers=layer_opts.get("dflash_tap_layers", ()),
             verify_batches=layer_opts.get("verify_batches", ()),
+        )
+    if "loop_embed_inject" in tape_ops:
+        from .layers.recurrent_moe import lower_recurrent_moe_tape
+
+        return lower_recurrent_moe_tape(
+            tape,
+            manifest,
+            first=first,
+            last=last,
+            context=context,
         )
     if tape_ops & {"vision_patch_embed", "vision_attn", "vision_spatial_merge"}:
         from .layers.vision_vit import lower_vision_vit_tape

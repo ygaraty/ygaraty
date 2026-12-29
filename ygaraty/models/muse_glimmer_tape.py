@@ -168,17 +168,77 @@ def build_muse_glimmer_tape(
             f"kv_cache_{layer}",
             (kv_cap, kv_heads * head_dim * 2),
         )
-        cur = tape.op(
-            "nvfp4_dense_block",
-            [cur, kv_state],
-            (1, hidden),
+        h = tape.op(
+            "rms_norm", [cur], (1, hidden), {"layer": layer, "role": "input_ln"},
+            name=f"l{layer}_in_ln",
+        )
+        q = tape.op(
+            "nvfp4_matmul", [h], (1, int(cfg["heads"]) * head_dim),
+            {"layer": layer, "role": "q_proj"}, name=f"l{layer}_q",
+        )
+        k = tape.op(
+            "nvfp4_matmul", [h], (1, kv_heads * head_dim),
+            {"layer": layer, "role": "k_proj"}, name=f"l{layer}_k",
+        )
+        v = tape.op(
+            "nvfp4_matmul", [h], (1, kv_heads * head_dim),
+            {"layer": layer, "role": "v_proj"}, name=f"l{layer}_v",
+        )
+        g = tape.op(
+            "nvfp4_matmul", [h], (1, int(cfg["heads"]) * head_dim),
+            {"layer": layer, "role": "gate_proj"}, name=f"l{layer}_agate",
+        )
+        attn = tape.op(
+            "gated_attn",
+            [q, k, v, g, kv_state],
+            (1, int(cfg["heads"]) * head_dim),
             {
                 "layer": layer,
-                "hidden": hidden,
-                "intermediate": intermediate,
                 "sliding": bool(sliding[layer]),
+                "window": window,
+                "rope_theta": float(cfg["layer_rope_theta"][layer]),
             },
-            name=f"l{layer}_nvfp4_block",
+            name=f"l{layer}_attn",
+        )
+        o = tape.op(
+            "nvfp4_matmul", [attn], (1, hidden),
+            {"layer": layer, "role": "o_proj"}, name=f"l{layer}_o",
+        )
+        o = tape.op(
+            "rms_norm", [o], (1, hidden), {"layer": layer, "role": "post_attn_ln"},
+            name=f"l{layer}_post_attn_ln",
+        )
+        cur = tape.op(
+            "residual_add", [cur, o], (1, hidden), {"layer": layer},
+            name=f"l{layer}_res1",
+        )
+        f_in = tape.op(
+            "rms_norm", [cur], (1, hidden), {"layer": layer, "role": "pre_ffn_ln"},
+            name=f"l{layer}_pre_ffn_ln",
+        )
+        f_gate = tape.op(
+            "nvfp4_matmul", [f_in], (1, intermediate),
+            {"layer": layer, "role": "ffn_gate"}, name=f"l{layer}_ffn_gate",
+        )
+        f_up = tape.op(
+            "nvfp4_matmul", [f_in], (1, intermediate),
+            {"layer": layer, "role": "ffn_up"}, name=f"l{layer}_ffn_up",
+        )
+        f_act = tape.op(
+            "swiglu", [f_gate, f_up], (1, intermediate), {"layer": layer},
+            name=f"l{layer}_swiglu",
+        )
+        f_down = tape.op(
+            "nvfp4_matmul", [f_act], (1, hidden),
+            {"layer": layer, "role": "ffn_down"}, name=f"l{layer}_ffn_down",
+        )
+        f_down = tape.op(
+            "rms_norm", [f_down], (1, hidden), {"layer": layer, "role": "post_ffn_ln"},
+            name=f"l{layer}_post_ffn_ln",
+        )
+        cur = tape.op(
+            "residual_add", [cur, f_down], (1, hidden), {"layer": layer},
+            name=f"l{layer}_res2",
         )
     if last == num_layers:
         cur = tape.op(
@@ -187,6 +247,13 @@ def build_muse_glimmer_tape(
             (1, vocab),
             {"hidden": hidden, "vocab": vocab},
             name="lm_head",
+        )
+        cur = tape.op(
+            "logit_softcap",
+            [cur],
+            (1, vocab),
+            {"cap": float(cfg.get("final_logit_softcapping", 20.0))},
+            name="softcap",
         )
         tape.op("sample", [cur], (1, 1), {"vocab": vocab}, name="sample")
     return tape

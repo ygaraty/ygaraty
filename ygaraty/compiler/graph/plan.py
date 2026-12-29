@@ -114,6 +114,12 @@ def split(
             "all_gather",
             "p2p_send",
             "p2p_recv",
+            "dropout",
+            "mha_causal_fwd",
+            "mha_causal_bwd",
+            "mha_cross_fwd",
+            "mha_cross_bwd_q",
+            "mha_cross_bwd_kv",
         ):
             tasks.append(
                 Task(

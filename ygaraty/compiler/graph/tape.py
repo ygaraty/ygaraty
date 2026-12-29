@@ -286,6 +286,57 @@ class Tape:
             "scale", [a], self.shapes[a], {"factor": float(factor)}, name
         )
 
+    def dropout(self, a, prob=0.0, *, tag=0, seed=1, name=None):
+        """Stateless deterministic GPU dropout (differentiable via same mask)."""
+        if not 0.0 <= float(prob) < 1.0:
+            raise ValueError(f"Dropout probability must be in [0, 1), got {prob}")
+        return self._op(
+            "dropout",
+            [a],
+            self.shapes[a],
+            {"prob": float(prob), "tag": int(tag), "seed": int(seed)},
+            name,
+        )
+
+    def mha_causal(self, qkv, *, seq_len, head_dim, scale=None, name=None):
+        """Fused causal multi-head attention: [B*T, 3*D] -> [B*T, D]."""
+        rows, cols = self.shapes[qkv]
+        if cols % 3 != 0:
+            raise ValueError(f"mha_causal QKV width {cols} must be divisible by 3")
+        d = cols // 3
+        if d % int(head_dim) != 0:
+            raise ValueError(f"Hidden dim {d} not divisible by head_dim {head_dim}")
+        sc = float(scale) if scale is not None else 1.0 / (int(head_dim) ** 0.5)
+        return self._op(
+            "mha_causal_fwd",
+            [qkv],
+            (rows, d),
+            {"seq_len": int(seq_len), "head_dim": int(head_dim), "scale": sc},
+            name,
+        )
+
+    def mha_cross(self, q, kv, *, seq_len, src_seq_len, head_dim, scale=None, name=None):
+        """Fused cross multi-head attention: Q [B*T, D], KV [B*S, 2*D] -> [B*T, D]."""
+        q_rows, d = self.shapes[q]
+        kv_rows, kv_cols = self.shapes[kv]
+        if kv_cols != 2 * d:
+            raise ValueError(f"mha_cross KV width {kv_cols} must equal 2*D ({2 * d})")
+        if d % int(head_dim) != 0:
+            raise ValueError(f"Hidden dim {d} not divisible by head_dim {head_dim}")
+        sc = float(scale) if scale is not None else 1.0 / (int(head_dim) ** 0.5)
+        return self._op(
+            "mha_cross_fwd",
+            [q, kv],
+            (q_rows, d),
+            {
+                "seq_len": int(seq_len),
+                "src_seq_len": int(src_seq_len),
+                "head_dim": int(head_dim),
+                "scale": sc,
+            },
+            name,
+        )
+
     def slice_columns(self, a, start, width, name=None):
         if start < 0 or width < 1 or start + width > self.shapes[a][1]:
             raise ValueError("Invalid column slice")
@@ -1106,6 +1157,43 @@ class Tape:
             elif node.op == "p2p_recv":
                 self.p2p_send(
                     g, peer=node.attrs["peer"], tag=node.attrs["tag"]
+                )
+            elif node.op == "dropout":
+                acc(
+                    a,
+                    self._op(
+                        "dropout", [g], self.shapes[a], dict(node.attrs)
+                    ),
+                )
+            elif node.op == "mha_causal_fwd":
+                acc(
+                    a,
+                    self._op(
+                        "mha_causal_bwd",
+                        [a, g],
+                        self.shapes[a],
+                        dict(node.attrs),
+                    ),
+                )
+            elif node.op == "mha_cross_fwd":
+                b = node.inputs[1]
+                acc(
+                    a,
+                    self._op(
+                        "mha_cross_bwd_q",
+                        [a, b, g],
+                        self.shapes[a],
+                        dict(node.attrs),
+                    ),
+                )
+                acc(
+                    b,
+                    self._op(
+                        "mha_cross_bwd_kv",
+                        [a, b, g],
+                        self.shapes[b],
+                        dict(node.attrs),
+                    ),
                 )
             elif node.op == "slice_columns":
                 acc(

@@ -137,25 +137,54 @@ def build_inkling2_tape(
             f"kv_l{layer}_p{pass_idx}",
             (ctx, kv_heads * head_dim * 2),
         )
+        h = tape.op(
+            "loop_mix",
+            [cur],
+            (1, hidden),
+            {"layer": layer, "pass": pass_idx, "role": "pre_attn"},
+            name=f"l{layer}_p{pass_idx}_mix1",
+        )
+        h = tape.op(
+            "causal_conv1d",
+            [h],
+            (1, hidden),
+            {"layer": layer, "pass": pass_idx, "conv": int(cfg.get("conv", 4))},
+            name=f"l{layer}_p{pass_idx}_conv",
+        )
         cur = tape.op(
-            "loop_attention",
-            [cur, kv_state],
+            "nope_attn",
+            [h, kv_state],
             (1, hidden),
             {"layer": layer, "pass": pass_idx, "hidden": hidden},
             name=f"l{layer}_p{pass_idx}_attn",
         )
-        cur = tape.op(
-            "loop_moe",
+        m_in = tape.op(
+            "loop_mix",
             [cur],
             (1, hidden),
-            {
-                "layer": layer,
-                "pass": pass_idx,
-                "experts": int(cfg["experts"]),
-                "top_k": int(cfg["top_k"]),
-                "expert_ffn": int(cfg["expert_ffn"]),
-            },
-            name=f"l{layer}_p{pass_idx}_moe",
+            {"layer": layer, "pass": pass_idx, "role": "pre_moe"},
+            name=f"l{layer}_p{pass_idx}_mix2",
+        )
+        route = tape.op(
+            "loop_moe_route",
+            [m_in],
+            (1, int(cfg["top_k"])),
+            {"layer": layer, "pass": pass_idx, "experts": int(cfg["experts"]), "top_k": int(cfg["top_k"])},
+            name=f"l{layer}_p{pass_idx}_route",
+        )
+        fgu = tape.op(
+            "loop_moe_fgu",
+            [m_in, route],
+            (int(cfg["top_k"]), int(cfg["expert_ffn"])),
+            {"layer": layer, "pass": pass_idx, "expert_ffn": int(cfg["expert_ffn"])},
+            name=f"l{layer}_p{pass_idx}_fgu",
+        )
+        cur = tape.op(
+            "loop_moe_down",
+            [fgu, route],
+            (1, hidden),
+            {"layer": layer, "pass": pass_idx, "hidden": hidden},
+            name=f"l{layer}_p{pass_idx}_down",
         )
 
     for il in range(first, min(last, loop_start)):

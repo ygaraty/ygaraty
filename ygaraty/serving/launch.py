@@ -783,23 +783,11 @@ def _run(args, quiet_json=False):
     if type(args.contributors) is not int or not 1 <= args.contributors <= 26:
         raise ValueError("--num-workers must be between 1 and 26")
 
-    if args.model.lower() in {"qwen4", "qwen4-35b-a3b"} and not (args.bundle or args.bundle_url):
-        from ygaraty.backends.native.qwen4_launch import run
-        return run(args)
-    if args.model.lower() in {
-        "muse-glimmer",
-        "muse-glimmer-1.5-30b-nvfp4",
-        "meta-models/muse-glimmer-1.5-30b-nvfp4",
-    } and not (args.bundle or args.bundle_url):
-        from ygaraty.backends.native.engines.muse_launch import run as run_muse
-        return run_muse(args)
-    if args.model.lower() in {
-        "pascal-mini",
-        "pascal-mini-base",
-        "aspaslabs/pascal-mini-base",
-    } and not (args.bundle or args.bundle_url):
-        from ygaraty.backends.native.engines.pascal_launch import run as run_pascal
-        return run_pascal(args)
+    if not (args.bundle or args.bundle_url):
+        from .workload_registry import resolve_launch_handler
+
+        if (launch_fn := resolve_launch_handler(args.model)) is not None:
+            return launch_fn(args)
 
     mode = getattr(args, "mode", "auto")
     if mode == "text":
@@ -838,10 +826,10 @@ def _run(args, quiet_json=False):
             from ygaraty.backends.webgpu.catalog import unknown_model
 
             raise unknown_model(args.model)
-        if layout.family == "qwen4":
-            from ygaraty.backends.native.qwen4_launch import run as run_qwen4
+        from .workload_registry import resolve_launch_handler
 
-            return run_qwen4(args, resolved=layout)
+        if (family_launch := resolve_launch_handler(family=layout.family)) is not None:
+            return family_launch(args, resolved=layout)
 
         from .model_registry import load
 
