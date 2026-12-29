@@ -1,15 +1,17 @@
 # WebGPU backend modules
 
-Configuration and immutable preparation are dependency-light. `factory`, `session`
-and `handles` implement the public contracts. `server`, `http_api` and `cli`
-compose the single-session relay host; optional dependencies are in the server
-extra. `_legacy` retains audited batching, artifact and contributor behavior.
-Browser assets are package resources. See [the user guide](../../../docs/README.md) for launch, scoped credentials
-and contributor setup. Tests live in `tests/webgpu/` at the repository root.
+WebGPU-specific compiler, browser runtime assets, model bundles, and
+`ygaraty.backend_contracts` adapters.
 
-`launch` provides the product entry point. `sharing` owns the anonymous SSH
-subprocess and coordinates Uvicorn startup/shutdown: never expose a port until
-this server has acquired it, never silently fall back to local links, and always
-close the tunnel on failure. The SSH event parser accepts only registration
-events and provider HTTPS hostnames. Tunnel tests replace all network/process
-operations; live smoke checks must be run explicitly with synthetic data.
+- **Contracts & adapters:** `factory.py`, `session.py`, `handles.py`,
+  `config.py`, `configuration.py`.
+- **WebGPU graph & bundles:** `distribution.py`, `graph.py`, `buffers.py`,
+  `operations.py`, `bundles.py`, `bundle_io.py`, `bundle_export.py`,
+  `bundle_validation.py`, `catalog.py`, `preparation.py`.
+- **Browser & contributor assets:** `browser_assets.py`, `browser/`,
+  `contributors/`.
+
+Backend-neutral CLI, coordinator, SSH fleet orchestration, and checkpoint
+loading live in `ygaraty.serving` and `ygaraty.checkpoints`; thin `sys.modules`
+aliases remain here (and under `_legacy/` and `checkpoints/`) for backwards
+compatibility. Tests live in `tests/webgpu/`.

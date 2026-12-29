@@ -389,30 +389,24 @@ def compile_causal_step(
     grads["tok_emb"] = "g_tok_emb"
     grads["pos_emb"] = d_cur
 
-    # 3. Adam optimizer updates
-    updates: dict[str, str] = {}
-    opt_attrs = {"beta1": cfg.beta1, "beta2": cfg.beta2, "epsilon": cfg.eps}
-    upd_attrs = {**opt_attrs, "learning_rate": cfg.lr, "step": step}
+    # 3. Adam optimizer updates (via shared compiler whole-tensor optimizer pass)
+    from ygaraty.compiler.graph.optimizer import append_whole_tensor_optimizer
+
     shapes = {n: w.shape for n, w in initial_causal_weights(cfg, seed=0).items()}
-    for name, pid in parameters.items():
-        sh = shapes[name]
-        gid = grads[pid]
-        mid = state_parameters["m"][name]
-        vid = state_parameters["v"][name]
-        tasks.append(Task(f"upd_m_{pid}", "adam_m", [Input(mid), Input(gid)], sh, opt_attrs))
-        tasks.append(Task(f"upd_v_{pid}", "adam_v", [Input(vid), Input(gid)], sh, opt_attrs))
-        tasks.append(
-            Task(
-                f"upd_w_{pid}",
-                "adam_update",
-                [Input(pid), Input(f"upd_m_{pid}"), Input(f"upd_v_{pid}")],
-                sh,
-                upd_attrs,
-            )
-        )
-        updates[pid] = f"upd_w_{pid}"
-        updates[mid] = f"upd_m_{pid}"
-        updates[vid] = f"upd_v_{pid}"
+    updates = append_whole_tensor_optimizer(
+        tasks,
+        shapes,
+        parameters,
+        state_parameters,
+        grads,
+        learning_rate=cfg.lr,
+        optimizer="adamw",
+        beta1=cfg.beta1,
+        beta2=cfg.beta2,
+        epsilon=cfg.eps,
+        weight_decay=0.0,
+        step=step,
+    )
 
     plan = StepPlan(tasks, constants, parameters, updates, "loss", step, state_parameters)
     return plan
@@ -453,6 +447,10 @@ def run_hybrid_diloco_metal_training(
     alpa_plans = plan_hybrid_islands(
         model_spec, island_mesh, num_islands=num_islands, local_steps_h=local_steps
     )
+    selected_plan = alpa_plans[0] if alpa_plans else None
+    if selected_plan is not None:
+        local_steps = int(selected_plan.local_steps_h)
+        num_islands = int(selected_plan.num_islands)
 
     # 2. Initialize global weights & DiLoCo coordinator
     w0 = initial_causal_weights(cfg, seed=seed)

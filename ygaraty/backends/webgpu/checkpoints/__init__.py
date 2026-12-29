@@ -1,1 +1,1 @@
-"""Local checkpoint loaders used by public bundle preparation."""
+"""Backwards-compatible package shims for `ygaraty.checkpoints`."""

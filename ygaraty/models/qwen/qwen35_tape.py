@@ -12,13 +12,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from ygaraty.backends.webgpu.distribution import (
-    compile_distribution as compile_qwen35_distribution,
-)
-from ygaraty.backends.webgpu.distribution import (
-    compile_stage as compile_qwen35_stage,
-)
-from ygaraty.compiler.shapes import ShapeTape
+from ygaraty.compiler.graph.shapes import ShapeTape
 
 # Canonical dense/hybrid Qwen3.5 family presets.
 QWEN35_PRESETS: dict[str, dict[str, Any]] = {
@@ -686,7 +680,5 @@ def build_qwen35_tape(
 __all__ = [
     "QWEN35_PRESETS",
     "build_qwen35_tape",
-    "compile_qwen35_distribution",
-    "compile_qwen35_stage",
     "preset_manifest",
 ]

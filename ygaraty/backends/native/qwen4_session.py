@@ -11,19 +11,18 @@ import json
 import math
 import os
 import secrets
-import socket
 import ssl
 import struct
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import numpy as np
 
-from ..webgpu.browser_assets import CHAT_VENDOR, chat_origin
+from ..webgpu.browser_assets import CHAT_VENDOR
 
 CHAT_ASSETS = {
     **CHAT_VENDOR,
@@ -227,7 +226,7 @@ class Session:
         self.vision_encoder = None
         if manifest.get("paths"):
             try:
-                from ygaraty.backends.webgpu.checkpoints.source import find_mmproj_gguf
+                from ygaraty.checkpoints.source import find_mmproj_gguf
 
                 self.mmproj_path = find_mmproj_gguf(manifest["paths"][0])
             except Exception:
@@ -399,25 +398,75 @@ class Session:
                 slot.first = st.first
                 slot.last = st.last
             self.distributed_plan = plan
+            try:
+                from ygaraty.compiler.planners.gguf_planner import (
+                    WorkerProfile,
+                    extract_gguf_profile,
+                    plan_execution_dag,
+                )
+
+                profile = extract_gguf_profile(self.manifest)
+                workers = [
+                    WorkerProfile(
+                        memory_budget_bytes=max(
+                            1, int(st.estimated_gpu_bytes * 2)
+                        ),
+                        backend=st.worker_backend,
+                        name=st.worker_name,
+                    )
+                    for st in plan.stages
+                ]
+                vision_bytes = (
+                    Path(self.mmproj_path).stat().st_size
+                    if self.mmproj_path and Path(self.mmproj_path).is_file()
+                    else 0
+                )
+                self.execution_dag = plan_execution_dag(
+                    profile,
+                    workers,
+                    vision_bytes=vision_bytes,
+                )
+            except Exception:
+                self.execution_dag = None
             self._plan_ready = True
             self.plan_cond.notify_all()
         return plan
 
+    def attach_remote_vision(self, send_patches):
+        """Attach a `RemoteVisionClient` for `role='vision'` worker offload."""
+        if self.mmproj_path is None:
+            raise ValueError("Session has no mmproj_path configured for vision offload")
+        from ygaraty.multimodal.remote_vision import RemoteVisionClient
+
+        self._remote_vision_client = RemoteVisionClient(
+            self.mmproj_path, send_patches
+        )
+        return self._remote_vision_client
+
     def stage_image(self, slot_index, *, target="portable"):
-        """Compile (and optionally link) a format-2 Stage Image IR for a session slot."""
-        from ygaraty.compiler.kernel_registry import link_stage_image
-        from ygaraty.compiler.stage_ir import compile_qwen4_stage_ir
+        """Compile (and optionally link) a format-2 Stage Image IR via ShapeTape."""
+        from ygaraty.compiler.stage_ir.kernel_registry import link_stage_image
+        from ygaraty.compiler.stage_ir.tape_inference import lower_tape_to_stage_ir
+        from ygaraty.models.qwen.qwen4_tape import build_qwen4_tape
 
         if not 0 <= slot_index < len(self.slots):
             raise ValueError("Invalid slot index")
         slot = self.slots[slot_index]
-        img = compile_qwen4_stage_ir(
+        ctx = self.config.get("context")
+        mtp = self.mtp_drafts if slot_index == len(self.slots) - 1 else 0
+        tape = build_qwen4_tape(
             self.manifest,
             slot.first,
             slot.last,
-            context=self.config.get("context"),
-            slots=self.max_chats,
-            mtp_drafts=self.mtp_drafts if slot_index == len(self.slots) - 1 else 0,
+            context=ctx,
+            mtp_drafts=mtp,
+        )
+        img = lower_tape_to_stage_ir(
+            tape,
+            self.manifest,
+            first=slot.first,
+            last=slot.last,
+            context=ctx,
         )
         if target in ("metal", "vulkan"):
             return link_stage_image(img, target=target)
@@ -1200,237 +1249,73 @@ class Session:
 
 
 def handler(session):
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
+    from urllib.parse import parse_qs
 
-        def log_message(self, *_):
-            pass  # Never log invitation credentials or chat contents.
+    from ygaraty.serving.native_http import native_openai_handler
 
-        def setup(self):
-            super().setup()
-            self.connection.settimeout(150)
-            self.connection.setsockopt(
-                socket.IPPROTO_TCP, socket.TCP_NODELAY, 1
+    if not hasattr(session, "model_id"):
+        session.model_id = "qwen4"
+
+    def _qwen4_extra_route(req_handler, post, path, body):
+        if path == "/qwen4/join" and post:
+            return session.join(json.loads(body))
+        if path.startswith("/qwen4/stage-image/") and not post:
+            raw_slot = path[len("/qwen4/stage-image/") :]
+            if not raw_slot.isdigit():
+                raise ValueError("Invalid slot index")
+            qs = parse_qs(urlsplit(req_handler.path).query)
+            target = (qs.get("target") or ["portable"])[0]
+            return session.stage_image(int(raw_slot), target=target)
+        if path in ("/qwen4/ready", "/qwen4/leave", "/qwen4/exchange") and post:
+            slot = session.find(req_handler.headers.get("X-Worker", ""))
+            if path == "/qwen4/ready":
+                slot.ready = True
+                session.maybe_start_warmup()
+                return dict(ok=True)
+            if path == "/qwen4/leave":
+                with slot.condition:
+                    slot.failed = True
+                    slot.condition.notify_all()
+                return dict(ok=True)
+            task_id = int(req_handler.headers.get("X-Task", "0"))
+            elapsed = float(req_handler.headers.get("X-Seconds", "0"))
+            digest = req_handler.headers.get("X-Logits-SHA256", "")
+            if not math.isfinite(elapsed) or elapsed < 0:
+                raise ValueError("Invalid timing")
+            if digest and (
+                len(digest) != 64
+                or any(c not in "0123456789abcdef" for c in digest)
+            ):
+                raise ValueError("Invalid logits digest")
+            peak = int(req_handler.headers.get("X-GPU-Peak-Bytes", "0"))
+            if not 0 <= peak < 2**53:
+                raise ValueError("Invalid GPU memory high-water mark")
+            slot.gpu_peak_bytes = max(slot.gpu_peak_bytes, peak)
+            task = slot.exchange(task_id, body, elapsed, digest)
+            if task is None:
+                req_handler.send(204)
+                return None
+            number, operation, position, payload = task
+            req_handler.send(
+                200,
+                payload,
+                {
+                    "X-Task": number,
+                    "X-Operation": operation,
+                    "X-Position": position,
+                },
             )
+            return None
+        req_handler.send(404)
+        return None
 
-        def send(self, code, body=b"", headers=None):
-            self.send_response(code)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            for k, v in (headers or {}).items():
-                self.send_header(k, str(v))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def chat_cors(self):
-            return not session.no_auth and chat_origin(
-                urlsplit(self.path).path, self.headers.get("Origin")
-            )
-
-        def end_headers(self):
-            if hasattr(self, "headers") and self.chat_cors():
-                self.send_header("Access-Control-Allow-Origin", self.headers["Origin"])
-                self.send_header("Vary", "Origin")
-                self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST")
-            super().end_headers()
-
-        def do_OPTIONS(self):
-            self.send_response(204 if self.chat_cors() else 403)
-            self.end_headers()
-
-        def do_GET(self):
-            self.handle_request(False)
-
-        def do_POST(self):
-            self.handle_request(True)
-
-        def stream_chat(self, data):
-            completion_id = "chatcmpl-" + secrets.token_hex(8)
-            created = int(time.time())
-            def chunk(delta, reason=None):
-                event = dict(id=completion_id, created=created, model="qwen4",
-                             object="chat.completion.chunk",
-                             choices=[dict(index=0, delta=delta, finish_reason=reason)])
-                self.sse_event(json.dumps(event))
-            def emit(text):
-                if not self.streaming:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    self.streaming = self.close_connection = True
-                    chunk({"role": "assistant"})
-                if text:
-                    chunk({"content": text})
-            result = session.generate(data, on_text=emit)
-            emit("")
-            tcs = result["choices"][0]["message"].get("tool_calls")
-            if tcs:
-                chunk({"tool_calls": [dict(index=i, **tc) for i, tc in enumerate(tcs)]})
-            chunk({}, result["choices"][0]["finish_reason"])
-            if data.get("stream_options", {}).get("include_usage"):
-                stats = result["ygaraty"]
-                self.sse_event(json.dumps(dict(id=completion_id, created=created, model="qwen4",
-                    object="chat.completion.chunk", choices=[], usage=result["usage"],
-                    ygaraty={k: stats[k] for k in ("generated", "resumedConversationTokens")})))
-            self.sse_event("[DONE]")
-
-        def sse_event(self, data):
-            self.wfile.write(f"data: {data}\n\n".encode())
-            self.wfile.flush()
-
-        def handle_request(self, post):
-            self.streaming = False
-            try:
-                path = urlsplit(self.path).path
-                if not post and path in CHAT_ASSETS:
-                    from ..webgpu.browser_assets import BROWSER_ROOT
-
-                    name, mime = CHAT_ASSETS[path]
-                    return self.send(
-                        200,
-                        BROWSER_ROOT.joinpath(name).read_bytes(),
-                        {
-                            "Content-Type": mime if mime.startswith("font/") else mime + "; charset=utf-8",
-                            "Referrer-Policy": "no-referrer",
-                            "X-Content-Type-Options": "nosniff",
-                            "X-Frame-Options": "DENY",
-                        },
-                    )
-                is_worker = path.startswith("/qwen4/")
-                if is_worker or not session.no_auth:
-                    key = session.key if is_worker else session.api_key
-                    if not hmac.compare_digest(
-                        self.headers.get("Authorization", ""), "Bearer " + key
-                    ):
-                        self.close_connection = True
-                        return self.send(401)
-                if self.headers.get("Transfer-Encoding"):
-                    raise ValueError("Chunked requests are unsupported")
-                size = int(self.headers.get("Content-Length", "0"))
-                max_body = (
-                    MAX_MULTIMODAL_BODY
-                    if post and path == "/v1/chat/completions" and session.mmproj_path is not None
-                    else MAX_BODY
-                )
-                if not 0 <= size <= max_body:
-                    raise ValueError("Request too large")
-                body = self.rfile.read(size)
-                if len(body) != size:
-                    raise ValueError("Truncated body")
-                if path == "/v1/local-sessions" and not post:
-                    from ..webgpu import daemon
-
-                    if session.no_auth:
-                        return self.send(403)
-                    result = daemon.local_sessions(self.headers.get("Host"), self.client_address[0])
-                elif path == "/v1/status" and not post:
-                    result = session.status()
-                    details = session.chat_status()["details"]
-                    result.update({k: details[k] for k in ("stats", "slots", "context_tokens", "network")})
-                elif path == "/v1/session" and not post:
-                    result = session.chat_status()
-                elif path == "/v1/models" and not post:
-                    result = dict(
-                        object="list",
-                        data=[
-                            dict(
-                                id="qwen4",
-                                object="model",
-                                owned_by="local",
-                                modalities=session.modalities,
-                            )
-                        ],
-                    )
-                elif path == "/v1/chat/completions" and post:
-                    data = json.loads(body)
-                    if isinstance(data, dict) and data.get("stream") is True:
-                        return self.stream_chat(data)
-                    result = session.generate(data)
-                elif path == "/qwen4/join" and post:
-                    result = session.join(json.loads(body))
-                elif path.startswith("/qwen4/stage-image/") and not post:
-                    from urllib.parse import parse_qs
-
-                    raw_slot = path[len("/qwen4/stage-image/") :]
-                    if not raw_slot.isdigit():
-                        raise ValueError("Invalid slot index")
-                    qs = parse_qs(urlsplit(self.path).query)
-                    target = (qs.get("target") or ["portable"])[0]
-                    result = session.stage_image(int(raw_slot), target=target)
-                elif (
-                    path in ("/qwen4/ready", "/qwen4/leave", "/qwen4/exchange")
-                    and post
-                ):
-                    slot = session.find(self.headers.get("X-Worker", ""))
-                    if path == "/qwen4/ready":
-                        slot.ready = True
-                        session.maybe_start_warmup()
-                        result = dict(ok=True)
-                    elif path == "/qwen4/leave":
-                        with slot.condition:
-                            slot.failed = True
-                            slot.condition.notify_all()
-                        result = dict(ok=True)
-                    else:
-                        task_id = int(self.headers.get("X-Task", "0"))
-                        elapsed = float(self.headers.get("X-Seconds", "0"))
-                        digest = self.headers.get("X-Logits-SHA256", "")
-                        if not math.isfinite(elapsed) or elapsed < 0:
-                            raise ValueError("Invalid timing")
-                        if digest and (
-                            len(digest) != 64
-                            or any(c not in "0123456789abcdef" for c in digest)
-                        ):
-                            raise ValueError("Invalid logits digest")
-                        peak = int(self.headers.get("X-GPU-Peak-Bytes", "0"))
-                        if not 0 <= peak < 2**53:
-                            raise ValueError("Invalid GPU memory high-water mark")
-                        slot.gpu_peak_bytes = max(slot.gpu_peak_bytes, peak)
-                        task = slot.exchange(task_id, body, elapsed, digest)
-                        if task is None:
-                            return self.send(204)
-                        number, operation, position, payload = task
-                        return self.send(
-                            200,
-                            payload,
-                            {
-                                "X-Task": number,
-                                "X-Operation": operation,
-                                "X-Position": position,
-                            },
-                        )
-                else:
-                    return self.send(404)
-                self.send(
-                    200,
-                    json.dumps(result).encode(),
-                    {"Content-Type": "application/json"},
-                )
-            except (
-                ValueError,
-                KeyError,
-                TypeError,
-                RuntimeError,
-                TimeoutError,
-            ) as error:
-                self.close_connection = True
-                if self.streaming:
-                    self.sse_event(json.dumps(dict(error=dict(message=str(error)))))
-                    return
-                self.send(
-                    409
-                    if isinstance(error, (RuntimeError, TimeoutError))
-                    else 400,
-                    json.dumps(dict(error=dict(message=str(error)))).encode(),
-                    {"Content-Type": "application/json"},
-                )
-            except (BrokenPipeError, ConnectionResetError):
-                self.close_connection = True
-
-    return Handler
+    return native_openai_handler(
+        session,
+        worker_auth_prefix="/qwen4/",
+        extra_route=_qwen4_extra_route,
+        socket_timeout=150,
+        redirect_root=False,
+    )
 
 
 def add_parser(commands):

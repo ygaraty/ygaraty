@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from ygaraty.compiler.kernel_registry import link_stage_image
-from ygaraty.compiler.model_audit import audit_qwen35_preset
+from ygaraty.bench.model_audit import audit_qwen35_preset
 from ygaraty.compiler.stage_ir import FORMAT_V2, validate_stage_image
 from ygaraty.compiler.tape_inference import lower_tape_to_stage_ir
 from ygaraty.models.qwen import build_qwen35_tape, preset_manifest
@@ -67,7 +67,7 @@ def test_model_audit_single_worker_speed_ordering():
 
 
 def test_direct_qwen35_stage_and_heterogeneous_27b_plan_compile():
-    from ygaraty.compiler.model_audit import AMD_680M, APPLE_M5
+    from ygaraty.bench.model_audit import AMD_680M, APPLE_M5
     from ygaraty.models.qwen import (
         compile_qwen35_direct_stage,
         plan_and_compile_qwen35,

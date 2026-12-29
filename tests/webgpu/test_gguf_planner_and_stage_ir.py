@@ -17,7 +17,6 @@ from ygaraty.compiler.stage_ir import (
     FORMAT_V1,
     FORMAT_V2,
     StageImageV2Builder,
-    compile_qwen4_stage_ir,
     validate_stage_image,
 )
 
@@ -194,14 +193,17 @@ def test_cost_model_moe_deltanet_qsa():
 
 
 def test_stage_ir_v2_compile_qwen4_slice_and_validation():
+    from ygaraty.compiler.stage_ir.tape_inference import lower_tape_to_stage_ir
+    from ygaraty.models.qwen import build_qwen4_tape
+
     manifest = _mock_qwen4_manifest(layers=8, context=4096)
-    img = compile_qwen4_stage_ir(
+    tape = build_qwen4_tape(manifest, first=0, last=8, context=4096, mtp_drafts=2)
+    img = lower_tape_to_stage_ir(
+        tape,
         manifest,
         first=0,
         last=8,
         context=4096,
-        slots=1,
-        mtp_drafts=2,
     )
     assert img["format"] == FORMAT_V2
     validate_stage_image(img)
@@ -255,10 +257,13 @@ def test_stage_ir_rejects_v2_features_in_v1_image():
 
 
 def test_kernel_registry_links_metal_and_vulkan_stage_images():
-    from ygaraty.compiler.kernel_registry import link_stage_image
+    from ygaraty.compiler.stage_ir.kernel_registry import link_stage_image
+    from ygaraty.compiler.stage_ir.tape_inference import lower_tape_to_stage_ir
+    from ygaraty.models.qwen import build_qwen4_tape
 
     manifest = _mock_qwen4_manifest(layers=4, context=4096)
-    portable = compile_qwen4_stage_ir(manifest, first=0, last=4, context=4096, mtp_drafts=1)
+    tape = build_qwen4_tape(manifest, first=0, last=4, context=4096, mtp_drafts=1)
+    portable = lower_tape_to_stage_ir(tape, manifest, first=0, last=4, context=4096)
 
     metal = link_stage_image(portable, target="metal")
     assert metal["target"] == "metal-ir-v2"
@@ -379,10 +384,8 @@ def test_unified_shapetape_and_arena_allocator_for_training_and_inference():
     from ygaraty.backends.webgpu.graph import ShapeTape as WebgpuShapeTape
     from ygaraty.compiler.arena import allocate_arena
     from ygaraty.compiler.shapes import ShapeTape as CompilerShapeTape
-    from ygaraty.compiler.tape_inference import (
-        build_qwen4_tape,
-        lower_tape_to_stage_ir,
-    )
+    from ygaraty.compiler.tape_inference import lower_tape_to_stage_ir
+    from ygaraty.models.qwen import build_qwen4_tape
 
     # Single unified ShapeTape across compiler and webgpu
     assert WebgpuShapeTape is CompilerShapeTape

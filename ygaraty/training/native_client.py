@@ -15,7 +15,7 @@ import urllib.parse
 
 import numpy as np
 
-from ygaraty.backends.native.metal_training import MetalTrainingExecutor
+from ygaraty.backends.native.metal_training import NativeTrainingExecutor
 from ygaraty.compiler.tasks import Input, Task
 from ygaraty.training import tensor_transport
 from ygaraty.training.transformer import StepPlan
@@ -53,10 +53,13 @@ def _materialize_step_plan(template: dict, meta: dict, step_tensors: dict[str, n
     )
 
 
-class _KeepAliveClient:
-    """Persistent HTTP/1.1 client with automatic reconnect on transient drops."""
+class _RetryingHttpClient:
+    """Short-lived HTTP/1.1 client with automatic retries on transient drops.
 
-    def __init__(self, base_url: str, timeout: float = 30.0):
+    Uses `Connection: close` per request for Wi-Fi / LAN resilience.
+    """
+
+    def __init__(self, base_url: str, timeout: float = 5.0):
         parsed = urllib.parse.urlparse(base_url)
         self.scheme = parsed.scheme
         self.host = parsed.hostname or "127.0.0.1"
@@ -64,12 +67,17 @@ class _KeepAliveClient:
         self.timeout = timeout
         self.conn: http.client.HTTPConnection | None = None
 
-    def _connect(self):
+    def _open_conn(self) -> http.client.HTTPConnection:
         self.close()
         if self.scheme == "https":
-            self.conn = http.client.HTTPSConnection(self.host, self.port, timeout=self.timeout)
+            self.conn = http.client.HTTPSConnection(
+                self.host, self.port, timeout=self.timeout
+            )
         else:
-            self.conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+            self.conn = http.client.HTTPConnection(
+                self.host, self.port, timeout=self.timeout
+            )
+        return self.conn
 
     def request(
         self,
@@ -88,17 +96,12 @@ class _KeepAliveClient:
         }
         if body is not None:
             headers["Content-Type"] = content_type
-        req_timeout = 5.0
         last_err: Exception | None = None
         for attempt in range(8):
             try:
-                self.close()
-                if self.scheme == "https":
-                    self.conn = http.client.HTTPSConnection(self.host, self.port, timeout=req_timeout)
-                else:
-                    self.conn = http.client.HTTPConnection(self.host, self.port, timeout=req_timeout)
-                self.conn.request(method, path, body=body, headers=headers)
-                resp = self.conn.getresponse()
+                conn = self._open_conn()
+                conn.request(method, path, body=body, headers=headers)
+                resp = conn.getresponse()
                 data = resp.read()
                 status, ctype = resp.status, resp.getheader("Content-Type", "")
                 self.close()
@@ -118,6 +121,9 @@ class _KeepAliveClient:
             self.conn = None
 
 
+_KeepAliveClient = _RetryingHttpClient
+
+
 def contribute_native(
     base_url: str,
     join_token: str,
@@ -128,8 +134,8 @@ def contribute_native(
 ) -> dict:
     """Join a TrainingSession over HTTP and train until completion on Metal/Vulkan."""
     cid = client_id or f"native-{secrets.token_hex(12)}"
-    ex = MetalTrainingExecutor(mixed_precision=mixed_precision, backend=backend)
-    http_client = _KeepAliveClient(base_url, timeout=30.0)
+    ex = NativeTrainingExecutor(mixed_precision=mixed_precision, backend=backend)
+    http_client = _RetryingHttpClient(base_url, timeout=5.0)
     plan_cache: dict[str, dict] = {}
     worker = None
     worker_token = None
@@ -309,7 +315,9 @@ def main():
     p.add_argument("--url", required=True)
     p.add_argument("--token", required=True)
     p.add_argument("--client-id", default=None)
-    p.add_argument("--backend", choices=("auto", "metal", "vulkan"), default="auto")
+    p.add_argument(
+        "--backend", choices=("auto", "metal", "vulkan", "hip"), default="auto"
+    )
     p.add_argument("--mixed-precision", action="store_true")
     args = p.parse_args()
     rep = contribute_native(

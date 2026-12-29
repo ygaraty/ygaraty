@@ -140,3 +140,87 @@ def decode_chunked(frames):
             meta_out = {k: v for k, v in meta.items() if k not in ("_chunk", "_chunks")}
         merged.update(tensors)
     return meta_out or {}, merged
+
+
+def recv_exact(sock, n: int) -> bytes:
+    """Read exactly `n` bytes from a blocking TCP socket."""
+    buf = bytearray(n)
+    mv = memoryview(buf)
+    got = 0
+    while got < n:
+        chunk = sock.recv_into(mv[got:], n - got)
+        if chunk == 0:
+            raise EOFError("Peer closed TCP socket")
+        got += chunk
+    return bytes(buf)
+
+
+def send_chunked_msg(
+    sock,
+    meta: dict,
+    tensors: dict[str, np.ndarray],
+    *,
+    wire_dtype: str = "f32le",
+) -> int:
+    """Send a chunked YGT1 message over TCP with big-endian length framing."""
+    frames = encode_chunked(
+        meta, tensors, dtypes={k: wire_dtype for k in tensors}
+    )
+    sock.sendall(struct.pack("!I", len(frames)))
+    total = 4
+    for fr in frames:
+        sock.sendall(struct.pack("!I", len(fr)))
+        sock.sendall(fr)
+        total += 4 + len(fr)
+    return total
+
+
+def recv_chunked_msg(sock) -> tuple[dict, dict[str, np.ndarray], int]:
+    """Receive a chunked YGT1 message sent by `send_chunked_msg`."""
+    (n_frames,) = struct.unpack("!I", recv_exact(sock, 4))
+    frames: list[bytes] = []
+    total = 4
+    for _ in range(n_frames):
+        (flen,) = struct.unpack("!I", recv_exact(sock, 4))
+        frames.append(recv_exact(sock, flen))
+        total += 4 + flen
+    meta, tensors = decode_chunked(frames)
+    return meta, tensors, total
+
+
+def rpc_call(
+    host: str,
+    port: int,
+    req_meta: dict,
+    req_tensors: dict[str, np.ndarray],
+    *,
+    wire_dtype: str = "f32le",
+    timeout: float = 120.0,
+    retries: int = 12,
+) -> tuple[dict, dict[str, np.ndarray], int, int]:
+    """Fresh-socket-per-RPC chunked YGT1 call (resilient to Wi-Fi idle stalls)."""
+    import socket
+    import time
+
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        sock = None
+        try:
+            sock = socket.create_connection((host, port), timeout=timeout)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.settimeout(timeout)
+            tx = send_chunked_msg(sock, req_meta, req_tensors, wire_dtype=wire_dtype)
+            resp_meta, resp_tensors, rx = recv_chunked_msg(sock)
+            return resp_meta, resp_tensors, tx, rx
+        except (OSError, EOFError) as exc:
+            last_err = exc
+            time.sleep(min(5.0, 0.5 * (attempt + 1)))
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    raise ConnectionError(
+        f"RPC {req_meta.get('type')} to {host}:{port} failed: {last_err}"
+    )

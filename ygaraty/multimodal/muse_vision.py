@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ygaraty.backends.webgpu.checkpoints.safetensors_index import read_safetensors_dir
+from ygaraty.checkpoints.safetensors_index import read_safetensors_dir
 
 
 @dataclass(frozen=True)

@@ -15,9 +15,9 @@ from urllib.parse import urlencode
 from ygaraty.backend_contracts.models import SessionState
 
 from ..progress import stage
-from ..webgpu.lan import check_address, lan_address, lan_certificate
-from ..webgpu.launch import public_origin
-from ..webgpu.sharing import serve_launch
+from ygaraty.serving.lan import check_address, lan_address, lan_certificate
+from ygaraty.serving.launch import public_origin
+from ygaraty.serving.sharing import serve_launch
 from .qwen4_session import (
     DEFAULT_REPLY_TOKENS,
     MAX_REPLY_TOKENS,
@@ -60,7 +60,7 @@ class LaunchStatus:
         )
 
     def status(self):
-        from ..webgpu.launch_screen import STAGES
+        from ygaraty.serving.launch_screen import STAGES
 
         workers = self.session.status()["workers"]
         return {
@@ -125,7 +125,7 @@ def _resolve_qwen4_gguf(args, resolved=None):
 
 
 def run(args, resolved=None):
-    from ..webgpu.cli import ensure_keys
+    from ygaraty.serving.cli import ensure_keys
     from ..webgpu.config import save_config
 
     # Check user-selected sharing before synthesizing the loopback chat URL.
@@ -262,7 +262,7 @@ def run(args, resolved=None):
 
         from ygaraty.compiler.gguf_planner import GIB, WorkerProfile
 
-        from ..webgpu.diagnostics import _system_ram_gib
+        from ygaraty.serving.diagnostics import _system_ram_gib
 
         local_mem = int((_system_ram_gib() or 16.0) * GIB * 0.75)
         local_bw = 150.0 if platform.system() == "Darwin" else 100.0

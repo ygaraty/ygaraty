@@ -11,7 +11,6 @@ import math
 import os
 import re
 import socket
-import struct
 import threading
 import time
 from collections import Counter
@@ -63,103 +62,26 @@ def _emit_optimizer_tasks(
     grads: dict[str, str],
 ) -> dict[str, str]:
     """Append gradient clipping + AdamW or hybrid Muon+AdamW update tasks."""
-    updates: dict[str, str] = {}
-    opt_attrs = {"beta1": 0.9, "beta2": 0.98, "epsilon": 1e-8}
-    if spec.clip_norm > 0.0:
-        ss_inputs: list[Input] = []
-        for name, pid in parameters.items():
-            gid = grads[pid]
-            tasks.append(Task(f"ss_{pid}", "sum_squares", [Input(gid)], (1, 1)))
-            ss_inputs.append(Input(f"ss_{pid}"))
-        tasks.append(Task("gnorm_sq", "add_many", ss_inputs, (1, 1)))
+    from ygaraty.compiler.graph.optimizer import append_whole_tensor_optimizer
 
-    for name, pid in parameters.items():
-        sh = weights[name].shape
-        gid = grads[pid]
-        mid = state_parameters["m"][name]
-        vid = state_parameters["v"][name]
-        if spec.clip_norm > 0.0:
-            tasks.append(
-                Task(f"cg_{pid}", "clip_gradient", [Input(gid), Input("gnorm_sq")], sh, {"clip_norm": spec.clip_norm})
-            )
-            gid = f"cg_{pid}"
-
-        use_muon = (
-            spec.optimizer == "muon"
-            and sh[0] > 1
-            and sh[1] > 1
-            and name not in ("tok_emb", "lm_head")
-        )
-        if use_muon:
-            rows, cols = int(sh[0]), int(sh[1])
-            beta = float(spec.muon_momentum)
-            m_tid = f"muon_m_{pid}"
-            u_tid = f"muon_u_{pid}"
-            tasks.append(Task(m_tid, "adam_m", [Input(mid), Input(gid)], sh, {"beta1": beta}))
-            tasks.append(Task(u_tid, "adam_m", [Input(m_tid), Input(gid)], sh, {"beta1": beta}))
-            tasks.append(Task(f"muon_ss_{pid}", "sum_squares", [Input(u_tid)], (1, 1)))
-            tasks.append(Task(f"muon_inv_{pid}", "inverse_norm", [Input(f"muon_ss_{pid}")], (1, 1), {"epsilon": 1e-7}))
-            x_tid = f"muon_x0_{pid}"
-            tasks.append(Task(x_tid, "mul", [Input(u_tid), Input(f"muon_inv_{pid}")], sh))
-            transposed = rows > cols
-            r, c = (cols, rows) if transposed else (rows, cols)
-            if transposed:
-                xt_init = f"muon_x0t_{pid}"
-                tasks.append(Task(xt_init, "transpose", [Input(x_tid)], (r, c)))
-                x_tid = xt_init
-            fp32 = {"precision": "fp32"}
-            for step_i in range(spec.muon_ns_steps):
-                xt = f"muon_xt_{pid}_{step_i}"
-                a = f"muon_a_{pid}_{step_i}"
-                a2 = f"muon_a2_{pid}_{step_i}"
-                ba = f"muon_ba_{pid}_{step_i}"
-                ca2 = f"muon_ca2_{pid}_{step_i}"
-                b = f"muon_b_{pid}_{step_i}"
-                bx = f"muon_bx_{pid}_{step_i}"
-                ax = f"muon_ax_{pid}_{step_i}"
-                x_nxt = f"muon_x_{pid}_{step_i + 1}"
-                tasks.append(Task(xt, "transpose", [Input(x_tid)], (c, r)))
-                tasks.append(Task(a, "matmul", [Input(x_tid), Input(xt)], (r, r), fp32))
-                tasks.append(Task(a2, "matmul", [Input(a), Input(a)], (r, r), fp32))
-                tasks.append(Task(ba, "scale", [Input(a)], (r, r), {"factor": -4.7750}))
-                tasks.append(Task(ca2, "scale", [Input(a2)], (r, r), {"factor": 2.0315}))
-                tasks.append(Task(b, "add", [Input(ba), Input(ca2)], (r, r)))
-                tasks.append(Task(bx, "matmul", [Input(b), Input(x_tid)], (r, c), fp32))
-                tasks.append(Task(ax, "scale", [Input(x_tid)], (r, c), {"factor": 3.4445}))
-                tasks.append(Task(x_nxt, "add", [Input(ax), Input(bx)], (r, c)))
-                x_tid = x_nxt
-            if transposed:
-                x_back = f"muon_xf_{pid}"
-                tasks.append(Task(x_back, "transpose", [Input(x_tid)], (rows, cols)))
-                x_tid = x_back
-            rms_scale = math.sqrt(max(1.0, rows / cols))
-            lr_scale = float(spec.muon_lr_mult) * rms_scale
-            w_in = pid
-            if spec.weight_decay > 0.0:
-                w_dec = f"muon_wd_{pid}"
-                tasks.append(
-                    Task(w_dec, "scale", [Input(pid)], sh, {"factor": 1.0 - spec.lr * spec.muon_lr_mult * spec.weight_decay})
-                )
-                w_in = w_dec
-            tasks.append(
-                Task(
-                    f"upd_w_{pid}",
-                    "sgd",
-                    [Input(w_in), Input(x_tid)],
-                    sh,
-                    {"learning_rate": spec.lr * lr_scale, "lr_scale": lr_scale},
-                )
-            )
-            updates[pid] = f"upd_w_{pid}"
-            updates[mid] = m_tid
-        else:
-            wd = spec.weight_decay if (sh[0] > 1 and sh[1] > 1) else 0.0
-            upd_attrs = {**opt_attrs, "learning_rate": spec.lr, "weight_decay": wd, "step": 1}
-            tasks.append(Task(f"upd_m_{pid}", "adam_m", [Input(mid), Input(gid)], sh, opt_attrs))
-            tasks.append(Task(f"upd_v_{pid}", "adam_v", [Input(vid), Input(gid)], sh, opt_attrs))
-            tasks.append(Task(f"upd_w_{pid}", "adam_update", [Input(pid), Input(f"upd_m_{pid}"), Input(f"upd_v_{pid}")], sh, upd_attrs))
-            updates[pid], updates[mid], updates[vid] = f"upd_w_{pid}", f"upd_m_{pid}", f"upd_v_{pid}"
-    return updates
+    return append_whole_tensor_optimizer(
+        tasks,
+        {name: w.shape for name, w in weights.items()},
+        parameters,
+        state_parameters,
+        grads,
+        learning_rate=spec.lr,
+        optimizer=spec.optimizer,
+        beta1=0.9,
+        beta2=0.98,
+        epsilon=1e-8,
+        weight_decay=spec.weight_decay,
+        clip_norm=spec.clip_norm,
+        step=1,
+        muon_momentum=spec.muon_momentum,
+        muon_ns_steps=spec.muon_ns_steps,
+        muon_lr_mult=spec.muon_lr_mult,
+    )
 
 
 def inv_sqrt_lr(step: int, peak_lr: float, warmup_steps: int) -> float:
@@ -329,8 +251,6 @@ def build_transformer_step_plan(
     rng = np.random.default_rng(seed)
     BT = spec.batch * spec.seq_len
     D, FFN, V = spec.hidden, spec.ffn, spec.vocab
-    Dh = D // spec.heads
-    scale = 1.0 / math.sqrt(Dh)
     s = 1.0 / math.sqrt(D)
 
     weights = {
@@ -359,28 +279,24 @@ def build_transformer_step_plan(
     tasks: list[Task] = [
         Task("h_0", "embedding", [Input("tok_emb")], (BT, D), {"ids": tok.tolist()})
     ]
+    from ygaraty.training.transformer_graph import (
+        emit_causal_block_bwd,
+        emit_causal_block_fwd,
+    )
+
     cur = "h_0"
     for l in range(spec.layers):
-        p = f"l{l}_"
-        tasks.append(Task(f"ln1_{l}", "layer_norm", [Input(cur), Input(f"{p}ln1_g"), Input(f"{p}ln1_b")], (BT, D), {"epsilon": 1e-5}))
-        tasks.append(Task(f"qkv_{l}", "matmul", [Input(f"ln1_{l}"), Input(f"{p}wqkv")], (BT, 3 * D)))
-        tasks.append(Task(f"ctx_{l}", "mha_causal_fwd", [Input(f"qkv_{l}")], (BT, D), {"seq_len": spec.seq_len, "head_dim": Dh, "scale": scale}))
-        tasks.append(Task(f"ao_{l}", "matmul", [Input(f"ctx_{l}"), Input(f"{p}wo")], (BT, D)))
-        ao_out = f"ao_{l}"
-        if spec.dropout > 0.0:
-            tasks.append(Task(f"drop_ao_{l}", "dropout", [Input(ao_out)], (BT, D), {"prob": spec.dropout, "tag": 2 * l + 1, "seed": 1}))
-            ao_out = f"drop_ao_{l}"
-        tasks.append(Task(f"res1_{l}", "add", [Input(cur), Input(ao_out)], (BT, D)))
-        tasks.append(Task(f"ln2_{l}", "layer_norm", [Input(f"res1_{l}"), Input(f"{p}ln2_g"), Input(f"{p}ln2_b")], (BT, D), {"epsilon": 1e-5}))
-        tasks.append(Task(f"ff1_{l}", "matmul", [Input(f"ln2_{l}"), Input(f"{p}w1")], (BT, FFN)))
-        tasks.append(Task(f"act_{l}", "relu", [Input(f"ff1_{l}")], (BT, FFN)))
-        tasks.append(Task(f"ff2_{l}", "matmul", [Input(f"act_{l}"), Input(f"{p}w2")], (BT, D)))
-        ff2_out = f"ff2_{l}"
-        if spec.dropout > 0.0:
-            tasks.append(Task(f"drop_ff2_{l}", "dropout", [Input(ff2_out)], (BT, D), {"prob": spec.dropout, "tag": 2 * l + 2, "seed": 1}))
-            ff2_out = f"drop_ff2_{l}"
-        tasks.append(Task(f"h_{l+1}", "add", [Input(f"res1_{l}"), Input(ff2_out)], (BT, D)))
-        cur = f"h_{l+1}"
+        cur = emit_causal_block_fwd(
+            tasks,
+            l,
+            cur,
+            bt=BT,
+            seq_len=spec.seq_len,
+            hidden=D,
+            ffn=FFN,
+            heads=spec.heads,
+            dropout=spec.dropout,
+        )
 
     ce_attrs = {
         "targets": tgt.tolist(),
@@ -406,49 +322,19 @@ def build_transformer_step_plan(
     d_cur = f"d_h_{spec.layers}"
 
     for l in range(spec.layers - 1, -1, -1):
-        p = f"l{l}_"
-        d_ff2_in = d_cur
-        if spec.dropout > 0.0:
-            tasks.append(Task(f"d_drop_ff2_{l}", "dropout", [Input(d_cur)], (BT, D), {"prob": spec.dropout, "tag": 2 * l + 2, "seed": 1}))
-            d_ff2_in = f"d_drop_ff2_{l}"
-        tasks.append(Task(f"act_t_{l}", "transpose", [Input(f"act_{l}")], (FFN, BT)))
-        tasks.append(Task(f"g_{p}w2", "matmul", [Input(f"act_t_{l}"), Input(d_ff2_in)], (FFN, D)))
-        grads[f"{p}w2"] = f"g_{p}w2"
-        tasks.append(Task(f"w2_t_{l}", "transpose", [Input(f"{p}w2")], (D, FFN)))
-        tasks.append(Task(f"d_act_{l}", "matmul", [Input(d_ff2_in), Input(f"w2_t_{l}")], (BT, FFN)))
-        tasks.append(Task(f"d_ff1_{l}", "relu_backward", [Input(f"ff1_{l}"), Input(f"d_act_{l}")], (BT, FFN)))
-        tasks.append(Task(f"ln2_t_{l}", "transpose", [Input(f"ln2_{l}")], (D, BT)))
-        tasks.append(Task(f"g_{p}w1", "matmul", [Input(f"ln2_t_{l}"), Input(f"d_ff1_{l}")], (D, FFN)))
-        grads[f"{p}w1"] = f"g_{p}w1"
-        tasks.append(Task(f"w1_t_{l}", "transpose", [Input(f"{p}w1")], (FFN, D)))
-        tasks.append(Task(f"d_ln2_{l}", "matmul", [Input(f"d_ff1_{l}"), Input(f"w1_t_{l}")], (BT, D)))
-        tasks.append(Task(f"d_res1_ln2_{l}", "layer_norm_backward", [Input(f"res1_{l}"), Input(f"{p}ln2_g"), Input(f"d_ln2_{l}")], (BT, D), {"epsilon": 1e-5, "index": 0}))
-        tasks.append(Task(f"g_{p}ln2_g", "layer_norm_backward", [Input(f"res1_{l}"), Input(f"{p}ln2_g"), Input(f"d_ln2_{l}")], (1, D), {"epsilon": 1e-5, "index": 1}))
-        tasks.append(Task(f"g_{p}ln2_b", "layer_norm_backward", [Input(f"res1_{l}"), Input(f"{p}ln2_g"), Input(f"d_ln2_{l}")], (1, D), {"epsilon": 1e-5, "index": 2}))
-        grads[f"{p}ln2_g"], grads[f"{p}ln2_b"] = f"g_{p}ln2_g", f"g_{p}ln2_b"
-        tasks.append(Task(f"d_res1_{l}", "add", [Input(d_cur), Input(f"d_res1_ln2_{l}")], (BT, D)))
-
-        d_ao_in = f"d_res1_{l}"
-        if spec.dropout > 0.0:
-            tasks.append(Task(f"d_drop_ao_{l}", "dropout", [Input(d_ao_in)], (BT, D), {"prob": spec.dropout, "tag": 2 * l + 1, "seed": 1}))
-            d_ao_in = f"d_drop_ao_{l}"
-        tasks.append(Task(f"ctx_t_{l}", "transpose", [Input(f"ctx_{l}")], (D, BT)))
-        tasks.append(Task(f"g_{p}wo", "matmul", [Input(f"ctx_t_{l}"), Input(d_ao_in)], (D, D)))
-        grads[f"{p}wo"] = f"g_{p}wo"
-        tasks.append(Task(f"wo_t_{l}", "transpose", [Input(f"{p}wo")], (D, D)))
-        tasks.append(Task(f"d_ctx_{l}", "matmul", [Input(d_ao_in), Input(f"wo_t_{l}")], (BT, D)))
-        tasks.append(Task(f"d_qkv_{l}", "mha_causal_bwd", [Input(f"qkv_{l}"), Input(f"d_ctx_{l}")], (BT, 3 * D), {"seq_len": spec.seq_len, "head_dim": Dh, "scale": scale}))
-        tasks.append(Task(f"ln1_t_{l}", "transpose", [Input(f"ln1_{l}")], (D, BT)))
-        tasks.append(Task(f"g_{p}wqkv", "matmul", [Input(f"ln1_t_{l}"), Input(f"d_qkv_{l}")], (D, 3 * D)))
-        grads[f"{p}wqkv"] = f"g_{p}wqkv"
-        tasks.append(Task(f"wqkv_t_{l}", "transpose", [Input(f"{p}wqkv")], (3 * D, D)))
-        tasks.append(Task(f"d_ln1_{l}", "matmul", [Input(f"d_qkv_{l}"), Input(f"wqkv_t_{l}")], (BT, D)))
-        tasks.append(Task(f"d_h_ln1_{l}", "layer_norm_backward", [Input(f"h_{l}"), Input(f"{p}ln1_g"), Input(f"d_ln1_{l}")], (BT, D), {"epsilon": 1e-5, "index": 0}))
-        tasks.append(Task(f"g_{p}ln1_g", "layer_norm_backward", [Input(f"h_{l}"), Input(f"{p}ln1_g"), Input(f"d_ln1_{l}")], (1, D), {"epsilon": 1e-5, "index": 1}))
-        tasks.append(Task(f"g_{p}ln1_b", "layer_norm_backward", [Input(f"h_{l}"), Input(f"{p}ln1_g"), Input(f"d_ln1_{l}")], (1, D), {"epsilon": 1e-5, "index": 2}))
-        grads[f"{p}ln1_g"], grads[f"{p}ln1_b"] = f"g_{p}ln1_g", f"g_{p}ln1_b"
-        tasks.append(Task(f"d_h_{l}", "add", [Input(f"d_res1_{l}"), Input(f"d_h_ln1_{l}")], (BT, D)))
-        d_cur = f"d_h_{l}"
+        d_cur = emit_causal_block_bwd(
+            tasks,
+            grads,
+            l,
+            f"h_{l}",
+            d_cur,
+            bt=BT,
+            seq_len=spec.seq_len,
+            hidden=D,
+            ffn=FFN,
+            heads=spec.heads,
+            dropout=spec.dropout,
+        )
 
     tasks.append(Task("g_tok_emb", "embedding_backward", [Input(d_cur)], (V, D), {"ids": tok.tolist()}))
     grads["tok_emb"] = "g_tok_emb"
@@ -784,82 +670,10 @@ def sample_batch_from_stream(
     return stream[idx].ravel(), stream[idx + 1].ravel()
 
 
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = bytearray(n)
-    mv = memoryview(buf)
-    got = 0
-    while got < n:
-        chunk = sock.recv_into(mv[got:], n - got)
-        if chunk == 0:
-            raise EOFError("Peer closed TCP socket")
-        got += chunk
-    return bytes(buf)
-
-
-def send_chunked_msg(
-    sock: socket.socket,
-    meta: dict,
-    tensors: dict[str, np.ndarray],
-    *,
-    wire_dtype: str = "f32le",
-) -> int:
-    frames = tensor_transport.encode_chunked(
-        meta, tensors, dtypes={k: wire_dtype for k in tensors}
-    )
-    sock.sendall(struct.pack("!I", len(frames)))
-    total = 4
-    for fr in frames:
-        sock.sendall(struct.pack("!I", len(fr)))
-        sock.sendall(fr)
-        total += 4 + len(fr)
-    return total
-
-
-def recv_chunked_msg(
-    sock: socket.socket,
-) -> tuple[dict, dict[str, np.ndarray], int]:
-    (n_frames,) = struct.unpack("!I", _recv_exact(sock, 4))
-    frames: list[bytes] = []
-    total = 4
-    for _ in range(n_frames):
-        (flen,) = struct.unpack("!I", _recv_exact(sock, 4))
-        frames.append(_recv_exact(sock, flen))
-        total += 4 + flen
-    meta, tensors = tensor_transport.decode_chunked(frames)
-    return meta, tensors, total
-
-
-def _rpc_call(
-    host: str,
-    port: int,
-    req_meta: dict,
-    req_tensors: dict[str, np.ndarray],
-    *,
-    wire_dtype: str = "f32le",
-    timeout: float = 120.0,
-    retries: int = 12,
-) -> tuple[dict, dict[str, np.ndarray], int, int]:
-    """Fresh-socket-per-RPC chunked YGT1 call (immune to Wi-Fi idle-TCP stalls)."""
-    last_err: Exception | None = None
-    for attempt in range(retries):
-        sock = None
-        try:
-            sock = socket.create_connection((host, port), timeout=timeout)
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            sock.settimeout(timeout)
-            tx = send_chunked_msg(sock, req_meta, req_tensors, wire_dtype=wire_dtype)
-            resp_meta, resp_tensors, rx = recv_chunked_msg(sock)
-            return resp_meta, resp_tensors, tx, rx
-        except (OSError, EOFError) as exc:
-            last_err = exc
-            time.sleep(min(5.0, 0.5 * (attempt + 1)))
-        finally:
-            if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-    raise ConnectionError(f"RPC {req_meta.get('type')} to {host}:{port} failed: {last_err}")
+_recv_exact = tensor_transport.recv_exact
+send_chunked_msg = tensor_transport.send_chunked_msg
+recv_chunked_msg = tensor_transport.recv_chunked_msg
+_rpc_call = tensor_transport.rpc_call
 
 
 def run_worker_node(

@@ -1,20 +1,10 @@
-# Audited compatibility engine
+# Backwards-compatibility aliases (`_legacy`)
 
-Artifact validation, tokenization, contributor protocol, conversation batching
-and bounded ASGI transport extracted from the existing WebGPU coordinator.
-Imports are public-local; storage is local-file-only. The public session adapter
-owns authorization, admission, lifecycle and accounting around this engine.
+The live coordinator protocol, conversation batching, artifact validation, and
+ASGI transport modules formerly housed here have been promoted to
+`ygaraty.serving` (`qwen_protocol.py`, `conversations.py`, `chat_slots.py`,
+`transport.py`, `prepared.py`, `join_capabilities.py`, `chat_contract.py`,
+`contributor_roster.py`, `model_artifacts.py`, `throughput.py`).
 
-This is the public compatibility engine used by the WebGPU backend. Changes to
-kernels, batching or protocol semantics should include corresponding regression
-checks in [the WebGPU tests](../../../../tests/webgpu/README.md).
-`TokenMailbox` adds bounded delivery
-and shutdown drains pending inbox work. Control and data use separate pools.
-
-Tests use fake engines and synthetic packets. No numerical or performance
-claim follows from them; authorized-host integration remains required.
-
-Shared chat formatting, contributor history, throughput and HTTP helpers are
-provided by `ygaraty.inference_support`. The old
-helper modules only re-export symbols for compatibility. Bundle validation and
-browser protocol behavior remain WebGPU-specific.
+Modules in this directory are thin `sys.modules` aliases pointing to
+`ygaraty.serving.*` so existing external imports and tests remain intact.

@@ -24,7 +24,7 @@ BENCH_SUBCOMMANDS = frozenset({"list", "kernels", "vision", "compare"})
 
 def _resolve_mmproj_arg(target: str | None) -> Path:
     """Resolve an explicit mmproj-*.gguf path, directory, or cached model alias."""
-    from ygaraty.backends.webgpu.checkpoints.source import find_mmproj_gguf
+    from ygaraty.checkpoints.source import find_mmproj_gguf
 
     if target:
         p = Path(target).expanduser()

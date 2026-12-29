@@ -13,7 +13,7 @@ from typing import Any
 
 import numpy as np
 
-from ygaraty.backends.webgpu.checkpoints import gguf_remote
+from ygaraty.checkpoints import gguf_remote
 
 
 DEFAULT_IMAGE_MEAN = (0.48145466, 0.4578275, 0.40821073)

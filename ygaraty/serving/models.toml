@@ -1,0 +1,202 @@
+# Model aliases resolve to Hugging Face GGUF repositories.
+schema = 1
+
+# Default GGUF shard totals from the public HF manifests (2026-12-12).
+# Refresh when changing the quant or source. Per-slot state at 16K in KiB
+# uses docs/model-review.md, FP16 GQA for Coder and the Qwen4 32K report.
+
+[models."qwen3.5-0.8b"]
+family = "qwen35"
+layers = 24
+splits = [0, 12, 24]
+memory_gb = 1
+modalities = ["text", "image"]
+evidence = "docs/model-review.md"
+validation = "Native Metal Tape (165.9 tok/s decode, 4,277 tok/s prefill on M5; 32K retrieval), live Metal vision (cos 1.000000, up to 6.7× vs CPU) & 1–4 worker WebGPU"
+
+
+[models."qwen3.5-0.8b".hf]
+metadata_repo = "Qwen/Qwen3.5-0.8B"
+download_bytes = 532517120
+state_16k_kib = 136499
+repo = "unsloth/Qwen3.5-0.8B-GGUF"
+quant = "Q4_K_M"
+mmproj = "mmproj-BF16.gguf"
+
+[models."qwen3.5-2b"]
+family = "qwen35"
+layers = 24
+splits = [0, 12, 24]
+memory_gb = 2
+modalities = ["text", "image"]
+evidence = "docs/multimodal.md"
+validation = "Qwen3.5 24-layer hybrid tape + NativeMetalVisionEncoder (24-layer 1024d qwen3vl_merger mmproj)"
+
+[models."qwen3.5-2b".hf]
+metadata_repo = "Qwen/Qwen3.5-2B"
+download_bytes = 1280835840
+state_16k_kib = 136499
+repo = "unsloth/Qwen3.5-2B-GGUF"
+quant = "Q4_K_M"
+mmproj = "mmproj-BF16.gguf"
+
+[models."qwen3.5-4b"]
+family = "qwen35"
+layers = 32
+splits = [0, 16, 32]
+memory_gb = 3
+modalities = ["text", "image"]
+evidence = "docs/multimodal.md"
+validation = "Native Metal Tape + live Metal vision (24-layer 1024d qwen3vl_merger mmproj, verified end-to-end at 8K context)"
+
+[models."qwen3.5-4b".hf]
+metadata_repo = "Qwen/Qwen3.5-4B"
+download_bytes = 2740937888
+state_16k_kib = 346317
+repo = "unsloth/Qwen3.5-4B-GGUF"
+quant = "Q4_K_M"
+mmproj = "mmproj-BF16.gguf"
+
+[models."s5-nano"]
+family = "qwen35"
+layers = 32
+splits = [0, 16, 32]
+memory_gb = 3
+evidence = "docs/model-review.md"
+validation = "Native Metal Tape (41.5 tok/s decode, 790 tok/s prefill on M5; 32K retrieval) & 1–4 worker WebGPU/Vulkan"
+
+
+[models."s5-nano".hf]
+metadata_repo = "maritaca-ai/S5-nano"
+download_bytes = 2783446688
+state_16k_kib = 346317
+repo = "maritaca-ai/S5-nano-GGUF"
+quant = "Q4_K_M"
+
+[models."qwen3.5-9b"]
+family = "qwen35"
+layers = 32
+splits = [0, 8, 16, 24, 32]
+memory_gb = 6
+modalities = ["text", "image"]
+evidence = "docs/model-review.md"
+validation = "Native Metal Tape (22.0 tok/s decode, 527 tok/s prefill on M5; 32K retrieval), Vulkan (12.6 tok/s on 680M) & 1–4 worker WebGPU"
+
+
+[models."qwen3.5-9b".hf]
+metadata_repo = "Qwen/Qwen3.5-9B"
+download_bytes = 5680522464
+state_16k_kib = 346317
+repo = "unsloth/Qwen3.5-9B-GGUF"
+quant = "Q4_K_M"
+mmproj = "mmproj-BF16.gguf"
+
+[models."qwen3.8-27b"]
+family = "qwen35"
+layers = 64
+splits = [0, 14, 64]
+memory_gb = 18
+evidence = "docs/model-review.md"
+validation = "Native Metal Tape (8.8–9.0 tok/s with 0.8B draft surpassing llama.cpp 7.69 tok/s, 48/48 parity on M5) & 2-worker AMD Vulkan + M5 Metal"
+
+
+[models."qwen3.8-27b".hf]
+metadata_repo = "Qwen/Qwen3.8-27B"
+download_bytes = 16810714336
+state_16k_kib = 743014
+repo = "lmstudio-community/Qwen3.8-27B-GGUF"
+quant = "Q4_K_M"
+drafter = "unsloth/Qwen3.5-0.8B-GGUF"
+
+[models."qwen3-coder-30b"]
+family = "qwen3moe"
+layers = 48
+splits = [0, 24, 48]
+memory_gb = 18
+evidence = "docs/model-review.md"
+validation = "Native Metal Tape (47.4–48.4 tok/s decode, 429 tok/s 1K prefill, 32/32 coding parity on 24 GB M5) & 1–2 worker Vulkan/WebGPU"
+
+[models."qwen3-coder-30b".hf]
+metadata_repo = "Qwen/Qwen3-Coder-30B-A3B-Instruct"
+download_bytes = 18556689568
+state_16k_kib = 1572864
+repo = "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF"
+quant = "Q4_K_M"
+
+[models."qwen4-35b-a3b"]
+family = "qwen4"
+layers = 40
+splits = [0, 16, 40]
+memory_gb = 14
+modalities = ["text", "image"]
+evidence = "research/qwen4-hybrid-moe-mtp-32k.md"
+validation = "Native Metal (38.6 tok/s plain, 44.9 tok/s MTP on M5) and Native Vulkan (14.8 tok/s on AMD 680M); 1–2 workers, 32K QSA"
+
+[models."qwen4-35b-a3b".hf]
+download_bytes = 25540333856
+state_16k_kib = 163840
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+quant = "IQ2_S"
+mmproj = "mmproj-BF16.gguf"
+
+[models."bienenelfe-mini"]
+family = "kolibri1"
+layers = 50
+splits = [0, 25, 50]
+memory_gb = 9
+evidence = "docs/model-review.md"
+validation = "Native Metal Tape (108.7 tok/s decode, 145.6 tok/s prefill on M5) & Vulkan Tape (41.7 tok/s decode, 53.0 tok/s prefill on AMD 680M)"
+
+[models."bienenelfe-mini".hf]
+metadata_repo = "Aleph-Alpha/Bienenelfe-Mini"
+download_bytes = 8000503808
+state_16k_kib = 819200
+repo = "Aleph-Alpha/Bienenelfe-Mini-GGUF"
+quant = "Q4_K_M"
+
+[models."inkling-2-mini"]
+family = "inkling2"
+layers = 24
+splits = [0, 18, 24]
+memory_gb = 18
+evidence = "research/156-inkling2-mini-one-gpu-three-contributors.md"
+validation = "Native Metal Tape (0.97 s short TTFT, 88.0 tok/s 786-tok prefill, 15.6–16.0 tok/s decode single-worker on 24 GB M5, FP16 KV) & 2-worker Deno WebGPU sharded M5 [0,18) + AMD [18,24) (7.2 tok/s)"
+
+[models."inkling-2-mini".hf]
+metadata_repo = "thinkingmachines/Inkling-2-Mini"
+download_bytes = 17627940768
+state_16k_kib = 1048576
+repo = "ggml-org/Inkling-2-Mini-GGUF"
+quant = "IQ4_NL"
+
+[models."muse-glimmer-1.5-30b-nvfp4"]
+family = "muse_glimmer"
+layers = 52
+splits = [0, 26, 52]
+memory_gb = 20
+modalities = ["text"]
+evidence = "ygaraty/models/muse_glimmer_tape.py"
+validation = "Native Metal NVFP4 W4A16 Tape (sharded ModelOpt safetensors; GPU-vs-CPU parity verified)"
+
+[models."muse-glimmer-1.5-30b-nvfp4".hf]
+metadata_repo = "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
+download_bytes = 17401429896
+state_16k_kib = 292864
+repo = "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
+quant = "NVFP4"
+
+[models."pascal-mini-base"]
+family = "aspas_rlm_v11"
+layers = 12
+splits = [0, 12]
+memory_gb = 3
+modalities = ["text"]
+evidence = "ygaraty/backends/native/engines/pascal_runner.py"
+validation = "Native Metal FP16/FP32 Recurrent MoE (single safetensors; GPU-vs-CPU parity verified)"
+
+[models."pascal-mini-base".hf]
+metadata_repo = "aspaslabs/pascal-mini-base"
+download_bytes = 4393257624
+state_16k_kib = 98304
+repo = "aspaslabs/pascal-mini-base"
+quant = "FP16"

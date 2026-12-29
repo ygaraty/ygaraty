@@ -24,7 +24,7 @@ def test_c_numbered_send_retries(tmp_path):
     binary = tmp_path / "send-driver"
     subprocess.run(["clang", "-O2", "-pthread", "-fobjc-arc", "-DYGARATY_DIRECT_METAL", "-I", str(agent),
                     str(Path(__file__).with_name("send_driver.c")), str(agent/"metal_device.m"),
-                    *(str(agent.parent/(name+".m")) for name in ("attention_layer","delta_layer","qwen_model")),
+                    *(str(agent.parent/"legacy"/(name+".m")) for name in ("attention_layer","delta_layer","qwen_model")),
                     "-framework", "Foundation", "-framework", "Metal", *flags.stdout.split(), "-o", binary], check=True)
     session = SessionProtocol.__new__(SessionProtocol)
     session.lock = threading.RLock()

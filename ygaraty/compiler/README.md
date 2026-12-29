@@ -63,24 +63,14 @@ optimizer tasks → bounded reductions → admission → runtime handoff. Groupi
 wire narrowing and ownership passes are options selected by higher-level callers;
 there is no universal pass sequence for every engine.
 
-| Modules | Responsibility |
+| Subpackage / Modules | Responsibility |
 |---|---|
-| `tape.py` | Rank-two graph operations, shape rules and explicit reverse-mode graph construction |
-| `shapes.py`, `parameters.py` | Shape-only declarations, regions, model-name binding and tape-local transpose reuse |
-| `tasks.py` | `Input` and `Task` records, dependencies and serialized task descriptions |
-| `plan.py` | Main lowering orchestration, fusion, grouping, reduction trees, aliases and `AdmissionPolicy` |
-| `sequence.py` | Sequence lowering context, dispatch, task emission and assembly/placement |
-| `sequence_attention.py` | Attention products, softmax and row losses |
-| `sequence_recurrent.py` | LSTM recurrent products and forward/backward cell or chain tasks |
-| `sequence_transformer.py` | Fused layers, vocabulary shards and owner load/update/publish tasks |
-| `sequence_views.py`, `sequence_common.py` | Alias/concatenation resolution, pruning, iteration and checkpoint wire dtype |
-| `optimizer.py` | `OptimizerPlanBuilder`: norm/clipping, SGD/Adam updates and state assembly |
-| `layouts.py`, `convolution.py` | Shared packed tensor layouts and convolution shape contracts |
-| `spec.py` | Restricted data-only forward model specification, reconstruction and validation |
-| `cost.py`, `export.py` | Work estimates (dense, MoE, DeltaNet, QSA) and readable/JSONL task-plan export |
-| `gguf_planner.py` | Direct-GGUF model profiler and exact-DP heterogeneous distributed stage planner |
-| `stage_ir.py`, `packed_stage.py` | Format-1 and format-2 Stage Image IR (direct GGUF slices, push constants, indirect/indexed MoE, in-stage sampling, MTP/DFlash speculative descriptors) |
-| `kernel_registry.py`, `packed_metal.py`, `vulkan_library.py` | Unified Metal & Vulkan kernel registry, specialization constants, and Stage Image linkers |
+| `graph/` (`tape.py`, `shapes.py`, `parameters.py`, `tasks.py`, `plan.py`, `sequence*.py`, `optimizer.py`, `muon.py`, `layouts.py`, `convolution.py`, `spec.py`, `cost.py`, `export.py`) | General tensor computation graph (`Tape`/`ShapeTape`), reverse-mode autodiff, `Task` DAG lowering, collectives, tiled & whole-tensor optimizer transforms (`with_optimizer`, `append_whole_tensor_optimizer`, `append_muon`), work cost models, and spec/plan export |
+| `stage_ir/` (`stage_ir.py`, `tape_inference.py`, `prefill_pass.py`, `arena.py`, `kernel_registry.py`, `layers/`, `metal_kernels/`, `vulkan_kernels/`) | Format-2 resident GPU Stage Image IR, capability-driven `ShapeTape` inference lowering, layer-family lowerers (`layers/{loop_transformer,nvfp4_dense,vision_vit}.py`), admission tests, arena slot allocation, and unified Metal/Vulkan kernel registry & linkers |
+| `planners/` (`gguf_planner.py`, `training_planner.py`) | Heterogeneous distributed stage & parallelism planners (exact-DP stage splits, `ExecutionDAG`, Alpa intra/inter-op + DiLoCo hybrid island planning) |
+| `legacy_packed/` (`packed_stage.*`, `packed_metal.py`, `vulkan_library.py`, `packed_matvec.py`, `delta_projections.py`, `gated_mlp.py`, `vocab_head.py`, `qwen9b_*`) | Legacy Format-1 packed stage and template shader generators (quarantined; superseded by `stage_ir/`) |
+
+Top-level `ygaraty/compiler/<module>.py` aliases preserve backwards-compatible imports.
 
 For the full end-to-end connection between the compiler, distributed planner, kernel registry, and zero-Python C contributors, see [Architecture](../../docs/architecture.md).
 

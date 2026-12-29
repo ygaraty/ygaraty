@@ -11,10 +11,9 @@ import struct
 from pathlib import Path
 from typing import Any
 
-from ygaraty.compiler.arena import allocate_arena
-from ygaraty.compiler.kernel_registry import link_stage_image
-from ygaraty.compiler.shapes import ShapeTape
-from ygaraty.compiler.stage_ir import StageImageV2Builder, _ceildiv
+from ygaraty.compiler.graph.shapes import ShapeTape
+from ygaraty.compiler.stage_ir.kernel_registry import link_stage_image
+from ygaraty.compiler.stage_ir.tape_inference import lower_tape_to_stage_ir
 from ygaraty.multimodal.mmproj import MmprojConfig, inspect_mmproj_gguf
 
 
@@ -270,210 +269,35 @@ def compile_qwen_vision_stage(
     target: str = "metal",
     max_patches: int = 2304,
 ) -> dict[str, Any]:
-    """Compile an `mmproj-*.gguf` vision encoder into a distributable StageImageV2."""
+    """Build a Qwen-VL vision ShapeTape and lower it via the unified StageImageV2 compiler."""
     info = inspect_mmproj_gguf(mmproj_path)
     cfg: MmprojConfig = info["config"]
-    tensors: dict[str, dict[str, Any]] = info["tensors"]
     tape = build_qwen_vision_tape(info, max_patches=max_patches)
-
-    patch_feat = 3 * cfg.patch_size * cfg.patch_size
-    hidden = cfg.hidden_size
-    ffn = cfg.intermediate_size
-    merge_area = cfg.spatial_merge_size * cfg.spatial_merge_size
-    max_merged = max(1, max_patches // merge_area)
-    merged_in = merge_area * hidden
-
     manifest = {
         "paths": [info["path"]],
         "config": {
             "family": "qwen_vision",
             "projector_type": cfg.projector_type,
             "layers": cfg.num_layers,
-            "hidden": hidden,
-            "intermediate": ffn,
+            "hidden": cfg.hidden_size,
+            "intermediate": cfg.intermediate_size,
             "heads": cfg.num_heads,
             "patch_size": cfg.patch_size,
             "spatial_merge_size": cfg.spatial_merge_size,
             "temporal_patch_size": cfg.temporal_patch_size,
             "projection_dim": cfg.projection_dim,
+            "layer_norm_eps": cfg.layer_norm_eps,
             "max_patches": max_patches,
         },
-        "tensors": tensors,
+        "tensors": info["tensors"],
     }
-    builder = StageImageV2Builder(
+    image = lower_tape_to_stage_ir(
+        tape,
         manifest,
-        layers=(0, cfg.num_layers),
-        capacity=max_patches,
-        vocab=0,
+        first=0,
+        last=cfg.num_layers,
+        max_patches=max_patches,
     )
-
-    builder.buffer("patches_in", max_patches * patch_feat * 4)
-    builder.buffer("x", max_patches * hidden * 4)
-    builder.buffer("h", max_patches * hidden * 4)
-    builder.buffer("qkv", max_patches * 3 * hidden * 4)
-    builder.buffer("ffn_buf", max_patches * max(ffn, merged_in) * 4)
-    builder.buffer("vision_out", max_merged * cfg.projection_dim * 4)
-    builder.buffer("zero_bias", max(3 * hidden, ffn, merged_in, cfg.projection_dim) * 4)
-
-    builder.data.update(
-        stageRole="vision",
-        input=builder.names["patches_in"],
-        output=builder.names["vision_out"],
-        x=builder.names["x"],
-        maxPatches=max_patches,
-        projectionDim=cfg.projection_dim,
-    )
-
-    gguf_file = Path(info["path"]).name
-
-    def _gguf(tname: str) -> str:
-        if tname not in builder.names:
-            meta = tensors[tname]
-            builder.gguf_buffer(
-                tname,
-                shard=0,
-                path=gguf_file,
-                tensor=tname,
-                offset=meta["offset"],
-                length=meta["nbytes"],
-                quant=meta["kind"],
-            )
-        return tname
-
-    program: list[dict[str, Any]] = []
-    builder.begin_batch(program)
-
-    for node in tape.nodes:
-        op, a = node.op, node.attrs
-        if op == "vision_input_patches":
-            continue
-        elif op == "vision_patch_embed":
-            w0 = _gguf(a["weight"])
-            b = _gguf(a["bias"]) if a.get("bias") else "zero_bias"
-            flags = 2 if a.get("bias") else 0
-            k0 = _gemm_kernel(tensors[a["weight"]]["kind"])
-            tile0 = 32 if k0 == "vision_bf16_gemm" else 4
-            builder.emit_dispatch(
-                k0,
-                [w0, "patches_in", b, "x"],
-                (_ceildiv(hidden, tile0), _ceildiv(max_patches, tile0), 1),
-                push=[max_patches, hidden, patch_feat, flags],
-                push_patches=[(0, "n_patches")],
-                grid_patches=[{"axis": 1, "var": "n_patches", "div": tile0}],
-            )
-            if a.get("weight_1"):
-                w1 = _gguf(a["weight_1"])
-                k1 = _gemm_kernel(tensors[a["weight_1"]]["kind"])
-                tile1 = 32 if k1 == "vision_bf16_gemm" else 4
-                builder.emit_dispatch(
-                    k1,
-                    [w1, "patches_in", "zero_bias", "x"],
-                    (_ceildiv(hidden, tile1), _ceildiv(max_patches, tile1), 1),
-                    push=[max_patches, hidden, patch_feat, 1],  # residual add into x
-                    push_patches=[(0, "n_patches")],
-                    grid_patches=[{"axis": 1, "var": "n_patches", "div": tile1}],
-                )
-        elif op == "vision_add_pos_embd":
-            wp = _gguf(a["weight"])
-            side = int(round(math.sqrt(max_patches)))
-            builder.emit_dispatch(
-                "vision_add_pos_embd",
-                ["x", wp],
-                (max_patches, 1, 1),
-                push=[side, side, a["merge_size"], a["base_side"], hidden, 0, 0, 0],
-                push_patches=[(0, "grid_h"), (1, "grid_w")],
-                grid_patches=[{"axis": 0, "var": "n_patches"}],
-            )
-        elif op == "vision_norm":
-            wn = _gguf(a["weight"])
-            bn = _gguf(a["bias"]) if a.get("bias") else "zero_bias"
-            flags = (1 if a.get("rms") else 0) | (2 if a.get("bias") else 0)
-            dst = "x" if a.get("role") == "post_ln" else "h"
-            builder.emit_dispatch(
-                "vision_layernorm",
-                ["x", wn, bn, dst],
-                (max_patches, 1, 1),
-                push=[max_patches, a["dim"], flags, _f32_bits(a["eps"])],
-                push_patches=[(0, "n_patches")],
-                grid_patches=[{"axis": 0, "var": "n_patches"}],
-            )
-        elif op == "vision_linear":
-            wt = _gguf(a["weight"])
-            bt = _gguf(a["bias"]) if a.get("bias") else "zero_bias"
-            k = _gemm_kernel(tensors[a["weight"]]["kind"])
-            is_merged = bool(a.get("merged"))
-            rows = max_merged if is_merged else max_patches
-            row_var = "n_merged" if is_merged else "n_patches"
-            out_dim, in_dim = int(a["out_dim"]), int(a["in_dim"])
-            flags = (1 if a.get("residual") else 0) | (2 if a.get("bias") else 0)
-            role = a.get("role")
-            if a.get("output"):
-                src_buf, dst_buf = "ffn_buf", "vision_out"
-            elif is_merged:
-                src_buf, dst_buf = "x", "ffn_buf"
-            elif role == "qkv":
-                src_buf, dst_buf = "h", "qkv"
-            elif role == "attn_out":
-                src_buf, dst_buf = "h", "x"
-            elif role == "ffn_up":
-                src_buf, dst_buf = "h", "ffn_buf"
-            else:
-                src_buf, dst_buf = "ffn_buf", "x"
-            tile = 32 if k == "vision_bf16_gemm" else 4
-            builder.emit_dispatch(
-                k,
-                [wt, src_buf, bt, dst_buf],
-                (_ceildiv(out_dim, tile), _ceildiv(rows, tile), 1),
-                push=[rows, out_dim, in_dim, flags],
-                push_patches=[(0, row_var)],
-                grid_patches=[{"axis": 1, "var": row_var, "div": tile}],
-            )
-        elif op == "vision_2d_rope":
-            side = int(round(math.sqrt(max_patches)))
-            builder.emit_dispatch(
-                "vision_2d_rope",
-                ["qkv"],
-                (2 * a["heads"], max_patches, 1),
-                push=[
-                    side, side, a["merge_size"], a["heads"], a["head_dim"],
-                    _f32_bits(a["theta"]), 0, 0,
-                ],
-                push_patches=[(0, "grid_h"), (1, "grid_w")],
-                grid_patches=[{"axis": 1, "var": "n_patches"}],
-            )
-        elif op == "vision_bidir_attn":
-            scale = 1.0 / math.sqrt(a["head_dim"])
-            builder.emit_dispatch(
-                "vision_bidir_attn",
-                ["qkv", "h"],
-                (a["heads"], _ceildiv(max_patches, 32), 1),
-                push=[max_patches, a["heads"], a["head_dim"], _f32_bits(scale)],
-                push_patches=[(0, "n_patches")],
-                grid_patches=[{"axis": 1, "var": "n_patches", "div": 32}],
-            )
-        elif op == "vision_gelu":
-            is_merged = bool(a.get("merged"))
-            rows = max_merged if is_merged else max_patches
-            total = rows * int(a["dim"])
-            total_var = "total_merged" if is_merged else "total_ffn"
-            builder.emit_dispatch(
-                "vision_gelu",
-                ["ffn_buf"],
-                (_ceildiv(total, 128), 1, 1),
-                push=[total, 0, 0, 0],
-                push_patches=[(0, total_var)],
-                grid_patches=[{"axis": 0, "var": total_var, "div": 128}],
-            )
-        else:
-            raise ValueError(f"Unsupported vision ShapeTape op: {op!r}")
-
-    builder.data["programs"].append(program)
-    builder.data["arena"] = allocate_arena(tape).to_dict()
-    builder.data["tapeSummary"] = {
-        "nodes": len(tape.nodes),
-        "ops": sorted({n.op for n in tape.nodes}),
-    }
-    portable = builder.finish()
-    if target == "portable":
-        return portable
-    return link_stage_image(portable, target=target)
+    if target in ("metal", "vulkan"):
+        return link_stage_image(image, target=target)
+    return image

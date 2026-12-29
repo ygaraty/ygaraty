@@ -94,7 +94,7 @@ jobs:
           sudo apt-get install -y libvulkan-dev libjson-c-dev libcurl4-openssl-dev libssl-dev spirv-tools
           sh ygaraty/backends/native/agent/build_vulkan.sh "$RUNNER_TEMP/ygaraty-agent"
           PYTHONPATH=. python3 tools/webgpu/build_vulkan_library.py --output "$RUNNER_TEMP/library.gz"
-          diff <(gzip -dc "$RUNNER_TEMP/library.gz") <(gzip -dc ygaraty/compiler/qwen9b_spirv.json.gz)
+          diff <(gzip -dc "$RUNNER_TEMP/library.gz") <(gzip -dc ygaraty/compiler/legacy_packed/qwen9b_spirv.json.gz)
 
   metal-wheel:
     name: Apple Silicon native compiler wheel

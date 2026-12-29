@@ -1,51 +1,12 @@
 """Compile one quantized Qwen3.5 session assignment to a native Metal Tape image."""
 
-from ygaraty.backends.webgpu.checkpoints.gguf_remote import GGML_TYPES
-from ygaraty.compiler.kernel_registry import DENSE_GEMV, link_stage_image
-from ygaraty.compiler.stage_ir import _ceildiv
+from ygaraty.compiler.kernel_registry import link_stage_image
+from ygaraty.compiler.stage_ir import _gguf_row_bytes as _row_bytes
+from ygaraty.compiler.stage_ir import add_admission
 from ygaraty.compiler.tape_inference import lower_tape_to_stage_ir
 from ygaraty.models.qwen import build_qwen35_tape
 
-
-_BLOCK = {kind: (count, size) for kind, count, size in GGML_TYPES.values()}
-
-
-def _row_bytes(kind, cols):
-    block, size = _BLOCK[kind]
-    if cols <= 0 or cols % block:
-        raise ValueError(f"Invalid {kind} row width {cols}")
-    return cols // block * size
-
-
-def add_admission(builder, recipe):
-    builder.data["cases"] = recipe["cases"]
-    for i, case in enumerate(recipe["cases"]):
-        rows, cols = case["shape"]
-        n = case["tokens"]
-        if not (1 <= rows <= 4096 and 1 <= cols <= 32768 and 1 <= n <= 64
-                and case["row_bytes"] == _row_bytes(case["kind"], cols)):
-            raise ValueError("Invalid native admission matrix")
-        w, x, y = [f"admission_{i}_{key}" for key in ("w", "x", "y")]
-        builder.buffer(w, rows * case["row_bytes"], test=case["file"])
-        builder.buffer(x, n * cols * 4, test=case["x"])
-        output = builder.buffer(y, n * rows * 4)
-        program = []
-        builder.begin_batch(program)
-        builder.emit_dispatch(DENSE_GEMV[case["kind"]], [w, x, y], (_ceildiv(rows, 4), n, 1),
-                              push=[rows, cols, case["row_bytes"], n, 0, 0, 0, 0])
-        builder.data["tests"].append(dict(program=program, output=output, bytes=n*rows*4))
-    size = recipe["half_bytes"]
-    if size % 8:
-        raise ValueError("Invalid half conversion fixture size")
-    builder.buffer("half_input", size, test=recipe["f16"])
-    bits = builder.buffer("half_bits", size//2)
-    back = builder.buffer("half_back", size)
-    program = []
-    builder.begin_batch(program)
-    builder.emit_dispatch("q35_half_check", ["half_input", "half_bits", "half_back"],
-                          (_ceildiv(size//4, 128), 1, 1), push=[size//4, 0, 0, 0])
-    builder.data.update(f16=dict(program=program, file=recipe["f16"], bytes=size,
-                                 bits=bits, back=back), testBuffers=len(builder.data["buffers"]))
+__all__ = ["add_admission", "compile_session_image"]
 
 
 def compile_session_image(recipe, *, backend="metal", projection_tile=None, tensor_prefill=False,
@@ -173,7 +134,7 @@ def compile_session_image(recipe, *, backend="metal", projection_tile=None, tens
             )
             v_drafts = 0
         else:
-            from ..webgpu.memory import qwen_geometry
+            from ygaraty.serving.memory import qwen_geometry
             geometry = qwen_geometry(cfg)
             recurrent_by_idx = {l["index"]: l["type"] == "linear" for l in manifest["layers"]}
             config = dict(cfg, family="qwen35", hc=1, heads=geometry["heads"],

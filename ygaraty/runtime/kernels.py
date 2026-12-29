@@ -28,9 +28,64 @@ SEQUENCE_OPS = {
 }
 
 
-def execute(op, inputs, attrs):
+COLLECTIVE_OPS = {
+    "all_reduce",
+    "copy_to_parallel_region",
+    "reduce_scatter",
+    "all_gather",
+    "p2p_send",
+    "p2p_recv",
+}
+
+
+def _execute_collective(op, inputs, attrs, collective):
     a = inputs[0] if inputs else None
-    if op in convolution.OPS:
+    if op == "copy_to_parallel_region":
+        return np.array(a, copy=True)
+    if op == "all_reduce":
+        if collective is None:
+            return np.array(a, copy=True)
+        return np.asarray(
+            collective.all_reduce(a, op=attrs.get("reduce_op", "sum"))
+        )
+    if op == "reduce_scatter":
+        if collective is None:
+            return np.array(a, copy=True)
+        return np.asarray(
+            collective.reduce_scatter(a, axis=int(attrs.get("axis", 0)))
+        )
+    if op == "all_gather":
+        if collective is None:
+            return np.array(a, copy=True)
+        return np.asarray(
+            collective.all_gather(a, axis=int(attrs.get("axis", 0)))
+        )
+    if op == "p2p_send":
+        if collective is not None and hasattr(collective, "p2p_send"):
+            collective.p2p_send(
+                a, dst=attrs.get("dst"), tag=attrs.get("tag", "")
+            )
+        return np.array(a, copy=True)
+    if op == "p2p_recv":
+        if collective is not None and hasattr(collective, "p2p_recv"):
+            return np.asarray(
+                collective.p2p_recv(
+                    src=attrs.get("src"),
+                    shape=tuple(attrs["shape"]),
+                    tag=attrs.get("tag", ""),
+                )
+            )
+        if a is not None:
+            return np.array(a, copy=True)
+        return np.zeros(tuple(attrs["shape"]), dtype=np.float64)
+    raise ValueError(f"Unsupported collective op {op!r}")
+
+
+def execute(op, inputs, attrs, *, collective=None):
+    a = inputs[0] if inputs else None
+    if op in COLLECTIVE_OPS:
+        result = _execute_collective(op, inputs, attrs, collective)
+    elif op in convolution.OPS:
         result = convolution.execute(op, inputs, attrs)
     elif op in factorization.OPS:
         result = factorization.execute(op, inputs, attrs)

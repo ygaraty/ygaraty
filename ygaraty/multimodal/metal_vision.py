@@ -8,146 +8,18 @@ the full Qwen2.5-VL / Qwen3.5 / Qwen4 ViT + spatial merger in one `MTLCommandBuf
 from __future__ import annotations
 
 import ctypes
-import hashlib
-import os
-import platform
-import subprocess
 import threading
 from pathlib import Path
 
 import numpy as np
 
+from ygaraty.backends.native.native_build import load_packed_metal_lib
+
 from .image import decode_image_source, extract_qwen_patches
 from .mmproj import MmprojConfig, inspect_mmproj_gguf
 
-
 _YG_CMD_DISPATCH = 0
 _YG_CMD_PUSH_4 = 4
-_BUILD_LOCK = threading.Lock()
-_CACHED_LIB: ctypes.CDLL | None = None
-
-
-def _packed_metal_source() -> Path:
-    return (
-        Path(__file__).resolve().parents[1]
-        / "backends"
-        / "native"
-        / "agent"
-        / "packed_metal.m"
-    )
-
-
-def _dylib_cache_path(src: Path) -> Path:
-    h = hashlib.sha256(src.read_bytes()).hexdigest()[:16]
-    base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    return base / "ygaraty" / "native" / f"vision-metal-{h}" / "libygaraty_packed_metal.dylib"
-
-
-def load_packed_metal_lib() -> ctypes.CDLL:
-    """Compile (once) and load `libygaraty_packed_metal.dylib` for direct Metal execution."""
-    global _CACHED_LIB
-    if _CACHED_LIB is not None:
-        return _CACHED_LIB
-    if platform.system() != "Darwin":
-        raise RuntimeError("NativeMetalVisionEncoder is only supported on macOS Apple Silicon")
-    with _BUILD_LOCK:
-        if _CACHED_LIB is not None:
-            return _CACHED_LIB
-        src = _packed_metal_source()
-        dylib = _dylib_cache_path(src)
-        if not dylib.is_file():
-            dylib.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dylib.with_suffix(".tmp.dylib")
-            cmd = [
-                "clang",
-                "-O2",
-                "-shared",
-                "-fPIC",
-                "-fobjc-arc",
-                "-framework",
-                "Foundation",
-                "-framework",
-                "Metal",
-                str(src),
-                "-o",
-                str(tmp),
-            ]
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            if res.returncode != 0:
-                raise RuntimeError(
-                    f"Failed to build libygaraty_packed_metal.dylib: {res.stderr.strip()}"
-                )
-            tmp.replace(dylib)
-
-        lib = ctypes.CDLL(str(dylib))
-        lib.yg_open.argtypes = []
-        lib.yg_open.restype = ctypes.c_void_p
-        lib.yg_close.argtypes = [ctypes.c_void_p]
-        lib.yg_close.restype = None
-        lib.yg_name.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
-        lib.yg_name.restype = None
-        lib.yg_buffer.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32]
-        lib.yg_buffer.restype = ctypes.c_uint32
-        lib.yg_release_buffer.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-        lib.yg_release_buffer.restype = None
-        lib.yg_write.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-        ]
-        lib.yg_write.restype = ctypes.c_int
-        lib.yg_wait.argtypes = [ctypes.c_void_p]
-        lib.yg_wait.restype = ctypes.c_int
-        lib.yg_map.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-        ]
-        lib.yg_map.restype = ctypes.c_int
-        lib.metal_pipeline.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_char_p,
-            ctypes.c_char_p,
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.c_uint32,
-        ]
-        lib.metal_pipeline.restype = ctypes.c_uint32
-        lib.yg_bind.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.c_uint32,
-        ]
-        lib.yg_bind.restype = ctypes.c_uint32
-        lib.yg_execute.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.c_uint32,
-            ctypes.c_int,
-            ctypes.POINTER(ctypes.c_double),
-        ]
-        lib.yg_execute.restype = ctypes.c_int
-
-        lib.yg_execute_profiled.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_double),
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint32),
-        ]
-        lib.yg_execute_profiled.restype = ctypes.c_int
-        if hasattr(lib, "metal_flush_archive"):
-            lib.metal_flush_archive.argtypes = [ctypes.c_void_p]
-            lib.metal_flush_archive.restype = None
-        _CACHED_LIB = lib
-        return lib
 
 
 class NativeMetalVisionEncoder:

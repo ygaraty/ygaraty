@@ -128,8 +128,15 @@ speedups cannot be multiplied into the earlier NVIDIA timings.
 - `alpa_transformer.py`: end-to-end Causal Transformer training combining
   `ygaraty/compiler/training_planner.py`, native Metal/Vulkan execution, and
   `YGT1` Hybrid DiLoCo.
-- `../backends/native/metal_training.{metal,m,py}` and
-  `../backends/native/vulkan_training.{comp,c}`: shared `yg_train_*` C ABI
-  GPU training runtimes with compile-once schedules, FP16-compute / FP32-accum
-  GEMMs, coalesced zero-score-VRAM causal MHA (`T <= 2048`), and 256-threadgroup
-  `row_fast_f32` reductions.
+- `transformer_graph.py`: shared causal Transformer block forward/backward
+  `Task` emitters used by both `lan_diloco_transformer.py` and
+  `lan_1f1b_transformer.py`.
+- `experimental/`: quarantined research training modules (`convnet_growth.py`,
+  `growth_policy.py`, `factorization.py`, `batch_schema.py`) with
+  backwards-compatible aliases at the package root.
+- `../backends/native/training/` (`executor.py`, `metal_training.{metal,m}`,
+  `vulkan_training.{comp,c}`, `hip_training.hip`): unified
+  `NativeTrainingExecutor` (`MetalTrainingExecutor` alias) and shared
+  `yg_train_*` C ABI GPU training runtimes with compile-once schedules,
+  FP16/BF16-compute / FP32-accum GEMMs, coalesced zero-score-VRAM causal MHA
+  (`T <= 2048`), and 256-threadgroup `row_fast_f32` reductions.

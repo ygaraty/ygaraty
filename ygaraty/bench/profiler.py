@@ -96,7 +96,7 @@ class MetalKernelProfiler:
     def __init__(self) -> None:
         if sys.platform != "darwin":
             raise RuntimeError("MetalKernelProfiler requires macOS with Apple Metal")
-        from ygaraty.multimodal.metal_vision import load_packed_metal_lib
+        from ygaraty.backends.native.native_build import load_packed_metal_lib
 
         self._lib = load_packed_metal_lib()
         self._ctx = self._lib.yg_open()

@@ -237,7 +237,7 @@ class TestPascalRLM(unittest.TestCase):
 
     @unittest.skipUnless(platform.system() == "Darwin", "Metal GPU parity test requires macOS")
     def test_live_metal_gpu_parity_recurrent_moe(self) -> None:
-        from ygaraty.models.pascal_runner import PascalMetalEngine
+        from ygaraty.backends.native.pascal_runner import PascalMetalEngine
 
         with tempfile.TemporaryDirectory() as tmp:
             root, cfg, weights = _make_mini_pascal_checkpoint(Path(tmp))
@@ -265,7 +265,7 @@ class TestPascalRLM(unittest.TestCase):
     @unittest.skipUnless(platform.system() == "Darwin", "Metal GPU parity test requires macOS")
     def test_live_metal_multislot_continuous_batching_parity(self) -> None:
         """Verify 4 independent sequences decoded in ONE batched GPU pass match NumPy per-slot."""
-        from ygaraty.models.pascal_runner import PascalMetalEngine
+        from ygaraty.backends.native.pascal_runner import PascalMetalEngine
 
         with tempfile.TemporaryDirectory() as tmp:
             root, cfg, weights = _make_mini_pascal_checkpoint(Path(tmp))
