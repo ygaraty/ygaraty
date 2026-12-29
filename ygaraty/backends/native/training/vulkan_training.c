@@ -1,13 +1,14 @@
 // Native Vulkan 1.2 single-command-buffer training runtime.
-// Exports the exact same yg_train_* C ABI as metal_training.m.
+// Built on the unified yg_gpu_* ABI (gpu_runtime.h / gpu_runtime_vulkan.c).
 #define _POSIX_C_SOURCE 200809L
-#include "qwen4_vk_min.h"
+#include "../gpu_runtime_vulkan.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-// Minimal descriptor-set ABI additions (keeps zero vulkan-headers dependency).
+// Minimal descriptor-set ABI additions (keeps zero vulkan-headers dependency when using qwen4_vk_min.h).
+#if !__has_include(<vulkan/vulkan.h>)
 typedef uint64_t VkDescriptorPool;
 typedef uint64_t VkDescriptorSet;
 #define VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO 32
@@ -15,8 +16,6 @@ typedef uint64_t VkDescriptorSet;
 #define VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO 34
 #define VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET 35
 #define VK_DESCRIPTOR_TYPE_STORAGE_BUFFER 7
-#define VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU 1
-#define VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU 2
 
 typedef struct {
     uint32_t binding, descriptorType, descriptorCount;
@@ -51,82 +50,20 @@ void vkDestroyDescriptorPool(VkDevice, VkDescriptorPool, const void *);
 VkResult vkAllocateDescriptorSets(VkDevice, const VkDescriptorSetAllocateInfo *, VkDescriptorSet *);
 void vkUpdateDescriptorSets(VkDevice, uint32_t, const VkWriteDescriptorSet *, uint32_t, const void *);
 void vkCmdBindDescriptorSets(VkCommandBuffer, uint32_t, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet *, uint32_t, const uint32_t *);
+#endif
 
 typedef struct {
-    uint32_t rows;
-    uint32_t cols;
-    uint32_t offset;
-    uint32_t stride;
-} YGViewDesc;
-
-typedef struct {
-    uint32_t m;
-    uint32_t n;
-    uint32_t k;
-    uint32_t op;
-    YGViewDesc a;
-    YGViewDesc b;
-    YGViewDesc c;
-    YGViewDesc dest;
-    float p0;
-    float p1;
-    float p2;
-    float p3;
-    float p4;
-    float p5;
-    uint32_t count;
-    uint32_t ignore_index;
-    uint32_t targets_offset;
-    uint32_t aux_index;
-} YGPointDims;
-
-typedef struct {
-    uint32_t n;
-    uint32_t ci;
-    uint32_t h;
-    uint32_t w;
-    uint32_t co;
-    uint32_t k;
-    uint32_t op;
-    uint32_t total;
-    uint32_t a_offset;
-    uint32_t b_offset;
-    uint32_t bias_offset;
-    uint32_t out_offset;
-} YGConvDims;
-
-// kind: 0 = point_f32, 1 = matmul_f32, 2 = matmul_f16, 3 = conv_f32
-typedef struct {
-    uint32_t kind;
-    union {
-        YGPointDims point;
-        YGConvDims conv;
-    } u;
-} YGTrainOp;
-
-typedef struct {
-    VkBuffer buf;
-    VkDeviceMemory mem;
-    void *mapped;
-    size_t size;
-} YGVkBuf;
-
-typedef struct {
-    VkInstance instance;
-    VkPhysicalDevice phys;
+    YGGpuDevice *gpu;
+    YGGpuDeviceInfo info;
     VkDevice dev;
     VkQueue queue;
-    uint32_t qFamily;
-    VkPhysicalDeviceMemoryProperties memProps;
-    char deviceName[256];
+    VkCommandBuffer cmd;
+    VkFence fence;
 
     VkDescriptorSetLayout dsl;
     VkPipelineLayout pipeLayout;
     VkDescriptorPool descPool;
     VkDescriptorSet descSet;
-    VkCommandPool cmdPool;
-    VkCommandBuffer cmd;
-    VkFence fence;
 
     VkPipeline psoPoint;
     VkPipeline psoRowFast;
@@ -134,61 +71,20 @@ typedef struct {
     VkPipeline psoMatmulF16;
     VkPipeline psoConv;
 
-    YGVkBuf arena;
-    YGVkBuf targets;
-    YGVkBuf fault;
+    YGGpuBuffer *arena;
+    YGGpuBuffer *targets;
+    YGGpuBuffer *fault;
 } YGVkTrainContext;
 
-static int find_mem_type(const VkPhysicalDeviceMemoryProperties *props, uint32_t bits, VkFlags flags) {
-    for (uint32_t i = 0; i < props->memoryTypeCount; i++) {
-        if ((bits & (1u << i)) && ((props->memoryTypes[i].propertyFlags & flags) == flags)) {
-            return (int)i;
-        }
-    }
-    return -1;
-}
-
-static int alloc_buf(YGVkTrainContext *ctx, YGVkBuf *out, size_t size) {
-    memset(out, 0, sizeof(*out));
-    if (size < 4096) size = 4096;
-    VkBufferCreateInfo bci = {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size = size,
-        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-    };
-    if (vkCreateBuffer(ctx->dev, &bci, NULL, &out->buf) != VK_SUCCESS) return -1;
-    VkMemoryRequirements req;
-    vkGetBufferMemoryRequirements(ctx->dev, out->buf, &req);
-    int idx = find_mem_type(&ctx->memProps, req.memoryTypeBits,
-                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (idx < 0) return -1;
-    VkMemoryAllocateInfo mai = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .allocationSize = req.size,
-        .memoryTypeIndex = (uint32_t)idx,
-    };
-    if (vkAllocateMemory(ctx->dev, &mai, NULL, &out->mem) != VK_SUCCESS) return -1;
-    if (vkBindBufferMemory(ctx->dev, out->buf, out->mem, 0) != VK_SUCCESS) return -1;
-    if (vkMapMemory(ctx->dev, out->mem, 0, size, 0, &out->mapped) != VK_SUCCESS) return -1;
-    out->size = size;
-    return 0;
-}
-
-static void free_buf(YGVkTrainContext *ctx, YGVkBuf *b) {
-    if (!b->buf) return;
-    vkUnmapMemory(ctx->dev, b->mem);
-    vkDestroyBuffer(ctx->dev, b->buf, NULL);
-    vkFreeMemory(ctx->dev, b->mem, NULL);
-    memset(b, 0, sizeof(*b));
-}
-
 static void update_descriptors(YGVkTrainContext *ctx) {
-    if (!ctx->arena.buf || !ctx->fault.buf || !ctx->targets.buf) return;
+    if (!ctx->arena || !ctx->fault || !ctx->targets) return;
+    VkBuffer arena_buf = *(VkBuffer *)yg_gpu_native_buffer(ctx->arena);
+    VkBuffer fault_buf = *(VkBuffer *)yg_gpu_native_buffer(ctx->fault);
+    VkBuffer targets_buf = *(VkBuffer *)yg_gpu_native_buffer(ctx->targets);
     VkDescriptorBufferInfo infos[3] = {
-        {ctx->arena.buf, 0, VK_WHOLE_SIZE},
-        {ctx->fault.buf, 0, VK_WHOLE_SIZE},
-        {ctx->targets.buf, 0, VK_WHOLE_SIZE},
+        {arena_buf, 0, VK_WHOLE_SIZE},
+        {fault_buf, 0, VK_WHOLE_SIZE},
+        {targets_buf, 0, VK_WHOLE_SIZE},
     };
     VkWriteDescriptorSet writes[3];
     for (int i = 0; i < 3; i++) {
@@ -253,81 +149,15 @@ void *yg_train_ctx_create(const char *spv_dir) {
     YGVkTrainContext *ctx = (YGVkTrainContext *)calloc(1, sizeof(YGVkTrainContext));
     if (!ctx) return NULL;
 
-    VkApplicationInfo app = {
-        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-        .pApplicationName = "ygaraty-vulkan-training",
-        .apiVersion = VK_API_VERSION_1_2,
-    };
-    VkInstanceCreateInfo ici = {
-        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-        .pApplicationInfo = &app,
-    };
-    if (vkCreateInstance(&ici, NULL, &ctx->instance) != VK_SUCCESS) goto fail;
-
-    uint32_t devCount = 0;
-    vkEnumeratePhysicalDevices(ctx->instance, &devCount, NULL);
-    if (devCount == 0) goto fail;
-    VkPhysicalDevice *devs = (VkPhysicalDevice *)malloc(devCount * sizeof(VkPhysicalDevice));
-    vkEnumeratePhysicalDevices(ctx->instance, &devCount, devs);
-    // Prefer discrete or integrated hardware GPU over software llvmpipe
-    ctx->phys = devs[0];
-    for (uint32_t i = 0; i < devCount; i++) {
-        VkPhysicalDeviceProperties p;
-        vkGetPhysicalDeviceProperties(devs[i], &p);
-        if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
-            p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
-            ctx->phys = devs[i];
-            break;
-        }
-    }
-    free(devs);
-
-    VkPhysicalDeviceProperties props;
-    vkGetPhysicalDeviceProperties(ctx->phys, &props);
-    snprintf(ctx->deviceName, sizeof(ctx->deviceName), "%s", props.deviceName);
-    vkGetPhysicalDeviceMemoryProperties(ctx->phys, &ctx->memProps);
-
-    uint32_t qCount = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(ctx->phys, &qCount, NULL);
-    VkQueueFamilyProperties *qProps = (VkQueueFamilyProperties *)malloc(qCount * sizeof(VkQueueFamilyProperties));
-    vkGetPhysicalDeviceQueueFamilyProperties(ctx->phys, &qCount, qProps);
-    ctx->qFamily = UINT32_MAX;
-    for (uint32_t i = 0; i < qCount; i++) {
-        if (qProps[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
-            ctx->qFamily = i;
-            break;
-        }
-    }
-    free(qProps);
-    if (ctx->qFamily == UINT32_MAX) goto fail;
-
-    VkPhysicalDeviceVulkan12Features f12 = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-        .shaderFloat16 = VK_TRUE,
-    };
-    VkPhysicalDeviceFeatures2 f2 = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-        .pNext = &f12,
-    };
-    float prio = 1.0f;
-    VkDeviceQueueCreateInfo qci = {
-        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex = ctx->qFamily,
-        .queueCount = 1,
-        .pQueuePriorities = &prio,
-    };
-    VkDeviceCreateInfo dci = {
-        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-        .pNext = &f2,
-        .queueCreateInfoCount = 1,
-        .pQueueCreateInfos = &qci,
-    };
-    if (vkCreateDevice(ctx->phys, &dci, NULL, &ctx->dev) != VK_SUCCESS) {
-        // Retry without shaderFloat16 feature if device lacks it
-        dci.pNext = NULL;
-        if (vkCreateDevice(ctx->phys, &dci, NULL, &ctx->dev) != VK_SUCCESS) goto fail;
-    }
-    vkGetDeviceQueue(ctx->dev, ctx->qFamily, 0, &ctx->queue);
+    ctx->gpu = yg_gpu_open();
+    if (!ctx->gpu) goto fail;
+    yg_gpu_info(ctx->gpu, &ctx->info);
+    YGVulkanHandles vh;
+    yg_gpu_vk_handles(ctx->gpu, &vh);
+    ctx->dev = vh.device;
+    ctx->queue = vh.queue;
+    ctx->cmd = vh.cmd;
+    ctx->fence = vh.fence;
 
     VkDescriptorSetLayoutBinding bindings[3];
     for (int i = 0; i < 3; i++) {
@@ -375,23 +205,6 @@ void *yg_train_ctx_create(const char *spv_dir) {
     };
     if (vkAllocateDescriptorSets(ctx->dev, &dsai, &ctx->descSet) != VK_SUCCESS) goto fail;
 
-    VkCommandPoolCreateInfo cpci = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-        .queueFamilyIndex = ctx->qFamily,
-    };
-    if (vkCreateCommandPool(ctx->dev, &cpci, NULL, &ctx->cmdPool) != VK_SUCCESS) goto fail;
-    VkCommandBufferAllocateInfo cbai = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = ctx->cmdPool,
-        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-        .commandBufferCount = 1,
-    };
-    if (vkAllocateCommandBuffers(ctx->dev, &cbai, &ctx->cmd) != VK_SUCCESS) goto fail;
-
-    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    if (vkCreateFence(ctx->dev, &fci, NULL, &ctx->fence) != VK_SUCCESS) goto fail;
-
     ctx->psoPoint = load_pipeline(ctx, spv_dir, "point_f32");
     ctx->psoRowFast = load_pipeline(ctx, spv_dir, "row_fast_f32");
     ctx->psoMatmulF32 = load_pipeline(ctx, spv_dir, "matmul_f32");
@@ -400,70 +213,95 @@ void *yg_train_ctx_create(const char *spv_dir) {
     if (!ctx->psoPoint || !ctx->psoRowFast || !ctx->psoMatmulF32 || !ctx->psoConv) goto fail;
     if (!ctx->psoMatmulF16) ctx->psoMatmulF16 = ctx->psoMatmulF32;
 
-    if (alloc_buf(ctx, &ctx->fault, 4096) != 0) goto fail;
+    ctx->fault = yg_gpu_alloc(ctx->gpu, 4096, YG_BUF_STORAGE | YG_BUF_HOST_VISIBLE);
+    if (!ctx->fault) goto fail;
     return ctx;
 
 fail:
-    free(ctx);
+    yg_train_ctx_destroy(ctx);
     return NULL;
 }
 
 void yg_train_ctx_destroy(void *raw_ctx) {
     if (!raw_ctx) return;
     YGVkTrainContext *ctx = (YGVkTrainContext *)raw_ctx;
-    vkQueueWaitIdle(ctx->queue);
-    free_buf(ctx, &ctx->arena);
-    free_buf(ctx, &ctx->targets);
-    free_buf(ctx, &ctx->fault);
-    if (ctx->psoPoint) vkDestroyPipeline(ctx->dev, ctx->psoPoint, NULL);
-    if (ctx->psoRowFast) vkDestroyPipeline(ctx->dev, ctx->psoRowFast, NULL);
-    if (ctx->psoMatmulF16 && ctx->psoMatmulF16 != ctx->psoMatmulF32)
-        vkDestroyPipeline(ctx->dev, ctx->psoMatmulF16, NULL);
-    if (ctx->psoMatmulF32) vkDestroyPipeline(ctx->dev, ctx->psoMatmulF32, NULL);
-    if (ctx->psoConv) vkDestroyPipeline(ctx->dev, ctx->psoConv, NULL);
-    if (ctx->fence) vkDestroyFence(ctx->dev, ctx->fence, NULL);
-    if (ctx->cmdPool) vkDestroyCommandPool(ctx->dev, ctx->cmdPool, NULL);
-    if (ctx->descPool) vkDestroyDescriptorPool(ctx->dev, ctx->descPool, NULL);
-    if (ctx->pipeLayout) vkDestroyPipelineLayout(ctx->dev, ctx->pipeLayout, NULL);
-    if (ctx->dsl) vkDestroyDescriptorSetLayout(ctx->dev, ctx->dsl, NULL);
-    if (ctx->dev) vkDestroyDevice(ctx->dev, NULL);
-    if (ctx->instance) vkDestroyInstance(ctx->instance, NULL);
+    if (ctx->gpu) {
+        yg_gpu_sync(ctx->gpu);
+        if (ctx->arena) yg_gpu_free(ctx->gpu, ctx->arena);
+        if (ctx->targets) yg_gpu_free(ctx->gpu, ctx->targets);
+        if (ctx->fault) yg_gpu_free(ctx->gpu, ctx->fault);
+        if (ctx->psoPoint) vkDestroyPipeline(ctx->dev, ctx->psoPoint, NULL);
+        if (ctx->psoRowFast) vkDestroyPipeline(ctx->dev, ctx->psoRowFast, NULL);
+        if (ctx->psoMatmulF16 && ctx->psoMatmulF16 != ctx->psoMatmulF32)
+            vkDestroyPipeline(ctx->dev, ctx->psoMatmulF16, NULL);
+        if (ctx->psoMatmulF32) vkDestroyPipeline(ctx->dev, ctx->psoMatmulF32, NULL);
+        if (ctx->psoConv) vkDestroyPipeline(ctx->dev, ctx->psoConv, NULL);
+        if (ctx->descPool) vkDestroyDescriptorPool(ctx->dev, ctx->descPool, NULL);
+        if (ctx->pipeLayout) vkDestroyPipelineLayout(ctx->dev, ctx->pipeLayout, NULL);
+        if (ctx->dsl) vkDestroyDescriptorSetLayout(ctx->dev, ctx->dsl, NULL);
+        yg_gpu_close(ctx->gpu);
+    }
     free(ctx);
 }
 
 const char *yg_train_device_name(void *raw_ctx) {
-    return ((YGVkTrainContext *)raw_ctx)->deviceName;
+    return ((YGVkTrainContext *)raw_ctx)->info.device_name;
+}
+
+YGGpuDevice *yg_train_gpu_device(void *raw_ctx) {
+    return raw_ctx ? ((YGVkTrainContext *)raw_ctx)->gpu : NULL;
+}
+
+int yg_train_device_info(void *raw_ctx, YGGpuDeviceInfo *out) {
+    YGVkTrainContext *ctx = (YGVkTrainContext *)raw_ctx;
+    if (!ctx || !ctx->gpu || !out) return -1;
+    yg_gpu_info(ctx->gpu, out);
+    return 0;
+}
+
+int yg_train_upload_arena(void *raw_ctx, size_t offset, size_t count) {
+    YGVkTrainContext *ctx = (YGVkTrainContext *)raw_ctx;
+    if (!ctx || !ctx->gpu || !ctx->arena || count == 0) return 0;
+    return yg_gpu_upload(ctx->gpu, ctx->arena, offset * sizeof(float), NULL, count * sizeof(float));
+}
+
+int yg_train_download_arena(void *raw_ctx, size_t offset, size_t count) {
+    YGVkTrainContext *ctx = (YGVkTrainContext *)raw_ctx;
+    if (!ctx || !ctx->gpu || !ctx->arena || count == 0) return 0;
+    return yg_gpu_download(ctx->gpu, ctx->arena, offset * sizeof(float), NULL, count * sizeof(float));
 }
 
 float *yg_train_ensure_arena(void *raw_ctx, size_t num_floats) {
     YGVkTrainContext *ctx = (YGVkTrainContext *)raw_ctx;
     size_t bytes = num_floats * sizeof(float);
     if (bytes < 4096) bytes = 4096;
-    if (!ctx->arena.buf || ctx->arena.size < bytes) {
-        free_buf(ctx, &ctx->arena);
-        if (alloc_buf(ctx, &ctx->arena, bytes) != 0) return NULL;
+    if (!ctx->arena || yg_gpu_size(ctx->arena) < bytes) {
+        if (ctx->arena) yg_gpu_free(ctx->gpu, ctx->arena);
+        ctx->arena = yg_gpu_alloc(ctx->gpu, bytes, YG_BUF_STORAGE | YG_BUF_HOST_VISIBLE);
+        if (!ctx->arena) return NULL;
         update_descriptors(ctx);
     }
-    return (float *)ctx->arena.mapped;
+    return (float *)yg_gpu_host_ptr(ctx->arena);
 }
 
 uint32_t *yg_train_ensure_targets(void *raw_ctx, size_t num_u32) {
     YGVkTrainContext *ctx = (YGVkTrainContext *)raw_ctx;
     size_t bytes = num_u32 * sizeof(uint32_t);
     if (bytes < 4096) bytes = 4096;
-    if (!ctx->targets.buf || ctx->targets.size < bytes) {
-        free_buf(ctx, &ctx->targets);
-        if (alloc_buf(ctx, &ctx->targets, bytes) != 0) return NULL;
+    if (!ctx->targets || yg_gpu_size(ctx->targets) < bytes) {
+        if (ctx->targets) yg_gpu_free(ctx->gpu, ctx->targets);
+        ctx->targets = yg_gpu_alloc(ctx->gpu, bytes, YG_BUF_STORAGE | YG_BUF_HOST_VISIBLE);
+        if (!ctx->targets) return NULL;
         update_descriptors(ctx);
     }
-    return (uint32_t *)ctx->targets.mapped;
+    return (uint32_t *)yg_gpu_host_ptr(ctx->targets);
 }
 
 int yg_train_execute_ops(void *raw_ctx, const YGTrainOp *ops, uint32_t num_ops) {
     YGVkTrainContext *ctx = (YGVkTrainContext *)raw_ctx;
-    if (!ctx || !ctx->arena.buf || !ctx->targets.buf) return -1;
+    if (!ctx || !ctx->arena || !ctx->targets) return -1;
 
-    uint32_t *fault_ptr = (uint32_t *)ctx->fault.mapped;
+    uint32_t *fault_ptr = (uint32_t *)yg_gpu_host_ptr(ctx->fault);
     *fault_ptr = 0;
 
     VkMemoryBarrier barrier = {
