@@ -71,9 +71,13 @@ for module in pkgutil.walk_packages(package.__path__, 'ygaraty.'):
         importlib.import_module(module.name)
     except ImportError as error:
         optional = ('.training.convnet', '.training.convnet_growth',
+                    '.training.experimental.convnet_growth',
                     '.reference.transformer', '.reference.translator',
                     '.verification.lstm_translation_oracle')
-        if module.name == 'ygaraty.backends.native.opencl_stage' and error.name == 'pyopencl':
+        if (module.name in (
+            'ygaraty.backends.native.opencl_stage',
+            'ygaraty.backends.native.legacy.opencl_stage',
+        ) and error.name == 'pyopencl'):
             continue
         if not module.name.endswith(optional) or error.name != 'torch':
             raise
