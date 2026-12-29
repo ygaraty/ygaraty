@@ -168,3 +168,19 @@ download_bytes = 17627940768
 state_16k_kib = 1048576
 repo = "ggml-org/Inkling-2-Mini-GGUF"
 quant = "IQ4_NL"
+
+[models."muse-glimmer-1.5-30b-nvfp4"]
+family = "muse_glimmer"
+layers = 52
+splits = [0, 26, 52]
+memory_gb = 20
+modalities = ["text"]
+evidence = "ygaraty/models/muse_glimmer_tape.py"
+validation = "Native Metal NVFP4 W4A16 Tape (sharded ModelOpt safetensors; GPU-vs-CPU parity verified)"
+
+[models."muse-glimmer-1.5-30b-nvfp4".hf]
+metadata_repo = "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
+download_bytes = 17401429896
+state_16k_kib = 292864
+repo = "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
+quant = "NVFP4"

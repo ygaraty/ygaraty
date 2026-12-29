@@ -82,11 +82,17 @@ def stage_recipe(engine, backend="metal"):
                     reason = f"Unsupported {runtime} model geometry {geometry}"
                     continue
                 target, capacity = targets[geometry]
+                embed_chunks = (m.get("embed") or {}).get("chunks")
+                has_quant_embed = bool(embed_chunks and embed_chunks[0].get("kind") in ("Q4_K", "Q6_K"))
                 if (
                     target == "packed"
                     and backend in ("metal", "vulkan")
                     and len(stages) == 1
-                    and (config.get("vocab") == 248320 or getattr(engine, "mmproj_path", None) is not None)
+                    and (
+                        has_quant_embed
+                        or config.get("vocab") == 248320
+                        or getattr(engine, "mmproj_path", None) is not None
+                    )
                 ):
                     target, capacity = "tape", WINDOW
             if f["max_positions"] > capacity and backend == "metal" and len(stages) == 1:

@@ -422,6 +422,58 @@ for entry, threads, bindings, push in (
         push_bytes=push,
     )
 
+for entry, threads, bindings, push in (
+    ("muse_embed_nvfp4", 128, 5, 16),
+    ("muse_rms_norm_bf16", 128, 3, 16),
+    ("muse_rms_norm_add_bf16", 128, 3, 16),
+    ("muse_matvec_nvfp4", 128, 5, 16),
+    ("muse_gemm_nvfp4", 128, 5, 16),
+    ("muse_gemm_sg_nvfp4", 128, 5, 16),
+    ("muse_mlp_gate_up_swiglu_nvfp4", 128, 8, 16),
+    ("muse_mlp_gate_up_swiglu_gemm_nvfp4", 128, 8, 16),
+    ("muse_mlp_gate_up_swiglu_sg_nvfp4", 128, 8, 16),
+    ("muse_qkvg_nvfp4", 128, 17, 16),
+    ("muse_qkv_prep", 128, 5, 48),
+    ("muse_attn_gated", 128, 5, 32),
+    ("muse_swiglu", 128, 3, 16),
+    ("muse_logit_scale_softcap", 128, 1, 16),
+    ("muse_argmax", 256, 2, 16),
+    ("muse_tap_copy", 256, 2, 16),
+):
+    KERNEL_REGISTRY[entry] = KernelSpec(
+        entry, entry, "SHADER_" + entry, metal_threads=(threads, 1, 1),
+        vulkan_bindings=("storage",) * bindings,
+        metal_source=METAL_PACKED_DIR / "muse_glimmer_nvfp4.metal",
+        vulkan_source=VULKAN_QWEN35_SOURCE.parent / "muse_glimmer_nvfp4.comp",
+        push_bytes=push,
+    )
+
+for entry, bindings in (
+    ("muse_gemm_tensor_nvfp4", 5),
+    ("muse_gemm_tensor_nvfp4_b8", 5),
+    ("muse_mlp_gate_up_swiglu_tensor_nvfp4", 8),
+    ("muse_mlp_gate_up_swiglu_tensor_nvfp4_b8", 8),
+    ("df_bf16_gemm_tensor", 3),
+):
+    KERNEL_REGISTRY[entry] = KernelSpec(
+        entry, entry, "SHADER_" + entry, metal_threads=(128, 1, 1),
+        vulkan_bindings=("storage",) * bindings,
+        metal_source=METAL_PACKED_DIR / "muse_tensor_nvfp4.metal",
+        vulkan_source=VULKAN_QWEN35_SOURCE.parent / "muse_glimmer_nvfp4.comp",
+        push_bytes=16,
+    )
+
+KERNEL_REGISTRY["muse_mxfp8_gemm"] = KernelSpec(
+    "muse_mxfp8_gemm",
+    "muse_mxfp8_gemm",
+    "SHADER_muse_mxfp8_gemm",
+    metal_threads=(128, 1, 1),
+    vulkan_bindings=("storage",) * 5,
+    metal_source=METAL_PACKED_DIR / "muse_vision_mxfp8.metal",
+    vulkan_source=VULKAN_QWEN35_SOURCE.parent / "muse_glimmer_nvfp4.comp",
+    push_bytes=16,
+)
+
 KERNEL_REGISTRY["q35_prefill_q4k"] = KernelSpec(
     "q35_prefill_q4k", "q35_prefill_q4k", "SHADER_q35_prefill_q4k",
     metal_threads=(128, 1, 1), vulkan_bindings=("storage",) * 3,
