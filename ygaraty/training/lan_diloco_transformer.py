@@ -366,6 +366,8 @@ def build_encdec_step_plan(
     BS = spec.batch * T_src
     BT = spec.batch * T_dec
     D, FFN, V = spec.hidden, spec.ffn, spec.vocab
+    Dh = D // spec.heads
+    scale = 1.0 / math.sqrt(Dh)
     s = 1.0 / math.sqrt(D)
     n_enc, n_dec = spec.enc_layers, spec.layers
 
