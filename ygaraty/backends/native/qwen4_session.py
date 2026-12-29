@@ -399,25 +399,75 @@ class Session:
                 slot.first = st.first
                 slot.last = st.last
             self.distributed_plan = plan
+            try:
+                from ygaraty.compiler.planners.gguf_planner import (
+                    WorkerProfile,
+                    extract_gguf_profile,
+                    plan_execution_dag,
+                )
+
+                profile = extract_gguf_profile(self.manifest)
+                workers = [
+                    WorkerProfile(
+                        memory_budget_bytes=max(
+                            1, int(st.estimated_gpu_bytes * 2)
+                        ),
+                        backend=st.worker_backend,
+                        name=st.worker_name,
+                    )
+                    for st in plan.stages
+                ]
+                vision_bytes = (
+                    Path(self.mmproj_path).stat().st_size
+                    if self.mmproj_path and Path(self.mmproj_path).is_file()
+                    else 0
+                )
+                self.execution_dag = plan_execution_dag(
+                    profile,
+                    workers,
+                    vision_bytes=vision_bytes,
+                )
+            except Exception:
+                self.execution_dag = None
             self._plan_ready = True
             self.plan_cond.notify_all()
         return plan
 
+    def attach_remote_vision(self, send_patches):
+        """Attach a `RemoteVisionClient` for `role='vision'` worker offload."""
+        if self.mmproj_path is None:
+            raise ValueError("Session has no mmproj_path configured for vision offload")
+        from ygaraty.multimodal.remote_vision import RemoteVisionClient
+
+        self._remote_vision_client = RemoteVisionClient(
+            self.mmproj_path, send_patches
+        )
+        return self._remote_vision_client
+
     def stage_image(self, slot_index, *, target="portable"):
-        """Compile (and optionally link) a format-2 Stage Image IR for a session slot."""
-        from ygaraty.compiler.kernel_registry import link_stage_image
-        from ygaraty.compiler.stage_ir import compile_qwen4_stage_ir
+        """Compile (and optionally link) a format-2 Stage Image IR via ShapeTape."""
+        from ygaraty.compiler.stage_ir.kernel_registry import link_stage_image
+        from ygaraty.compiler.stage_ir.tape_inference import lower_tape_to_stage_ir
+        from ygaraty.models.qwen.qwen4_tape import build_qwen4_tape
 
         if not 0 <= slot_index < len(self.slots):
             raise ValueError("Invalid slot index")
         slot = self.slots[slot_index]
-        img = compile_qwen4_stage_ir(
+        ctx = self.config.get("context")
+        mtp = self.mtp_drafts if slot_index == len(self.slots) - 1 else 0
+        tape = build_qwen4_tape(
             self.manifest,
             slot.first,
             slot.last,
-            context=self.config.get("context"),
-            slots=self.max_chats,
-            mtp_drafts=self.mtp_drafts if slot_index == len(self.slots) - 1 else 0,
+            context=ctx,
+            mtp_drafts=mtp,
+        )
+        img = lower_tape_to_stage_ir(
+            tape,
+            self.manifest,
+            first=slot.first,
+            last=slot.last,
+            context=ctx,
         )
         if target in ("metal", "vulkan"):
             return link_stage_image(img, target=target)

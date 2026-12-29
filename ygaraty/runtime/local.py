@@ -9,13 +9,15 @@ from collections import Counter
 from ygaraty.runtime.kernels import execute
 
 
-def execute_plan(tasks, inputs, keep):
+def execute_plan(tasks, inputs, keep, *, collective=None):
     """Return only `keep`; inputs are borrowed and kernels must not mutate
     them.
 
     Unlike the parity executor, this does not retain the entire forward and
     backward graph. Plans must be ordered and contain ordinary (ungrouped)
-    tasks.
+    tasks. Pass `collective` (e.g. a `CollectiveGroup` / `P2PChannel` adapter)
+    to execute distributed Tape collective ops (`all_reduce`, `reduce_scatter`,
+    `all_gather`, `p2p_send`, `p2p_recv`).
     """
     store = dict(inputs)
     keep = set(keep)
@@ -31,7 +33,9 @@ def execute_plan(tasks, inputs, keep):
         if not remaining[key] and key not in keep:
             del store[key]
     for task in tasks:
-        value = execute(task.op, task.arrays(store), task.attrs)
+        value = execute(
+            task.op, task.arrays(store), task.attrs, collective=collective
+        )
         if value.shape != tuple(task.shape):
             raise ValueError(f"Invalid local output shape for {task.id}")
         store[task.id] = value

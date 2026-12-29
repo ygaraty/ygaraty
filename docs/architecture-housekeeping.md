@@ -121,13 +121,13 @@ Make `ygaraty/compiler/` modular and eliminate the split between `Tape`/`Compile
 
 Before writing more code on top of half-wired abstractions, settle four binary design decisions:
 
-- [ ] **D1 · Qwen4 convergence:** Either migrate `qwen4_session.py` onto `StageImageV2` + `ygaraty-agent` (retiring `qwen4_worker.c`, `qwen4_native_host.py`, and `stage_ir.compile_qwen4_stage_ir`), **or** formally keep the bespoke Qwen4 native stage and delete the dead `qwen4_tape.py` / `compile_qwen4_stage_ir` code to stop silent drift.
-- [ ] **D2 · `*_tape.py` contract:** Rename `models/inkling2_tape.py` and `models/muse_glimmer_tape.py` to `*_stage.py` if they intentionally emit `StageImageV2` directly, **or** lower them through `ShapeTape` + `tape_inference.py` if Tape-level passes (like real `arena.py` aliasing) are required for all models.
-- [ ] **D3 · `arena.py` & `tape_inference.py` generality:** Either wire `arena.allocate_arena()` into actual `StageImageV2Builder` scratch buffer aliasing (removing hardcoded scratch buffers in `tape_inference.py`), **or** rename it to `estimate_scratch_arena()` so its metadata-only nature is honest. Extract model-specific prefill rewrites (`qwen35_prefill.py` and `cfg.get("family")` branches in `tape_inference.py`) into family-registered passes.
-- [ ] **D4 · Unwired distributed IR features:**
-  - `gguf_planner.plan_execution_dag()` + `multimodal/remote_vision.py:RemoteVisionClient` — wire into `serving/` coordinator or mark experimental in `docs/heterogeneous-dag.md`.
-  - `launch.py` multi-worker splitting — route through `gguf_planner.plan_distributed_stages()` consistently instead of naive `i * layers // N`.
-  - Tape collectives (`all_reduce`, `reduce_scatter`, `all_gather`, `p2p_send`, `p2p_recv`) — implement runtime dispatch backed by `training/collectives.py` or document them as planner-only IR.
+- [x] **D1 · Qwen4 convergence:** Deleted duplicate `stage_ir.compile_qwen4_stage_ir()` (218 LOC) and routed `qwen4_session.py:stage_image()` through `build_qwen4_tape()` → `lower_tape_to_stage_ir()` → `link_stage_image()`.
+- [x] **D2 · `*_tape.py` contract:** Converted `models/inkling2_tape.py` (`build_inkling2_tape()`) and `models/muse_glimmer_tape.py` (`build_muse_glimmer_tape()`) into genuine `ShapeTape` recipes, and extracted layer-family lowerers into `compiler/stage_ir/layers/` (`loop_transformer.py`, `nvfp4_dense.py`, `vision_vit.py`) dispatched purely by Tape ops inside `lower_tape_to_stage_ir()`. Zero `StageImageV2Builder` calls remain in `ygaraty/models/`.
+- [x] **D3 · `arena.py` & `tape_inference.py` generality:** Removed all `cfg.get("family")` branches from `tape_inference.py` (replaced by Tape op capability checks), renamed `qwen35_prefill.py` → `prefill_pass.py` (with compatibility shim), and wired `arena.allocate_arena(tape)` to emit concrete `slotBuffers` in `StageImageV2`.
+- [x] **D4 · Wired distributed IR features:**
+  - Wired `gguf_planner.plan_execution_dag()` and `RemoteVisionClient` (`attach_remote_vision()`) into `qwen4_session.py`.
+  - Routed `ygaraty/serving/launch.py` multi-worker splits through `gguf_planner.plan_distributed_stages()` when GGUF headers are present.
+  - Wired all 6 Tape collective ops (`all_reduce`, `copy_to_parallel_region`, `reduce_scatter`, `all_gather`, `p2p_send`, `p2p_recv`) into `ygaraty/runtime/kernels.py` & `local.py:execute_plan(..., collective=...)`.
 
 ---
 

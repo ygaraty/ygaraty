@@ -982,14 +982,60 @@ def _run(args, quiet_json=False):
             )
         if contributors > profile.layers:
             raise ValueError("Worker count cannot exceed model layer count")
-        splits = (
-            profile.splits
-            if len(profile.splits) - 1 == contributors
-            else tuple(
+        if len(profile.splits) - 1 == contributors:
+            splits = profile.splits
+        elif local_gguf is not None and local_gguf.is_file() and contributors > 1:
+            from ygaraty.checkpoints.gguf_remote import read_header
+            from ygaraty.compiler.planners.gguf_planner import (
+                GIB,
+                WorkerProfile,
+                extract_gguf_profile,
+                plan_distributed_stages,
+            )
+
+            hdr = read_header(local_gguf)
+            g_manifest = {
+                "paths": [str(local_gguf)],
+                "config": {
+                    "family": profile.family,
+                    "layers": profile.layers,
+                    "context": args.context or 4096,
+                    **hdr.metadata,
+                },
+                "tensors": {
+                    name: {
+                        "shard": 0,
+                        "offset": int(t.offset),
+                        "nbytes": int(t.nbytes),
+                        "shape": list(t.shape),
+                        "kind": str(t.kind),
+                    }
+                    for name, t in hdr.tensors.items()
+                },
+            }
+            budget = int((args.memory_gb or profile.memory_gb or 16) * GIB)
+            workers = [
+                WorkerProfile(memory_budget_bytes=budget, name=f"worker-{i}")
+                for i in range(contributors)
+            ]
+            try:
+                g_prof = extract_gguf_profile(
+                    g_manifest,
+                    context=args.context or 4096,
+                    all_experts_resident=True,
+                )
+                dplan = plan_distributed_stages(g_prof, workers)
+                splits = tuple(dplan.bounds)
+            except Exception:
+                splits = tuple(
+                    i * profile.layers // contributors
+                    for i in range(contributors + 1)
+                )
+        else:
+            splits = tuple(
                 i * profile.layers // contributors
                 for i in range(contributors + 1)
             )
-        )
         if args.splits is not None:
             splits = tuple(int(n) for n in args.splits.split(","))
             if (

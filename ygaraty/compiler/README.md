@@ -66,7 +66,7 @@ there is no universal pass sequence for every engine.
 | Subpackage / Modules | Responsibility |
 |---|---|
 | `graph/` (`tape.py`, `shapes.py`, `parameters.py`, `tasks.py`, `plan.py`, `sequence*.py`, `optimizer.py`, `muon.py`, `layouts.py`, `convolution.py`, `spec.py`, `cost.py`, `export.py`) | General tensor computation graph (`Tape`/`ShapeTape`), reverse-mode autodiff, `Task` DAG lowering, collectives, tiled & whole-tensor optimizer transforms (`with_optimizer`, `append_whole_tensor_optimizer`, `append_muon`), work cost models, and spec/plan export |
-| `stage_ir/` (`stage_ir.py`, `tape_inference.py`, `qwen35_prefill.py`, `arena.py`, `kernel_registry.py`, `metal_kernels/`, `vulkan_kernels/`) | Format-2 resident GPU Stage Image IR, `ShapeTape` inference lowering, admission tests, arena planning, and unified Metal/Vulkan kernel registry & linkers |
+| `stage_ir/` (`stage_ir.py`, `tape_inference.py`, `prefill_pass.py`, `arena.py`, `kernel_registry.py`, `layers/`, `metal_kernels/`, `vulkan_kernels/`) | Format-2 resident GPU Stage Image IR, capability-driven `ShapeTape` inference lowering, layer-family lowerers (`layers/{loop_transformer,nvfp4_dense,vision_vit}.py`), admission tests, arena slot allocation, and unified Metal/Vulkan kernel registry & linkers |
 | `planners/` (`gguf_planner.py`, `training_planner.py`) | Heterogeneous distributed stage & parallelism planners (exact-DP stage splits, `ExecutionDAG`, Alpa intra/inter-op + DiLoCo hybrid island planning) |
 | `legacy_packed/` (`packed_stage.*`, `packed_metal.py`, `vulkan_library.py`, `packed_matvec.py`, `delta_projections.py`, `gated_mlp.py`, `vocab_head.py`, `qwen9b_*`) | Legacy Format-1 packed stage and template shader generators (quarantined; superseded by `stage_ir/`) |
 

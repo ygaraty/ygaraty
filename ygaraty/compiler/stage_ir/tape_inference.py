@@ -35,8 +35,48 @@ def lower_tape_to_stage_ir(
     projection_tile: int | None = None,
     tensor_prefill: bool = False,
     verify_drafts: int = 0,
+    **layer_opts: Any,
 ) -> dict[str, Any]:
     """Lower any inference ShapeTape into a validated format-2 Stage Image IR."""
+    # Dispatch specialized layer families strictly by Tape ops (never model names).
+    tape_ops = {n.op for n in tape.nodes}
+    if tape_ops & {"loop_attention", "loop_moe"}:
+        from .layers.loop_transformer import lower_loop_transformer_tape
+
+        return lower_loop_transformer_tape(
+            tape,
+            manifest,
+            first=first,
+            last=last,
+            context=context,
+            admission=admission,
+            sections=layer_opts.get("sections"),
+        )
+    if "nvfp4_dense_block" in tape_ops:
+        from .layers.nvfp4_dense import lower_nvfp4_dense_tape
+
+        return lower_nvfp4_dense_tape(
+            tape,
+            manifest,
+            first=first,
+            last=last,
+            context=context,
+            admission=admission,
+            batch_sizes=layer_opts.get("batch_sizes", (2, 4, 8, 16, 32)),
+            use_sg_gemm=bool(layer_opts.get("use_sg_gemm", False)),
+            use_tensor_gemm=bool(layer_opts.get("use_tensor_gemm", False)),
+            dflash_tap_layers=layer_opts.get("dflash_tap_layers", ()),
+            verify_batches=layer_opts.get("verify_batches", ()),
+        )
+    if tape_ops & {"vision_patch_embed", "vision_attn", "vision_spatial_merge"}:
+        from .layers.vision_vit import lower_vision_vit_tape
+
+        return lower_vision_vit_tape(
+            tape,
+            manifest,
+            max_patches=layer_opts.get("max_patches"),
+        )
+
     cfg = manifest["config"]
     tensors = manifest["tensors"]
     paths = [str(Path(p).name) for p in manifest.get("paths", ("model.gguf",))]
@@ -82,18 +122,39 @@ def lower_tape_to_stage_ir(
         )
         return buf_name
 
+    # Derive lowering capabilities strictly from Tape ops (never model family names).
+    tape_ops = {n.op for n in tape.nodes}
+    uses_moe_ffn = bool(
+        tape_ops & {"qwen3moe_router", "qwen3moe_fgu", "qwen3moe_down_residual"}
+    )
+    uses_shared_expert = "qwen3moe_shexp" in tape_ops
+    uses_packed_gemv = bool(
+        tape_ops
+        & {
+            "grouped_attention",
+            "qwen3moe_attention",
+            "fused_qkv_gate_ab",
+            "fused_attn_qkv",
+            "qwen3moe_router",
+            "causal_conv1d",
+        }
+    )
+    uses_deltanet_conv = "causal_conv1d" in tape_ops
+    supports_tiled_prefill = uses_packed_gemv and not uses_shared_expert
+    supports_mrope_hidden = (
+        "grouped_attention" in tape_ops or "causal_conv1d" in tape_ops
+    ) and not uses_moe_ffn
+
     # Shared scratch buffers
-    is_q3moe = cfg.get("family") in ("qwen3moe", "bienenelfe1")
-    is_bienenelfe = cfg.get("family") == "bienenelfe1"
     inter = int(cfg.get("intermediate", hidden * 3))
     builder.buffer("ids", 512 * 4)
     builder.buffer("x", hidden * hc * 4)
     builder.buffer("h", max(hidden, cfg.get("vh", 0)*cfg.get("dh", 0),
                             cfg.get("heads", 0)*cfg.get("head_dim", 0)) * 4)
-    if is_bienenelfe:
+    if uses_shared_expert:
         builder.buffer("mlp_out", hidden * 4)
         builder.buffer("shexp_mid", int(cfg.get("shared_ffn", hidden)) * 4)
-    if not is_q3moe:
+    if not uses_moe_ffn:
         builder.buffer("mlp_act", max(inter, hidden) * 4)
         builder.buffer("mlp_up", max(inter, hidden) * 4)
     # Fused and separate projections use the same packed layout consumed by
@@ -112,17 +173,17 @@ def lower_tape_to_stage_ir(
             projection_slices[node.id] = (offset * 4, rows * 4)
             layer_rows[layer] = offset + rows
             projection_rows = max(projection_rows, offset + rows)
-    qkv_elems = max(projection_rows, hidden) if is_q3moe else max(inter, hidden * 4, projection_rows)
+    qkv_elems = max(projection_rows, hidden) if uses_moe_ffn else max(inter, hidden * 4, projection_rows)
     builder.buffer("qkv_buf", qkv_elems * 4)
-    if not is_q3moe:
+    if not uses_moe_ffn:
         builder.buffer("ple_in", hidden * 4)
     builder.buffer("moe_h", hidden * 4)
     builder.buffer("router_logits", experts * 4)
     builder.buffer("expert_ids", top_k * 4)
     builder.buffer("expert_weights", top_k * 4)
-    fgu_elems = int(cfg.get("expert_ffn", hidden)) if is_q3moe else max(hidden, int(cfg.get("expert_ffn", 0)))
+    fgu_elems = int(cfg.get("expert_ffn", hidden)) if uses_moe_ffn else max(hidden, int(cfg.get("expert_ffn", 0)))
     builder.buffer("moe_fgu_out", top_k * fgu_elems * 4)
-    if not is_q3moe:
+    if not uses_moe_ffn:
         builder.buffer("moe_down_out", top_k * hidden * 4)
         builder.buffer("qsa_indirect_args", 16)
     builder.buffer("token", 4)
@@ -147,7 +208,7 @@ def lower_tape_to_stage_ir(
             continue
         elif op == "embedding":
             w = _gguf("w_token_embd", a.get("weight"))
-            if cfg.get("family") in ("qwen35", "qwen3moe", "bienenelfe1"):
+            if uses_packed_gemv:
                 meta = tensors[a["weight"]]
                 embedding = {"Q4_K": "embed_q4k", "Q6_K": "embed_q6k"}.get(meta["kind"])
                 if embedding is None:
@@ -191,7 +252,7 @@ def lower_tape_to_stage_ir(
                 bufs,
                 (1, 1, 1),
                 push=([hidden, 1, hidden, hidden, hidden, hidden, 0, eps_bits]
-                      if cfg.get("family") in ("qwen35", "qwen3moe", "bienenelfe1") else [layer, a["hidden"], 0, 0]),
+                      if uses_packed_gemv else [layer, a["hidden"], 0, 0]),
             )
         elif op == "fused_qkv_gate_ab":
             layer = a["layer"]
@@ -505,9 +566,9 @@ def lower_tape_to_stage_ir(
             state_name = f"delta_state_{layer}"
             builder.buffer(state_name, a["slots"] * a["vh"] * a["dh"] * a["dh"] * 4)
             builder.mark_reset(state_name)
-            if cfg.get("family") == "qwen35":
+            if uses_deltanet_conv:
                 if a["dh"] != 128:
-                    raise ValueError("Qwen3.5 DeltaNet requires 128-wide heads")
+                    raise ValueError("DeltaNet conv1d kernel requires 128-wide heads")
                 weights = [_gguf(f"w_{layer}_{name}", f"blk.{layer}.{name}")
                            for name in ("ssm_a", "ssm_dt.bias", "ssm_norm.weight")]
                 builder.emit_dispatch("q35_delta", ["qkv_buf", state_name, *weights, "h"],
@@ -599,7 +660,7 @@ def lower_tape_to_stage_ir(
                 (_ceildiv(a["hidden"], 64), 1, 1),
                 push=[a["layer"], a["top_k"], a["hidden"], a["hc"]],
             )
-        elif op == "matmul" and cfg.get("family") not in ("qwen35", "qwen3moe", "bienenelfe1") and a.get("role") == "lm_head":
+        elif op == "matmul" and not uses_packed_gemv and a.get("role") == "lm_head":
             w = _gguf("w_output", a.get("weight"))
             if w:
                 builder.emit_dispatch(
@@ -656,11 +717,11 @@ def lower_tape_to_stage_ir(
     if projection_tile is not None and not (
             projection_tile in (4, 16, 32, 64, 128, 256, 512)
             and hidden in (1024, 2048, 2560, 4096, 5120) and tile_attention
-            and cfg.get("family") in ("qwen35", "qwen3moe") and 0 <= first < last <= cfg["layers"]
+            and supports_tiled_prefill and 0 <= first < last <= cfg["layers"]
             and (is_final or tensor_prefill)
             and (first == 0 or tensor_prefill)
             and stage_body_end is not None and (tensor_prefill or not has_fused)):
-        raise ValueError("Projection tiles require a full unfused Qwen3.5/S5 Metal stage and width 4, 16, 32, 64, 128, 256 or 512")
+        raise ValueError("Projection tiles require a tiled-prefill-capable stage and width 4, 16, 32, 64, 128, 256 or 512")
     if (tensor_prefill or verify_drafts > 0) and "attention_partials" not in builder.names and cfg.get("heads"):
         tiles = _ceildiv(ctx, 128)
         head_dim = int(cfg.get("head_dim", 256))
@@ -673,13 +734,13 @@ def lower_tape_to_stage_ir(
     }
     all_cmds = list(decode_program[0]["commands"])
 
-    if (tile_attention and cfg.get("family") in ("qwen35", "qwen3moe")
+    if (tile_attention and supports_tiled_prefill
             and hidden in (1024, 2048, 2560, 4096, 5120)
             and 0 <= first < last <= cfg["layers"]
             and (is_final or tensor_prefill)
             and (first == 0 or projection_tile is not None)
             and stage_body_end is not None and (tensor_prefill or not has_fused)):
-        from .qwen35_prefill import add_prefill
+        from .prefill_pass import add_prefill
         add_prefill(
             builder,
             all_cmds[:stage_body_end],
@@ -693,7 +754,7 @@ def lower_tape_to_stage_ir(
     # program(s) (and single-token decode program) with the leading token-embedding
     # dispatch stripped and Q/K RoPE switched to 3D MRoPE (`q35_qk_mrope_batch`)
     # so callers can write pre-merged [T, hidden] embeddings + (t, h, w) positions.
-    if first == 0 and cfg.get("family") == "qwen35":
+    if first == 0 and supports_mrope_hidden:
         embed_kernels = {"embed_q4k", "embed_q6k"}
         mrope_buf_id = builder.buffer("mrope_pos", max(512, ctx) * 3 * 4)
         builder.data["mropePos"] = mrope_buf_id
@@ -760,10 +821,10 @@ def lower_tape_to_stage_ir(
             builder.data["prefillHiddenSingle"] = _strip_embed(builder.data["prefillSingle"])
 
     if verify_drafts > 0:
-        if not (cfg.get("family") == "qwen35" and hidden in (1024, 2560, 4096, 5120)
+        if not (supports_mrope_hidden and hidden in (1024, 2560, 4096, 5120)
                 and 0 <= first < last <= cfg["layers"] and stage_body_end is not None):
-            raise ValueError("Speculative verify_drafts requires a valid Qwen3.5/S5 stage")
-        from .qwen35_prefill import add_verify
+            raise ValueError("Speculative verify_drafts requires a valid recurrent/GQA stage")
+        from .prefill_pass import add_verify
         add_verify(
             builder,
             all_cmds[:stage_body_end],
@@ -795,7 +856,12 @@ def lower_tape_to_stage_ir(
         )
 
     arena_plan = allocate_arena(tape)
-    builder.data["arena"] = arena_plan.to_dict()
+    arena_dict = arena_plan.to_dict()
+    arena_dict["slotBuffers"] = [
+        builder.buffer(f"arena_slot_{i}", sz)
+        for i, sz in enumerate(arena_plan.slot_sizes)
+    ]
+    builder.data["arena"] = arena_dict
     builder.data["tapeSummary"] = {
         "nodes": len(tape.nodes),
         "states": len(getattr(tape, "states", {})),
