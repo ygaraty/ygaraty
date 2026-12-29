@@ -201,7 +201,7 @@ int yg_train_execute_ops(void *raw_ctx, const YGTrainOp *ops, uint32_t num_ops) 
                 if (total == 0) continue;
                 uint32_t op_code = op->u.point.op;
                 uint32_t fast_groups = 0;
-                if (op_code == 14u) {
+                if (op_code == 8u || op_code == 14u) {
                     fast_groups = 1u;
                 } else if (op_code == 15u || op_code == 20u || (op_code == 21u && op->u.point.aux_index == 0u)) {
                     fast_groups = op->u.point.m;
@@ -212,6 +212,13 @@ int yg_train_execute_ops(void *raw_ctx, const YGTrainOp *ops, uint32_t num_ops) 
                     uint32_t Dh = op->u.point.aux_index;
                     uint32_t D = (op_code == 25u) ? op->u.point.n : op->u.point.b.cols;
                     fast_groups = (op->u.point.m / T) * (D / Dh);
+                } else if ((op_code == 28u || op_code == 29u || op_code == 30u) && op->u.point.count > 0u && op->u.point.count <= 2048u && op->u.point.ignore_index > 0u && op->u.point.aux_index > 0u && op->u.point.aux_index <= 64u) {
+                    uint32_t Tq = op->u.point.count;
+                    uint32_t Tkv = op->u.point.ignore_index;
+                    uint32_t Dh = op->u.point.aux_index;
+                    uint32_t D = (op_code == 30u) ? op->u.point.a.cols : op->u.point.n;
+                    uint32_t B = (op_code == 30u) ? (op->u.point.m / Tkv) : (op->u.point.m / Tq);
+                    fast_groups = B * (D / Dh);
                 }
                 ENSURE_ENC();
                 if (fast_groups > 0u) {
