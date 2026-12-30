@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 from ygaraty.backend_contracts.models import ModelIdentity, SessionSpec
 
-from ._legacy.model_artifacts import local_file
+from ygaraty.serving.model_artifacts import local_file
 from .bundle_io import file_digest, local_input, range_digest, read_json
 from .configuration import WebGPUConfig
 from .preparation import prepare_session

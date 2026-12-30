@@ -287,6 +287,19 @@ def main(argv=None):
             stage_dir = vulkan_spv_dir if is_vulkan else metal_shader_dir
             stage_backend = "vulkan" if is_vulkan else "metal"
 
+            if host_mode == "agent":
+                from .native_build import ensure_agent_binary
+
+                agent_bin = ensure_agent_binary(backend=stage_backend, quiet=compact)
+                if agent_bin is not None:
+                    cmd = [
+                        str(agent_bin),
+                        url,
+                        key,
+                        str(manifest_file),
+                    ]
+                    return subprocess.call(cmd)
+
             if host_mode in ("auto", "c"):
                 from .native_build import ensure_qwen4_worker_binary
 

@@ -1,9 +1,10 @@
-"""Unified Metal & Vulkan kernel registry and Stage Image IR v2 linker.
+"""Unified Metal, Vulkan, and WebGPU kernel registry and Stage Image IR v2 linker.
 
-Maps symbolic Stage Image IR kernel IDs (shared across Qwen4, Qwen3.5, S5, and
-future MoE/dense models) to their concrete Metal (.metal) and Vulkan (.comp /
-SPIR-V) entry points, threadgroup geometries, descriptor layouts, specialization
-constants, and content-addressed cache keys.
+Maps symbolic Stage Image IR kernel IDs (shared across Qwen4, Qwen3.5, S5,
+Muse Glimmer, Pascal, Inkling2, and future MoE/dense models) to their concrete
+Metal (.metal), Vulkan (.comp / SPIR-V), and WebGPU (.wgsl) entry points,
+workgroup geometries, descriptor layouts, specialization constants, and
+content-addressed cache keys.
 """
 
 from __future__ import annotations
@@ -25,6 +26,35 @@ METAL_QWEN4_SOURCE = NATIVE_DIR / "qwen4_metal_stage.metal"
 VULKAN_QWEN4_SOURCE = NATIVE_DIR / "qwen4_vulkan_stage.comp"
 METAL_PACKED_DIR = Path(__file__).with_name("metal_kernels")
 VULKAN_QWEN35_SOURCE = Path(__file__).with_name("vulkan_kernels") / "qwen35_vulkan.comp"
+WGSL_PACKED_DIR = Path(__file__).resolve().parents[1] / "legacy_packed" / "qwen9b_wgsl"
+
+# Canonical mapping from symbolic StageIR kernel IDs to bundled WGSL shaders.
+WGSL_KERNEL_FILES: dict[str, str] = {
+    "embed_hc_init": "gather_Q6_K.wgsl",
+    "hc_mix": "combine.wgsl",
+    "ple_inject": "conv.wgsl",
+    "rms_norm": "norm.wgsl",
+    "silu_mul": "silu_mul.wgsl",
+    "deltanet_step": "delta.wgsl",
+    "delta_conv": "conv.wgsl",
+    "grouped_attention_decode": "attention_f16.wgsl",
+    "qsa_sparse_attn": "attention_f16.wgsl",
+    "moe_combine_hc": "combine.wgsl",
+    "lm_head_gemv": "matvec4_Q6_K.wgsl",
+    "argmax_vocab": "argmax.wgsl",
+    "fused_qkv_gate_ab": "matvec4_Q4_K.wgsl",
+    "fused_norm_qkv_gate_ab": "matvec4_Q4_K.wgsl",
+    "fused_attn_qkv": "matvec4_Q4_K.wgsl",
+    "fused_norm_attn_qkv": "matvec4_Q4_K.wgsl",
+    "fused_gate_up_swiglu": "matvec4_Q4_K.wgsl",
+    "fused_norm_gate_up_swiglu": "matvec4_Q4_K.wgsl",
+    "down_residual_add": "matvec4_Q6_K.wgsl",
+    "gemv_dense_q4k": "matvec4_Q4_K.wgsl",
+    "gemv_Q4_K": "matvec4_Q4_K.wgsl",
+    "gemv_Q6_K": "matvec4_Q6_K.wgsl",
+    "gemv_Q4_0": "matmul_Q4_0.wgsl",
+    "gemv_Q8_0": "matvecB16x4x8_Q8_0.wgsl",
+}
 
 
 @dataclass(frozen=True)
@@ -616,7 +646,25 @@ def resolve_kernel(
                 out["spirv"] = words
         return out
 
-    raise ValueError(f"Unsupported link target: {target!r} (expected 'metal' or 'vulkan')")
+    if target == "webgpu":
+        wgsl_name = WGSL_KERNEL_FILES.get(kernel_id, "norm.wgsl")
+        wgsl_path = WGSL_PACKED_DIR / wgsl_name
+        src_hash = _file_sha256(wgsl_path)
+        return {
+            "kernel": kernel_id,
+            "entry": "main",
+            "sourceFile": wgsl_name,
+            "sourceSha256": src_hash,
+            "cacheKey": _cache_key(kernel_id, "webgpu", src_hash, consts),
+            "workgroup": list(spec.metal_threads),
+            "bindings": list(spec.vulkan_bindings),
+            "pushBytes": spec.push_bytes,
+            "specConstants": consts,
+        }
+
+    raise ValueError(
+        f"Unsupported link target: {target!r} (expected 'metal', 'vulkan', or 'webgpu')"
+    )
 
 
 def link_stage_image(
@@ -626,8 +674,8 @@ def link_stage_image(
     spec_constants: Mapping[str, int] | None = None,
     compile_spirv: bool = False,
 ) -> dict[str, Any]:
-    """Link a portable Stage Image IR v2 to concrete Metal or Vulkan kernel descriptors."""
-    if target not in ("metal", "vulkan"):
+    """Link a portable Stage Image IR v2 to concrete Metal, Vulkan, or WebGPU descriptors."""
+    if target not in ("metal", "vulkan", "webgpu"):
         raise ValueError(f"Unsupported link target: {target!r}")
     linked = copy.deepcopy(dict(image))
     cfg = (linked.get("manifest") or {}).get("config") or {}
@@ -635,7 +683,7 @@ def link_stage_image(
         "D": int(cfg.get("hidden", 2048)),
         "H": int(cfg.get("heads", 16)),
         "K": int(cfg.get("top_k", 8)),
-        "SUBGROUP_SIZE": 32 if target == "metal" else 64,
+        "SUBGROUP_SIZE": 32 if target in ("metal", "webgpu") else 64,
     }
     if spec_constants:
         default_consts.update({str(k): int(v) for k, v in spec_constants.items()})
@@ -668,13 +716,22 @@ def link_stage_image(
                     source = source.replace(f'#include "{tables}"', (path.parent / tables).read_text())
                 sources[path.name] = source
         linked["metalSources"] = sources
+    elif target == "webgpu":
+        wgsl_sources: dict[str, str] = {}
+        for shader in resolved_shaders:
+            fname = shader.get("sourceFile")
+            if fname and fname not in wgsl_sources:
+                path = WGSL_PACKED_DIR / fname
+                if path.is_file():
+                    wgsl_sources[fname] = path.read_text(encoding="utf-8")
+        linked["wgslSources"] = wgsl_sources
 
     linked["target"] = f"{target}-ir-v2"
     linked["shaders"] = resolved_shaders
     linked["kernelLibrary"] = {
         "backend": target,
         "specConstants": default_consts,
-        "cacheDir": "~/.cache/ygaraty/native",
+        "cacheDir": "~/.cache/ygaraty/webgpu" if target == "webgpu" else "~/.cache/ygaraty/native",
     }
     validate_stage_image(linked)
     return linked

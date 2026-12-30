@@ -21,60 +21,34 @@ from pathlib import Path
 import numpy as np
 
 from ..native_build import default_cache_root
+from .kernel_codegen import CONV_OPS, POINT_OPS
 
 NATIVE_DIR = Path(__file__).resolve().parent
+NATIVE_ROOT = NATIVE_DIR.parent
+GPU_RUNTIME_H = NATIVE_ROOT / "gpu_runtime.h"
+GPU_RUNTIME_VULKAN_H = NATIVE_ROOT / "gpu_runtime_vulkan.h"
+GPU_RUNTIME_METAL_M = NATIVE_ROOT / "gpu_runtime_metal.m"
+GPU_RUNTIME_VULKAN_C = NATIVE_ROOT / "gpu_runtime_vulkan.c"
+GPU_RUNTIME_HIP_SRC = NATIVE_ROOT / "gpu_runtime_hip.hip"
 METAL_SRC = NATIVE_DIR / "metal_training.metal"
 OBJC_SRC = NATIVE_DIR / "metal_training.m"
 VULKAN_COMP = NATIVE_DIR / "vulkan_training.comp"
 VULKAN_C = NATIVE_DIR / "vulkan_training.c"
 HIP_SRC = NATIVE_DIR / "hip_training.hip"
 
-POINT_OPS = {
-    "copy": 0,
-    "broadcast": 0,
-    "add": 1,
-    "add_bias": 1,
-    "mul": 2,
-    "scale": 3,
-    "relu": 4,
-    "relu_backward": 5,
-    "transpose": 6,
-    "sum": 7,
-    "sum_squares": 8,
-    "reduce_rows": 9,
-    "inverse_norm": 10,
-    "adam_m": 11,
-    "adam_v": 12,
-    "adam_update": 13,
-    "cross_entropy": 14,
-    "ce_backward": 15,
-    "clip_gradient": 16,
-    "sgd": 17,
-    "softmax": 18,
-    "softmax_backward": 19,
-    "layer_norm": 20,
-    "layer_norm_backward": 21,
-    "embedding": 22,
-    "embedding_backward": 23,
-    "causal_mask": 24,
-    "mha_causal_fwd": 25,
-    "mha_causal_bwd": 26,
-    "dropout": 27,
-    "mha_cross_fwd": 28,
-    "mha_cross_bwd_q": 29,
-    "mha_cross_bwd_kv": 30,
-}
 
-CONV_OPS = {
-    "conv2d": 0,
-    "conv2d_input_grad": 1,
-    "conv2d_weight_grad": 2,
-    "conv2d_bias_grad": 3,
-    "maxpool2d": 4,
-    "maxpool2d_grad": 5,
-    "avgpool2d": 6,
-    "avgpool2d_grad": 7,
-}
+class YGGpuDeviceInfo(ctypes.Structure):
+    _fields_ = [
+        ("backend", ctypes.c_uint32),
+        ("device_name", ctypes.c_char * 256),
+        ("max_buffer_bytes", ctypes.c_uint64),
+        ("max_storage_binding_bytes", ctypes.c_uint64),
+        ("max_storage_buffers_per_stage", ctypes.c_uint32),
+        ("max_shared_memory_bytes", ctypes.c_uint32),
+        ("max_workgroup_invocations", ctypes.c_uint32),
+        ("supports_fp16", ctypes.c_uint32),
+        ("supports_bf16", ctypes.c_uint32),
+    ]
 
 
 class YGViewDesc(ctypes.Structure):
@@ -156,7 +130,7 @@ def is_native_training_available() -> bool:
 
 def _build_vulkan_so() -> tuple[Path, Path]:
     h = hashlib.sha256()
-    for path in (VULKAN_C, VULKAN_COMP):
+    for path in (GPU_RUNTIME_H, GPU_RUNTIME_VULKAN_H, GPU_RUNTIME_VULKAN_C, VULKAN_C, VULKAN_COMP):
         h.update(path.read_bytes())
     digest = h.hexdigest()[:12]
     out_dir = default_cache_root() / f"vulkan-training-{digest}"
@@ -187,7 +161,9 @@ def _build_vulkan_so() -> tuple[Path, Path]:
             "-fPIC",
             "-Wall",
             "-Wno-unused-function",
+            f"-I{NATIVE_ROOT}",
             f"-I{NATIVE_DIR}",
+            str(GPU_RUNTIME_VULKAN_C),
             str(VULKAN_C),
             "-o",
             str(tmp),
@@ -211,7 +187,9 @@ def is_hip_available() -> bool:
 
 
 def _build_hip_so() -> Path:
-    h = hashlib.sha256(HIP_SRC.read_bytes())
+    h = hashlib.sha256()
+    for path in (GPU_RUNTIME_H, GPU_RUNTIME_HIP_SRC, HIP_SRC):
+        h.update(path.read_bytes())
     digest = h.hexdigest()[:12]
     out_dir = default_cache_root() / f"hip-training-{digest}"
     so_path = out_dir / "libhip_training.so"
@@ -225,6 +203,8 @@ def _build_hip_so() -> Path:
             "-O3",
             "-shared",
             "-fPIC",
+            f"-I{NATIVE_ROOT}",
+            str(GPU_RUNTIME_HIP_SRC),
             str(HIP_SRC),
             "-o",
             str(tmp),
@@ -238,7 +218,7 @@ def _build_hip_so() -> Path:
 
 def _build_dylib() -> Path:
     h = hashlib.sha256()
-    for path in (OBJC_SRC, METAL_SRC):
+    for path in (GPU_RUNTIME_H, GPU_RUNTIME_METAL_M, OBJC_SRC, METAL_SRC):
         h.update(path.read_bytes())
     digest = h.hexdigest()[:12]
     out_dir = default_cache_root() / f"metal-training-{digest}"
@@ -253,12 +233,14 @@ def _build_dylib() -> Path:
             "-O3",
             "-fobjc-arc",
             "-shared",
+            f"-I{NATIVE_ROOT}",
             "-framework",
             "Metal",
             "-framework",
             "MetalPerformanceShaders",
             "-framework",
             "Foundation",
+            str(GPU_RUNTIME_METAL_M),
             str(OBJC_SRC),
             "-o",
             str(tmp),
@@ -397,11 +379,23 @@ class NativeTrainingExecutor:
             self._lib.yg_train_upload_arena.restype = ctypes.c_int
             self._lib.yg_train_download_arena.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
             self._lib.yg_train_download_arena.restype = ctypes.c_int
+        self._has_device_info = hasattr(self._lib, "yg_train_device_info")
+        if self._has_device_info:
+            self._lib.yg_train_device_info.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(YGGpuDeviceInfo),
+            ]
+            self._lib.yg_train_device_info.restype = ctypes.c_int
 
         self._ctx = self._lib.yg_train_ctx_create(init_arg)
         if not self._ctx:
             raise RuntimeError(f"Failed to initialize {backend} training context")
         self.device_name = self._lib.yg_train_device_name(self._ctx).decode("utf-8")
+        self.device_info: YGGpuDeviceInfo | None = None
+        if self._has_device_info:
+            info = YGGpuDeviceInfo()
+            if self._lib.yg_train_device_info(self._ctx, ctypes.byref(info)) == 0:
+                self.device_info = info
 
     def _upload_arena(self, offset: int, count: int) -> None:
         if self._has_sync and count > 0:

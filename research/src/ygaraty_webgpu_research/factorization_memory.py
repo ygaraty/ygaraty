@@ -45,7 +45,7 @@ from ygaraty.models.factorization_sharded import (
 )
 from ygaraty_webgpu_research.host import component as _host_component
 
-task_bytes = _host_component("runtime.budget").task_bytes
+task_bytes = _host_component("runtime.experimental.budget").task_bytes
 from ygaraty.runtime.factorization_kernels import execute
 
 ASSETS = (

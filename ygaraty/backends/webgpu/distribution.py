@@ -1,7 +1,11 @@
 """Lower shape-only inference Tape operations to browser stage tasks.
 
-Version 3 adds schema-checked arguments and explicit resource effects.
-Rows bind to the current prefill chunk or decode batch at runtime.
+NOTE: The canonical WebGPU compilation path is now StageIR v2 via
+``compile_webgpu_stage_ir()`` (which lowers ``ShapeTape`` through
+``ygaraty.compiler.stage_ir.lower_tape_to_stage_ir`` and links WGSL shaders via
+``link_stage_image(..., target="webgpu")``). The legacy v3 browser task
+manifest compiler (``compile_distribution``) is kept for backwards compatibility
+with existing browser workers until they migrate to ``webgpu-ir-v2``.
 """
 
 from collections.abc import Mapping
@@ -18,6 +22,38 @@ from .operations import (
     legacy_stage,
     operation_contract,
 )
+
+
+def compile_webgpu_stage_ir(
+    tape: Tape,
+    manifest: Mapping[str, Any],
+    *,
+    first: int = 0,
+    last: int | None = None,
+    context: int | None = None,
+    spec_constants: Mapping[str, int] | None = None,
+    **layer_opts: Any,
+) -> dict[str, Any]:
+    """Compile a ShapeTape into a linked WebGPU StageIR v2 image with bundled WGSL."""
+    from ygaraty.compiler.stage_ir.kernel_registry import link_stage_image
+    from ygaraty.compiler.stage_ir.tape_inference import lower_tape_to_stage_ir
+
+    if last is None:
+        cfg = manifest.get("config") or {}
+        last = int(cfg.get("layers", cfg.get("num_layers", 1)))
+    ir = lower_tape_to_stage_ir(
+        tape,
+        manifest,
+        first=first,
+        last=last,
+        context=context,
+        **layer_opts,
+    )
+    return link_stage_image(
+        ir,
+        target="webgpu",
+        spec_constants=spec_constants,
+    )
 
 # Manifests and task attributes are JSON objects at the compiler boundary.
 JsonObject = dict[str, Any]

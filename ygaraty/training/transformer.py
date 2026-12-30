@@ -7,7 +7,7 @@ import numpy as np
 
 from ygaraty.compiler.optimizer import adam_options, with_optimizer
 from ygaraty.compiler.plan import split
-from ygaraty.compiler.sequence import resolve_views
+from ygaraty.compiler.graph.sequence import resolve_views
 from ygaraty.compiler.shapes import regions
 from ygaraty.models.synthetic import initial_block
 from ygaraty.models.transformer import build_transformer

@@ -4,9 +4,9 @@ from pathlib import Path
 
 from . import attention_layer, delta_layer
 from .qwen_model import endpoints, WIDTH, VOCAB
-from ygaraty.compiler.gated_mlp import render_gate_up
-from ygaraty.compiler.vocab_head import render_vocab_head
-from ygaraty.compiler.delta_projections import render_delta_projections
+from ygaraty.compiler.legacy_packed.gated_mlp import render_gate_up
+from ygaraty.compiler.legacy_packed.vocab_head import render_vocab_head
+from ygaraty.compiler.legacy_packed.delta_projections import render_delta_projections
 
 
 def prepare(path):

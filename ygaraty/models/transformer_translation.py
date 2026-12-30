@@ -16,7 +16,7 @@ import math
 
 import numpy as np
 
-from ygaraty.compiler.layouts import DECODER_PARAMS, ENCODER_PARAMS
+from ygaraty.compiler.graph.layouts import DECODER_PARAMS, ENCODER_PARAMS
 from ygaraty.compiler.parameters import Parameters
 from ygaraty.compiler.shapes import ShapeTape
 from ygaraty.compiler.tape import Tape

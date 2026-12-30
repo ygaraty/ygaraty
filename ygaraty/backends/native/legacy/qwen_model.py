@@ -7,7 +7,7 @@ import threading
 
 import numpy as np
 
-from ygaraty.compiler.vocab_head import render_vocab_head
+from ygaraty.compiler.legacy_packed.vocab_head import render_vocab_head
 from .attention_layer import AttentionLayer
 from .delta_layer import DeltaNetLayer
 from .layer_weights import load_weight

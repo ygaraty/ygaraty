@@ -1,63 +1,16 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+#include "../gpu_runtime.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
-typedef struct {
-    uint32_t rows;
-    uint32_t cols;
-    uint32_t offset;
-    uint32_t stride;
-} YGViewDesc;
-
-typedef struct {
-    uint32_t m;
-    uint32_t n;
-    uint32_t k;
-    uint32_t op;
-    YGViewDesc a;
-    YGViewDesc b;
-    YGViewDesc c;
-    YGViewDesc dest;
-    float p0;
-    float p1;
-    float p2;
-    float p3;
-    float p4;
-    float p5;
-    uint32_t count;
-    uint32_t ignore_index;
-    uint32_t targets_offset;
-    uint32_t aux_index;
-} YGPointDims;
-
-typedef struct {
-    uint32_t n;
-    uint32_t ci;
-    uint32_t h;
-    uint32_t w;
-    uint32_t co;
-    uint32_t k;
-    uint32_t op;
-    uint32_t total;
-    uint32_t a_offset;
-    uint32_t b_offset;
-    uint32_t bias_offset;
-    uint32_t out_offset;
-} YGConvDims;
-
-// kind: 0 = point_f32, 1 = matmul_simd_f32, 2 = matmul_simd_f16_accum_f32, 3 = conv_f32
-typedef struct {
-    uint32_t kind;
-    union {
-        YGPointDims point;
-        YGConvDims conv;
-    } u;
-} YGTrainOp;
-
 @interface YGTrainContext : NSObject
+@property (nonatomic, assign) YGGpuDevice *gpu;
+@property (nonatomic, assign) YGGpuBuffer *arenaBuf;
+@property (nonatomic, assign) YGGpuBuffer *targetsBuf;
+@property (nonatomic, assign) YGGpuBuffer *faultBuf;
 @property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoPoint;
@@ -95,8 +48,10 @@ static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> li
 
 void *yg_train_ctx_create(const char *metal_path) {
     @autoreleasepool {
-        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        if (!dev) return NULL;
+        YGGpuDevice *gpu = yg_gpu_open();
+        if (!gpu) return NULL;
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)yg_gpu_native_device(gpu);
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)yg_gpu_native_queue(gpu);
         NSError *err = nil;
         NSString *src = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:metal_path]
                                                   encoding:NSUTF8StringEncoding
@@ -104,6 +59,7 @@ void *yg_train_ctx_create(const char *metal_path) {
         if (!src) {
             fprintf(stderr, "metal_training: failed to read %s: %s\n",
                     metal_path, [[err localizedDescription] UTF8String]);
+            yg_gpu_close(gpu);
             return NULL;
         }
         MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
@@ -111,20 +67,26 @@ void *yg_train_ctx_create(const char *metal_path) {
         if (!lib) {
             fprintf(stderr, "metal_training: compile error: %s\n",
                     [[err localizedDescription] UTF8String]);
+            yg_gpu_close(gpu);
             return NULL;
         }
         YGTrainContext *ctx = [[YGTrainContext alloc] init];
+        ctx.gpu = gpu;
         ctx.device = dev;
-        ctx.queue = [dev newCommandQueue];
+        ctx.queue = queue;
         ctx.psoPoint = make_pso(dev, lib, @"point_f32");
         ctx.psoRowFast = make_pso(dev, lib, @"row_fast_f32");
         ctx.psoMatmulF32 = make_pso(dev, lib, @"matmul_simd_f32");
         ctx.psoMatmulF16 = make_pso(dev, lib, @"matmul_simd_f16_accum_f32");
         ctx.psoConv = make_pso(dev, lib, @"conv_f32");
         ctx.psoCastF16 = make_pso(dev, lib, @"cast_f32_to_f16");
-        ctx.fault = [dev newBufferWithLength:sizeof(uint32_t)
-                                     options:MTLResourceStorageModeShared];
+        ctx.faultBuf = yg_gpu_alloc(gpu, sizeof(uint32_t), YG_BUF_STORAGE | YG_BUF_HOST_VISIBLE);
+        if (ctx.faultBuf) {
+            ctx.fault = (__bridge id<MTLBuffer>)yg_gpu_native_buffer(ctx.faultBuf);
+        }
         if (!ctx.psoPoint || !ctx.psoRowFast || !ctx.psoMatmulF32 || !ctx.psoMatmulF16 || !ctx.psoConv || !ctx.psoCastF16 || !ctx.fault) {
+            if (ctx.faultBuf) yg_gpu_free(gpu, ctx.faultBuf);
+            yg_gpu_close(gpu);
             return NULL;
         }
         return (__bridge_retained void *)ctx;
@@ -135,7 +97,13 @@ void yg_train_ctx_destroy(void *raw_ctx) {
     if (!raw_ctx) return;
     @autoreleasepool {
         YGTrainContext *ctx = (__bridge_transfer YGTrainContext *)raw_ctx;
-        (void)ctx;
+        if (ctx.gpu) {
+            if (ctx.arenaBuf) yg_gpu_free(ctx.gpu, ctx.arenaBuf);
+            if (ctx.targetsBuf) yg_gpu_free(ctx.gpu, ctx.targetsBuf);
+            if (ctx.faultBuf) yg_gpu_free(ctx.gpu, ctx.faultBuf);
+            yg_gpu_close(ctx.gpu);
+            ctx.gpu = NULL;
+        }
     }
 }
 
@@ -144,18 +112,43 @@ const char *yg_train_device_name(void *raw_ctx) {
     return [[ctx.device name] UTF8String];
 }
 
+YGGpuDevice *yg_train_gpu_device(void *raw_ctx) {
+    YGTrainContext *ctx = (__bridge YGTrainContext *)raw_ctx;
+    return ctx ? ctx.gpu : NULL;
+}
+
+int yg_train_device_info(void *raw_ctx, YGGpuDeviceInfo *out) {
+    YGTrainContext *ctx = (__bridge YGTrainContext *)raw_ctx;
+    if (!ctx || !ctx.gpu || !out) return -1;
+    yg_gpu_info(ctx.gpu, out);
+    return 0;
+}
+
+int yg_train_upload_arena(void *raw_ctx, size_t offset, size_t count) {
+    YGTrainContext *ctx = (__bridge YGTrainContext *)raw_ctx;
+    if (!ctx || !ctx.gpu || !ctx.arenaBuf || count == 0) return 0;
+    return yg_gpu_upload(ctx.gpu, ctx.arenaBuf, offset * sizeof(float), NULL, count * sizeof(float));
+}
+
+int yg_train_download_arena(void *raw_ctx, size_t offset, size_t count) {
+    YGTrainContext *ctx = (__bridge YGTrainContext *)raw_ctx;
+    if (!ctx || !ctx.gpu || !ctx.arenaBuf || count == 0) return 0;
+    return yg_gpu_download(ctx.gpu, ctx.arenaBuf, offset * sizeof(float), NULL, count * sizeof(float));
+}
+
 float *yg_train_ensure_arena(void *raw_ctx, size_t num_floats) {
     @autoreleasepool {
         YGTrainContext *ctx = (__bridge YGTrainContext *)raw_ctx;
         size_t bytes = num_floats * sizeof(float);
         if (bytes < 4096) bytes = 4096;
-        if (!ctx.arena || ctx.arenaCapacity < bytes) {
-            ctx.arena = [ctx.device newBufferWithLength:bytes
-                                                options:MTLResourceStorageModeShared];
-            if (!ctx.arena) return NULL;
-            ctx.arenaCapacity = bytes;
+        if (!ctx.arenaBuf || ctx.arenaCapacity < bytes) {
+            if (ctx.arenaBuf) yg_gpu_free(ctx.gpu, ctx.arenaBuf);
+            ctx.arenaBuf = yg_gpu_alloc(ctx.gpu, bytes, YG_BUF_STORAGE | YG_BUF_HOST_VISIBLE);
+            if (!ctx.arenaBuf) return NULL;
+            ctx.arena = (__bridge id<MTLBuffer>)yg_gpu_native_buffer(ctx.arenaBuf);
+            ctx.arenaCapacity = yg_gpu_size(ctx.arenaBuf);
         }
-        return (float *)[ctx.arena contents];
+        return (float *)yg_gpu_host_ptr(ctx.arenaBuf);
     }
 }
 
@@ -164,13 +157,14 @@ uint32_t *yg_train_ensure_targets(void *raw_ctx, size_t num_u32) {
         YGTrainContext *ctx = (__bridge YGTrainContext *)raw_ctx;
         size_t bytes = num_u32 * sizeof(uint32_t);
         if (bytes < 256) bytes = 256;
-        if (!ctx.targets || ctx.targetsCapacity < bytes) {
-            ctx.targets = [ctx.device newBufferWithLength:bytes
-                                                  options:MTLResourceStorageModeShared];
-            if (!ctx.targets) return NULL;
-            ctx.targetsCapacity = bytes;
+        if (!ctx.targetsBuf || ctx.targetsCapacity < bytes) {
+            if (ctx.targetsBuf) yg_gpu_free(ctx.gpu, ctx.targetsBuf);
+            ctx.targetsBuf = yg_gpu_alloc(ctx.gpu, bytes, YG_BUF_STORAGE | YG_BUF_HOST_VISIBLE);
+            if (!ctx.targetsBuf) return NULL;
+            ctx.targets = (__bridge id<MTLBuffer>)yg_gpu_native_buffer(ctx.targetsBuf);
+            ctx.targetsCapacity = yg_gpu_size(ctx.targetsBuf);
         }
-        return (uint32_t *)[ctx.targets contents];
+        return (uint32_t *)yg_gpu_host_ptr(ctx.targetsBuf);
     }
 }
 
@@ -199,27 +193,7 @@ int yg_train_execute_ops(void *raw_ctx, const YGTrainOp *ops, uint32_t num_ops) 
             if (op->kind == 0) {
                 uint32_t total = op->u.point.m * op->u.point.n;
                 if (total == 0) continue;
-                uint32_t op_code = op->u.point.op;
-                uint32_t fast_groups = 0;
-                if (op_code == 8u || op_code == 14u) {
-                    fast_groups = 1u;
-                } else if (op_code == 15u || op_code == 20u || (op_code == 21u && op->u.point.aux_index == 0u)) {
-                    fast_groups = op->u.point.m;
-                } else if (op_code == 21u && op->u.point.aux_index == 1u) {
-                    fast_groups = (op->u.point.n + 255u) / 256u;
-                } else if ((op_code == 25u || op_code == 26u) && op->u.point.count > 0u && op->u.point.count <= 2048u && op->u.point.aux_index > 0u && op->u.point.aux_index <= 64u) {
-                    uint32_t T = op->u.point.count;
-                    uint32_t Dh = op->u.point.aux_index;
-                    uint32_t D = (op_code == 25u) ? op->u.point.n : op->u.point.b.cols;
-                    fast_groups = (op->u.point.m / T) * (D / Dh);
-                } else if ((op_code == 28u || op_code == 29u || op_code == 30u) && op->u.point.count > 0u && op->u.point.count <= 2048u && op->u.point.ignore_index > 0u && op->u.point.aux_index > 0u && op->u.point.aux_index <= 64u) {
-                    uint32_t Tq = op->u.point.count;
-                    uint32_t Tkv = op->u.point.ignore_index;
-                    uint32_t Dh = op->u.point.aux_index;
-                    uint32_t D = (op_code == 30u) ? op->u.point.a.cols : op->u.point.n;
-                    uint32_t B = (op_code == 30u) ? (op->u.point.m / Tkv) : (op->u.point.m / Tq);
-                    fast_groups = B * (D / Dh);
-                }
+                uint32_t fast_groups = yg_train_fast_groups(&op->u.point);
                 ENSURE_ENC();
                 if (fast_groups > 0u) {
                     [enc setComputePipelineState:ctx.psoRowFast];

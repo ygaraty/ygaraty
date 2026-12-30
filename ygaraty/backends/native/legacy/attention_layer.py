@@ -4,7 +4,7 @@ import json
 import threading
 from pathlib import Path
 
-from ygaraty.compiler.gated_mlp import render_gate_up
+from ygaraty.compiler.legacy_packed.gated_mlp import render_gate_up
 
 from .layer_weights import load_weight
 

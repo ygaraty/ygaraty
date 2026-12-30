@@ -2,7 +2,7 @@
 #if __has_include(<vulkan/vulkan.h>)
 #include <vulkan/vulkan.h>
 #else
-#include "vulkan_min.h"
+#include "../vk_min.h"
 #endif
 #include <algorithm>
 #include <array>
@@ -11,6 +11,7 @@
 #include <cstring>
 #include <vector>
 extern "C" {
+#include "../gpu_runtime_vulkan.h"
 #include "../stage_commands.h"
 }
 namespace {
@@ -36,9 +37,10 @@ struct Binding { VkDescriptorSet set; uint32_t pipeline; };
 }
 
 struct Stage {
+    YGGpuDevice *gpu{};
+    YGGpuDeviceInfo info{};
     VkInstance instance{};
     VkPhysicalDevice physical{};
-    VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceMemoryProperties memory{};
     VkDevice device{};
     VkQueue queue{};
@@ -53,59 +55,32 @@ struct Stage {
 };
 
 extern "C" Stage *yg_open(void) {
+    YGGpuDevice *gpu = yg_gpu_open();
+    require(gpu != nullptr, "no hardware compute queue");
     auto *s = new Stage;
-    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    app.pApplicationName = "Ygaraty"; app.apiVersion = VK_API_VERSION_1_1;
-    VkInstanceCreateInfo inst{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
-    inst.pApplicationInfo = &app;
-    check(vkCreateInstance(&inst, nullptr, &s->instance), "create instance");
-    uint32_t count = 0;
-    check(vkEnumeratePhysicalDevices(s->instance, &count, nullptr), "enumerate devices");
-    std::vector<VkPhysicalDevice> devices(count);
-    check(vkEnumeratePhysicalDevices(s->instance, &count, devices.data()), "enumerate devices");
-    uint32_t family = 0;
-    for (auto gpu : devices) {
-        VkPhysicalDeviceProperties p;
-        vkGetPhysicalDeviceProperties(gpu, &p);
-        if (p.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
-            p.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) continue;
-        vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, nullptr);
-        std::vector<VkQueueFamilyProperties> queues(count);
-        vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, queues.data());
-        for (uint32_t i = 0; i < count; i++) {
-            if (queues[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
-                s->physical = gpu; s->props = p; family = i; break;
-            }
-        }
-        if (s->physical) break;
-    }
-    require(s->physical, "no hardware compute queue");
-    float priority = 1;
-    VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-    queue.queueFamilyIndex = family; queue.queueCount = 1; queue.pQueuePriorities = &priority;
-    VkPhysicalDeviceFeatures features{};
-    features.robustBufferAccess = VK_TRUE;
-    VkDeviceCreateInfo device{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-    device.pQueueCreateInfos = &queue; device.queueCreateInfoCount = 1; device.pEnabledFeatures = &features;
-    check(vkCreateDevice(s->physical, &device, nullptr, &s->device), "create device");
-    vkGetPhysicalDeviceMemoryProperties(s->physical, &s->memory);
-    vkGetDeviceQueue(s->device, family, 0, &s->queue);
-    VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-    pool.queueFamilyIndex = family; pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    check(vkCreateCommandPool(s->device, &pool, nullptr, &s->pool), "create command pool");
-    VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    alloc.commandPool = s->pool; alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; alloc.commandBufferCount = 1;
-    check(vkAllocateCommandBuffers(s->device, &alloc, &s->command), "allocate command buffer");
-    VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    check(vkCreateFence(s->device, &fence, nullptr, &s->fence), "create fence");
+    s->gpu = gpu;
+    yg_gpu_info(gpu, &s->info);
+    YGVulkanHandles vh{};
+    yg_gpu_vk_handles(gpu, &vh);
+    s->instance = vh.instance;
+    s->physical = vh.physical;
+    s->device = vh.device;
+    s->queue = vh.queue;
+    s->pool = vh.cmd_pool;
+    s->command = vh.cmd;
+    s->fence = vh.fence;
+    s->memory = vh.mem_props;
     return s;
 }
 
-extern "C" void yg_name(Stage *s, char out[256]) { std::snprintf(out, 256, "%s", s->props.deviceName); }
+extern "C" void yg_name(Stage *s, char out[256]) { std::snprintf(out, 256, "%s", s->info.device_name); }
 extern "C" void yg_limits(Stage *s, uint64_t out[6]) {
-    const auto &l = s->props.limits;
-    out[0] = out[1] = l.maxStorageBufferRange; out[2] = l.maxPerStageDescriptorStorageBuffers;
-    out[3] = l.maxComputeSharedMemorySize; out[4] = l.maxComputeWorkGroupInvocations; out[5] = 0;
+    out[0] = s->info.max_buffer_bytes;
+    out[1] = s->info.max_storage_binding_bytes;
+    out[2] = s->info.max_storage_buffers_per_stage;
+    out[3] = s->info.max_shared_memory_bytes;
+    out[4] = s->info.max_workgroup_invocations;
+    out[5] = 0;
 }
 extern "C" uint32_t yg_buffer(Stage *s, uint32_t size, uint32_t usage) {
     Buffer b{}; b.size = size;
@@ -300,8 +275,6 @@ extern "C" void yg_close(Stage *s) {
         vkDestroyDescriptorSetLayout(s->device, p.set, nullptr);
     }
     for (uint32_t i = 1; i < s->buffers.size(); i++) if (s->buffers[i].buffer) yg_release_buffer(s, i);
-    vkDestroyFence(s->device, s->fence, nullptr);
-    vkDestroyCommandPool(s->device, s->pool, nullptr);
-    vkDestroyDevice(s->device, nullptr);
-    vkDestroyInstance(s->instance, nullptr); delete s;
+    yg_gpu_close(s->gpu);
+    delete s;
 }

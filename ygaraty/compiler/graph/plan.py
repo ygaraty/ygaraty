@@ -62,7 +62,7 @@ def split(
     """
     if tile_size < 1:
         raise ValueError("tile_size must be positive")
-    from ygaraty.compiler.sequence import Lowering, prune, resolve_views
+    from ygaraty.compiler.graph.sequence import Lowering, prune, resolve_views
 
     tasks = []
     output_cap = (
