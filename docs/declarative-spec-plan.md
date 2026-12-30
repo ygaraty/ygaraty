@@ -130,7 +130,7 @@
 | Phase | Focus | Primary Files | Status |
 | :--- | :--- | :--- | :--- |
 | **Phase 0** | File-based CLI + declarative `ShapeTape` compiler + bundled JSON recipes | `declarative.py`, `recipe_loader.py`, `recipes/*.json` | **Done** |
-| **Phase 1** | Typed Python DSL (`ygaraty.spec`) with 1-to-1 JSON/TOML round-trip | `ygaraty/spec.py`, `tests/core/test_spec_dsl.py` | Pending |
+| **Phase 1** | Typed Python DSL (`ygaraty.spec`) with 1-to-1 JSON/TOML round-trip | `ygaraty/spec.py`, `tests/core/test_spec_dsl.py` | **Done** |
 | **Phase 2** | Generic `ShapeTape` → native GPU `StepPlan` lowering | `declarative.py` / `native_lowering.py`, `native_cli.py` | Pending |
 | **Phase 3** | Named wires (`in`/`out`) for arbitrary DAGs (SwiGLU, Enc-Dec, skips) | `declarative.py`, `ygaraty/spec.py`, `recipes/transformer_translation.json` | Pending |
 | **Phase 4** | `StageBoundary` + generic `ShapeTape` block cost profiling & 1F1B slicing | `cost.py`, `partitioner.py`, `native_cli.py` | Pending |

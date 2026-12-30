@@ -38,18 +38,31 @@ class LoadedRecipe:
         ids_override: dict[str, Any] | None = None,
         targets_override: Any = None,
     ):
-        """Compile a declarative JSON/TOML recipe directly onto a ``ShapeTape``."""
+        """Compile a declarative JSON/TOML or Python ``ModelSpec`` recipe onto a ``ShapeTape``."""
         from ygaraty.compiler.graph.declarative import (
             CompiledDeclarativeTape,
             build_shape_tape_from_spec,
         )
+        from ygaraty.spec import ModelSpec
 
         if isinstance(self.python_obj, CompiledDeclarativeTape):
             return self.python_obj
+        if isinstance(self.python_obj, ModelSpec):
+            return self.python_obj.compile(
+                backward=backward,
+                ids_override=ids_override,
+                targets_override=targets_override,
+            )
         if callable(self.python_obj):
             built = self.python_obj()
             if isinstance(built, CompiledDeclarativeTape):
                 return built
+            if isinstance(built, ModelSpec):
+                return built.compile(
+                    backward=backward,
+                    ids_override=ids_override,
+                    targets_override=targets_override,
+                )
             if isinstance(built, dict):
                 return build_shape_tape_from_spec(
                     built,
@@ -97,14 +110,25 @@ class LoadedRecipe:
         return flat
 
     def to_transformer_tier_spec(self):
+        from ygaraty.spec import ModelSpec
         from ygaraty.training.lan_diloco_transformer import TransformerTierSpec
 
         if isinstance(self.python_obj, TransformerTierSpec):
             return self.python_obj
+        if isinstance(self.python_obj, ModelSpec):
+            return _dict_to_transformer_tier_spec(
+                self._normalized_spec_dict(self.python_obj.to_dict()),
+                fallback_name=self.name,
+            )
         if callable(self.python_obj):
             built = self.python_obj()
             if isinstance(built, TransformerTierSpec):
                 return built
+            if isinstance(built, ModelSpec):
+                return _dict_to_transformer_tier_spec(
+                    self._normalized_spec_dict(built.to_dict()),
+                    fallback_name=self.name,
+                )
             if isinstance(built, dict):
                 return _dict_to_transformer_tier_spec(
                     self._normalized_spec_dict(built), fallback_name=self.name
@@ -114,14 +138,25 @@ class LoadedRecipe:
         )
 
     def to_pipeline_spec(self):
+        from ygaraty.spec import ModelSpec
         from ygaraty.training.lan_1f1b_transformer import PipelineModelSpec
 
         if isinstance(self.python_obj, PipelineModelSpec):
             return self.python_obj
+        if isinstance(self.python_obj, ModelSpec):
+            return _dict_to_pipeline_spec(
+                self._normalized_spec_dict(self.python_obj.to_dict()),
+                fallback_name=self.name,
+            )
         if callable(self.python_obj):
             built = self.python_obj()
             if isinstance(built, PipelineModelSpec):
                 return built
+            if isinstance(built, ModelSpec):
+                return _dict_to_pipeline_spec(
+                    self._normalized_spec_dict(built.to_dict()),
+                    fallback_name=self.name,
+                )
             if isinstance(built, dict):
                 return _dict_to_pipeline_spec(
                     self._normalized_spec_dict(built), fallback_name=self.name
@@ -180,10 +215,16 @@ class LoadedRecipe:
 
     def serve_overrides(self) -> dict[str, Any]:
         """Extract `ygaraty train serve` hyperparameters from a recipe file."""
+        from ygaraty.spec import ModelSpec
+
         cfg = self.config
-        if callable(self.python_obj):
+        if isinstance(self.python_obj, ModelSpec):
+            cfg = self.python_obj.to_dict()
+        elif callable(self.python_obj):
             built = self.python_obj()
-            if isinstance(built, dict):
+            if isinstance(built, ModelSpec):
+                cfg = built.to_dict()
+            elif isinstance(built, dict):
                 cfg = built
         cfg = self._normalized_spec_dict(cfg)
         out: dict[str, Any] = {}
@@ -316,6 +357,8 @@ def load_recipe_file(ref: str | Path) -> LoadedRecipe:
         else:
             obj = None
             for default_name in (
+                "build_model",
+                "MODEL",
                 "build_recipe",
                 "build_spec",
                 "build_tape",
@@ -328,14 +371,21 @@ def load_recipe_file(ref: str | Path) -> LoadedRecipe:
             if obj is None:
                 raise AttributeError(
                     f"Python recipe {path} must define one of "
-                    "build_recipe, build_spec, build_tape, RECIPE, or SPEC "
+                    "build_model, MODEL, build_recipe, build_spec, build_tape, RECIPE, or SPEC "
                     "(or specify path/to/file.py:symbol)"
                 )
 
-        cfg = obj if isinstance(obj, dict) else {}
+        from ygaraty.spec import ModelSpec
+
+        if isinstance(obj, ModelSpec):
+            cfg = obj.to_dict()
+        elif isinstance(obj, dict):
+            cfg = obj
+        else:
+            cfg = {}
         return LoadedRecipe(
             source=path.resolve(),
-            kind=str(cfg.get("kind", "python")),
+            kind=str(cfg.get("kind", "declarative" if isinstance(cfg.get("layers"), list) else "python")),
             name=str(cfg.get("name", path.stem)),
             config=cfg,
             python_obj=obj,

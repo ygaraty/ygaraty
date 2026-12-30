@@ -6,6 +6,7 @@ _EXPORTS = {
     "Tape": "ygaraty.compiler",
     "ShapeTape": "ygaraty.compiler",
     "Parameters": "ygaraty.compiler",
+    "ModelSpec": "ygaraty.spec",
     "Trainer": "ygaraty.training",
     "Coordinator": "ygaraty.training",
     "DiLoCoConfig": "ygaraty.training",
