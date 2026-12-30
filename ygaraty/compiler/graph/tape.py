@@ -49,7 +49,7 @@ class Tape:
         Returns an immutable inference plan. Compilation validates graph
         metadata only; call the plan's run(inputs=...) to evaluate it.
         """
-        from ..inference.forward import ForwardPlan
+        from ygaraty.inference.forward import ForwardPlan
 
         return ForwardPlan.from_tape(self, outputs=outputs)
 
