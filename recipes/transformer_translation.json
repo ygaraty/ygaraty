@@ -1,12 +1,77 @@
 {
-  "kind": "transformer",
   "name": "tiny-translation-transformer",
-  "vocab": 16,
-  "embedding": 8,
-  "hidden": 16,
-  "layers": 1,
-  "heads": 2,
-  "max_length": 8,
-  "dropout": 0.0,
-  "learning_rate": 0.0005
+  "inputs": {
+    "src_tokens": { "dtype": "int32", "shape": [2, 8] },
+    "tgt_tokens": { "dtype": "int32", "shape": [2, 8] },
+    "targets": { "dtype": "int32", "shape": [2, 8] }
+  },
+  "layers": [
+    { "op": "embedding", "input": "src_tokens", "vocab": 16, "dim": 8, "name": "src_emb" },
+    {
+      "repeat": 1,
+      "prefix": "e",
+      "layers": [
+        {
+          "op": "residual",
+          "layers": [
+            { "op": "layer_norm", "eps": 1e-5, "name": "ln1" },
+            { "op": "mha_causal", "heads": 2, "name": "self_attn" }
+          ]
+        },
+        {
+          "op": "residual",
+          "layers": [
+            { "op": "layer_norm", "eps": 1e-5, "name": "ln2" },
+            { "op": "linear", "out": 16, "bias": false, "name": "ffn_up" },
+            { "op": "relu" },
+            { "op": "linear", "out": 8, "bias": false, "name": "ffn_down" }
+          ]
+        }
+      ]
+    },
+    { "op": "layer_norm", "eps": 1e-5, "name": "enc_ln_f", "as": "enc_out" },
+    { "op": "embedding", "input": "tgt_tokens", "vocab": 16, "dim": 8, "name": "tgt_emb" },
+    {
+      "repeat": 1,
+      "prefix": "d",
+      "layers": [
+        {
+          "op": "residual",
+          "layers": [
+            { "op": "layer_norm", "eps": 1e-5, "name": "ln1" },
+            { "op": "mha_causal", "heads": 2, "name": "self_attn" }
+          ]
+        },
+        {
+          "op": "residual",
+          "layers": [
+            { "op": "layer_norm", "eps": 1e-5, "name": "ln2" },
+            { "op": "mha_cross", "kv": "enc_out", "heads": 2, "name": "cross_attn" }
+          ]
+        },
+        {
+          "op": "residual",
+          "layers": [
+            { "op": "layer_norm", "eps": 1e-5, "name": "ln3" },
+            { "op": "linear", "out": 16, "bias": false, "name": "ffn_up" },
+            { "op": "relu" },
+            { "op": "linear", "out": 8, "bias": false, "name": "ffn_down" }
+          ]
+        }
+      ]
+    },
+    { "op": "layer_norm", "eps": 1e-5, "name": "dec_ln_f" },
+    { "op": "linear", "out": 16, "bias": false, "name": "lm_head" }
+  ],
+  "loss": {
+    "op": "cross_entropy",
+    "targets": "targets",
+    "label_smoothing": 0.0
+  },
+  "optimizer": {
+    "kind": "adam",
+    "lr": 0.0005,
+    "weight_decay": 0.0,
+    "clip_norm": 0.0
+  }
 }

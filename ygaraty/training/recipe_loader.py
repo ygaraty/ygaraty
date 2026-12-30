@@ -191,13 +191,36 @@ class LoadedRecipe:
 
         from ygaraty.training.recipe_registry import get_recipe
 
-        cfg = dict(self.config)
+        cfg = self._normalized_spec_dict(dict(self.config))
         lr = float(
             learning_rate
             if learning_rate is not None
             else cfg.get("learning_rate", cfg.get("lr", 0.0005))
         )
         kind = self.kind.lower()
+        if kind == "declarative":
+            if cfg.get("channels"):
+                return get_recipe("convnet")(
+                    channels=tuple(cfg["channels"]),
+                    learning_rate=lr,
+                    optimizer=str(cfg.get("optimizer", "adam")),
+                )
+            if cfg.get("vocab"):
+                model_cfg = {
+                    "vocab": int(cfg["vocab"]),
+                    "embedding": int(cfg.get("hidden") or 8),
+                    "hidden": int(cfg.get("ffn") or (cfg.get("hidden") or 8) * 2),
+                    "layers": int(cfg.get("layers") or 1),
+                    "heads": int(cfg.get("heads") or 2),
+                    "max_length": int(cfg.get("seq_len") or 8),
+                    "dropout": float(cfg.get("dropout") or 0.0),
+                }
+                return get_recipe("transformer")(
+                    config=model_cfg,
+                    learning_rate=lr,
+                    tile_size=tile_size,
+                    portable=portable,
+                )
         if kind in ("transformer", "translation", "seq2seq"):
             model_cfg = dict(cfg.get("model", cfg))
             for meta_key in ("kind", "name", "learning_rate", "lr", "optimizer"):

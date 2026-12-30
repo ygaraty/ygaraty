@@ -68,6 +68,30 @@ class LayerSpec:
         raise NotImplementedError
 
 
+def _attach_wires(
+    d: dict[str, Any],
+    wire_in: str | tuple[str, ...] | None,
+    wire_out: str | None,
+) -> dict[str, Any]:
+    if wire_in is not None:
+        d["in"] = list(wire_in) if isinstance(wire_in, tuple) else wire_in
+    if wire_out is not None:
+        d["as"] = wire_out
+    return d
+
+
+def _extract_wire_in(data: Mapping[str, Any]) -> str | None:
+    raw = data.get("in", data.get("inputs"))
+    return str(raw) if isinstance(raw, str) else None
+
+
+def _extract_wire_out(data: Mapping[str, Any], *, is_linear: bool = False) -> str | None:
+    alias = data.get("as")
+    if alias is None and not is_linear and isinstance(data.get("out"), str):
+        alias = data["out"]
+    return str(alias) if alias is not None else None
+
+
 @dataclass(frozen=True)
 class Embedding(LayerSpec):
     vocab: int
@@ -75,6 +99,7 @@ class Embedding(LayerSpec):
     input: str = "tokens"
     name: str | None = None
     padding_idx: int | None = None
+    wire_out: str | None = None
 
     def __post_init__(self) -> None:
         if int(self.vocab) < 1 or int(self.dim) < 1:
@@ -91,7 +116,7 @@ class Embedding(LayerSpec):
             d["name"] = self.name
         if self.padding_idx is not None:
             d["padding_idx"] = int(self.padding_idx)
-        return d
+        return _attach_wires(d, None, self.wire_out)
 
 
 @dataclass(frozen=True)
@@ -99,6 +124,8 @@ class Linear(LayerSpec):
     out: int
     bias: bool = True
     name: str | None = None
+    wire_in: str | None = None
+    wire_out: str | None = None
 
     def __post_init__(self) -> None:
         if int(self.out) < 1:
@@ -108,19 +135,21 @@ class Linear(LayerSpec):
         d: dict[str, Any] = {"op": "linear", "out": int(self.out), "bias": bool(self.bias)}
         if self.name is not None:
             d["name"] = self.name
-        return d
+        return _attach_wires(d, self.wire_in, self.wire_out)
 
 
 @dataclass(frozen=True)
 class LayerNorm(LayerSpec):
     eps: float = 1e-5
     name: str | None = None
+    wire_in: str | None = None
+    wire_out: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"op": "layer_norm", "eps": float(self.eps)}
         if self.name is not None:
             d["name"] = self.name
-        return d
+        return _attach_wires(d, self.wire_in, self.wire_out)
 
 
 @dataclass(frozen=True)
@@ -129,6 +158,8 @@ class CausalMHA(LayerSpec):
     dropout: float = 0.0
     seq_len: int | None = None
     name: str | None = None
+    wire_in: str | None = None
+    wire_out: str | None = None
 
     def __post_init__(self) -> None:
         if int(self.heads) < 1:
@@ -144,7 +175,94 @@ class CausalMHA(LayerSpec):
             d["seq_len"] = int(self.seq_len)
         if self.name is not None:
             d["name"] = self.name
-        return d
+        return _attach_wires(d, self.wire_in, self.wire_out)
+
+
+@dataclass(frozen=True)
+class CrossMHA(LayerSpec):
+    heads: int
+    kv: str | None = None
+    inputs: tuple[str, str] | None = None
+    dropout: float = 0.0
+    seq_len: int | None = None
+    src_seq_len: int | None = None
+    name: str | None = None
+    wire_out: str | None = None
+
+    def __post_init__(self) -> None:
+        if int(self.heads) < 1:
+            raise ValueError("CrossMHA heads must be a positive integer")
+        if self.inputs is not None:
+            pair = tuple(str(x) for x in self.inputs)
+            if len(pair) != 2:
+                raise ValueError("CrossMHA inputs must be a 2-tuple (q_wire, kv_wire)")
+            object.__setattr__(self, "inputs", pair)
+        if self.inputs is None and self.kv is None:
+            raise ValueError("CrossMHA requires either kv='enc_out' or inputs=('dec_h', 'enc_out')")
+        if not 0.0 <= float(self.dropout) < 1.0:
+            raise ValueError(f"CrossMHA dropout must be in [0, 1), got {self.dropout}")
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {"op": "mha_cross", "heads": int(self.heads)}
+        if self.kv is not None:
+            d["kv"] = self.kv
+        if self.dropout:
+            d["dropout"] = float(self.dropout)
+        if self.seq_len is not None:
+            d["seq_len"] = int(self.seq_len)
+        if self.src_seq_len is not None:
+            d["src_seq_len"] = int(self.src_seq_len)
+        if self.name is not None:
+            d["name"] = self.name
+        return _attach_wires(d, self.inputs, self.wire_out)
+
+
+@dataclass(frozen=True)
+class Add(LayerSpec):
+    inputs: tuple[str, ...]
+    wire_out: str | None = None
+
+    def __init__(self, inputs: Sequence[str], *, wire_out: str | None = None) -> None:
+        items = tuple(str(x) for x in inputs)
+        if len(items) < 2:
+            raise ValueError("Add requires at least 2 input wire names")
+        object.__setattr__(self, "inputs", items)
+        object.__setattr__(self, "wire_out", wire_out)
+
+    def to_dict(self) -> dict[str, Any]:
+        return _attach_wires({"op": "add"}, self.inputs, self.wire_out)
+
+
+@dataclass(frozen=True)
+class Mul(LayerSpec):
+    inputs: tuple[str, ...]
+    wire_out: str | None = None
+
+    def __init__(self, inputs: Sequence[str], *, wire_out: str | None = None) -> None:
+        items = tuple(str(x) for x in inputs)
+        if len(items) < 2:
+            raise ValueError("Mul requires at least 2 input wire names")
+        object.__setattr__(self, "inputs", items)
+        object.__setattr__(self, "wire_out", wire_out)
+
+    def to_dict(self) -> dict[str, Any]:
+        return _attach_wires({"op": "mul"}, self.inputs, self.wire_out)
+
+
+@dataclass(frozen=True)
+class ConcatColumns(LayerSpec):
+    inputs: tuple[str, ...]
+    wire_out: str | None = None
+
+    def __init__(self, inputs: Sequence[str], *, wire_out: str | None = None) -> None:
+        items = tuple(str(x) for x in inputs)
+        if len(items) < 2:
+            raise ValueError("ConcatColumns requires at least 2 input wire names")
+        object.__setattr__(self, "inputs", items)
+        object.__setattr__(self, "wire_out", wire_out)
+
+    def to_dict(self) -> dict[str, Any]:
+        return _attach_wires({"op": "concat_columns"}, self.inputs, self.wire_out)
 
 
 @dataclass(frozen=True)
@@ -154,6 +272,8 @@ class Conv2d(LayerSpec):
     height: int | None = None
     width: int | None = None
     name: str | None = None
+    wire_in: str | None = None
+    wire_out: str | None = None
 
     def __post_init__(self) -> None:
         if int(self.out_channels) < 1:
@@ -169,7 +289,7 @@ class Conv2d(LayerSpec):
             d["width"] = int(self.width)
         if self.name is not None:
             d["name"] = self.name
-        return d
+        return _attach_wires(d, self.wire_in, self.wire_out)
 
 
 @dataclass(frozen=True)
@@ -178,6 +298,8 @@ class MaxPool2d(LayerSpec):
     height: int | None = None
     width: int | None = None
     name: str | None = None
+    wire_in: str | None = None
+    wire_out: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"op": "maxpool2d"}
@@ -189,7 +311,7 @@ class MaxPool2d(LayerSpec):
             d["width"] = int(self.width)
         if self.name is not None:
             d["name"] = self.name
-        return d
+        return _attach_wires(d, self.wire_in, self.wire_out)
 
 
 @dataclass(frozen=True)
@@ -198,6 +320,8 @@ class AvgPool2d(LayerSpec):
     height: int | None = None
     width: int | None = None
     name: str | None = None
+    wire_in: str | None = None
+    wire_out: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"op": "avgpool2d"}
@@ -209,12 +333,14 @@ class AvgPool2d(LayerSpec):
             d["width"] = int(self.width)
         if self.name is not None:
             d["name"] = self.name
-        return d
+        return _attach_wires(d, self.wire_in, self.wire_out)
 
 
 @dataclass(frozen=True)
 class Activation(LayerSpec):
     kind: str
+    wire_in: str | None = None
+    wire_out: str | None = None
 
     def __post_init__(self) -> None:
         k = str(self.kind).strip().lower()
@@ -225,7 +351,7 @@ class Activation(LayerSpec):
         object.__setattr__(self, "kind", k)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"op": self.kind}
+        return _attach_wires({"op": self.kind}, self.wire_in, self.wire_out)
 
 
 @dataclass(frozen=True)
@@ -233,6 +359,8 @@ class Dropout(LayerSpec):
     prob: float
     tag: int | None = None
     seed: int = 1
+    wire_in: str | None = None
+    wire_out: str | None = None
 
     def __post_init__(self) -> None:
         if not 0.0 <= float(self.prob) < 1.0:
@@ -244,32 +372,86 @@ class Dropout(LayerSpec):
             d["tag"] = int(self.tag)
         if self.seed != 1:
             d["seed"] = int(self.seed)
-        return d
+        return _attach_wires(d, self.wire_in, self.wire_out)
 
 
 @dataclass(frozen=True)
 class Scale(LayerSpec):
     factor: float
+    wire_in: str | None = None
+    wire_out: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {"op": "scale", "factor": float(self.factor)}
+        return _attach_wires({"op": "scale", "factor": float(self.factor)}, self.wire_in, self.wire_out)
 
 
 @dataclass(frozen=True)
 class Residual(LayerSpec):
     layers: tuple[LayerSpec, ...]
+    wire_in: str | None = None
+    wire_out: str | None = None
 
-    def __init__(self, layers: Sequence[LayerSpec]) -> None:
+    def __init__(
+        self,
+        layers: Sequence[LayerSpec],
+        *,
+        wire_in: str | None = None,
+        wire_out: str | None = None,
+    ) -> None:
         items = tuple(layers)
         if not items:
             raise ValueError("Residual block requires at least one layer")
         object.__setattr__(self, "layers", items)
+        object.__setattr__(self, "wire_in", wire_in)
+        object.__setattr__(self, "wire_out", wire_out)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "op": "residual",
-            "layers": [layer.to_dict() for layer in self.layers],
-        }
+        return _attach_wires(
+            {
+                "op": "residual",
+                "layers": [layer.to_dict() for layer in self.layers],
+            },
+            self.wire_in,
+            self.wire_out,
+        )
+
+
+@dataclass(frozen=True)
+class Parallel(LayerSpec):
+    branches: tuple[tuple[LayerSpec, ...], ...]
+    merge: str = "add"
+    wire_in: str | None = None
+    wire_out: str | None = None
+
+    def __init__(
+        self,
+        branches: Sequence[Sequence[LayerSpec]],
+        *,
+        merge: str = "add",
+        wire_in: str | None = None,
+        wire_out: str | None = None,
+    ) -> None:
+        norm = tuple(tuple(b) for b in branches)
+        if len(norm) < 2 or any(not b for b in norm):
+            raise ValueError("Parallel requires at least 2 non-empty branches")
+        m = str(merge).strip().lower()
+        if m not in ("add", "mul", "concat", "concat_columns"):
+            raise ValueError(f"Unsupported Parallel merge {merge!r}; supported: add, mul, concat")
+        object.__setattr__(self, "branches", norm)
+        object.__setattr__(self, "merge", m)
+        object.__setattr__(self, "wire_in", wire_in)
+        object.__setattr__(self, "wire_out", wire_out)
+
+    def to_dict(self) -> dict[str, Any]:
+        return _attach_wires(
+            {
+                "op": "parallel",
+                "merge": self.merge,
+                "branches": [[layer.to_dict() for layer in b] for b in self.branches],
+            },
+            self.wire_in,
+            self.wire_out,
+        )
 
 
 @dataclass(frozen=True)
@@ -277,9 +459,17 @@ class Repeat(LayerSpec):
     count: int
     layers: tuple[LayerSpec, ...]
     prefix: str = "l"
+    wire_in: str | None = None
+    wire_out: str | None = None
 
     def __init__(
-        self, count: int, layers: Sequence[LayerSpec], *, prefix: str = "l"
+        self,
+        count: int,
+        layers: Sequence[LayerSpec],
+        *,
+        prefix: str = "l",
+        wire_in: str | None = None,
+        wire_out: str | None = None,
     ) -> None:
         if int(count) < 1:
             raise ValueError(f"Repeat count must be >= 1, got {count}")
@@ -289,27 +479,49 @@ class Repeat(LayerSpec):
         object.__setattr__(self, "count", int(count))
         object.__setattr__(self, "layers", items)
         object.__setattr__(self, "prefix", str(prefix))
+        object.__setattr__(self, "wire_in", wire_in)
+        object.__setattr__(self, "wire_out", wire_out)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "repeat": self.count,
-            "prefix": self.prefix,
-            "layers": [layer.to_dict() for layer in self.layers],
-        }
+        return _attach_wires(
+            {
+                "repeat": self.count,
+                "prefix": self.prefix,
+                "layers": [layer.to_dict() for layer in self.layers],
+            },
+            self.wire_in,
+            self.wire_out,
+        )
 
 
 def layer_from_dict(data: Mapping[str, Any]) -> LayerSpec:
     """Deserialize a single declarative layer or block dict into a typed ``LayerSpec``."""
+    w_in = _extract_wire_in(data)
     if "repeat" in data:
         return Repeat(
             count=int(data["repeat"]),
             layers=[layer_from_dict(sub) for sub in data["layers"]],
             prefix=str(data.get("prefix", "l")),
+            wire_in=w_in,
+            wire_out=_extract_wire_out(data),
         )
 
     op = str(data.get("op", "")).strip().lower()
+    w_out = _extract_wire_out(data, is_linear=(op == "linear"))
+
     if op == "residual":
-        return Residual([layer_from_dict(sub) for sub in data["layers"]])
+        return Residual(
+            [layer_from_dict(sub) for sub in data["layers"]],
+            wire_in=w_in,
+            wire_out=w_out,
+        )
+    if op == "parallel":
+        return Parallel(
+            [[layer_from_dict(sub) for sub in branch] for branch in data["branches"]],
+            merge=str(data.get("merge", "add")),
+            wire_in=w_in,
+            wire_out=w_out,
+        )
     if op == "embedding":
         return Embedding(
             vocab=int(data["vocab"]),
@@ -317,17 +529,22 @@ def layer_from_dict(data: Mapping[str, Any]) -> LayerSpec:
             input=str(data.get("input", "tokens")),
             name=data.get("name"),
             padding_idx=data.get("padding_idx"),
+            wire_out=w_out,
         )
     if op == "linear":
         return Linear(
             out=int(data["out"]),
             bias=bool(data.get("bias", True)),
             name=data.get("name"),
+            wire_in=w_in,
+            wire_out=w_out,
         )
     if op == "layer_norm":
         return LayerNorm(
             eps=float(data.get("eps", data.get("epsilon", 1e-5))),
             name=data.get("name"),
+            wire_in=w_in,
+            wire_out=w_out,
         )
     if op == "mha_causal":
         return CausalMHA(
@@ -335,7 +552,28 @@ def layer_from_dict(data: Mapping[str, Any]) -> LayerSpec:
             dropout=float(data.get("dropout", 0.0)),
             seq_len=int(data["seq_len"]) if data.get("seq_len") is not None else None,
             name=data.get("name"),
+            wire_in=w_in,
+            wire_out=w_out,
         )
+    if op == "mha_cross":
+        raw_ins = data.get("in", data.get("inputs"))
+        pair = tuple(str(x) for x in raw_ins) if isinstance(raw_ins, (list, tuple)) else None
+        return CrossMHA(
+            heads=int(data["heads"]),
+            kv=str(data["kv"]) if data.get("kv") is not None else None,
+            inputs=pair,
+            dropout=float(data.get("dropout", 0.0)),
+            seq_len=int(data["seq_len"]) if data.get("seq_len") is not None else None,
+            src_seq_len=int(data["src_seq_len"]) if data.get("src_seq_len") is not None else None,
+            name=data.get("name"),
+            wire_out=w_out,
+        )
+    if op == "add":
+        return Add(data.get("in", data.get("inputs", ())), wire_out=w_out)
+    if op == "mul":
+        return Mul(data.get("in", data.get("inputs", ())), wire_out=w_out)
+    if op == "concat_columns":
+        return ConcatColumns(data.get("in", data.get("inputs", ())), wire_out=w_out)
     if op == "conv2d":
         return Conv2d(
             out_channels=int(data["out_channels"]),
@@ -343,6 +581,8 @@ def layer_from_dict(data: Mapping[str, Any]) -> LayerSpec:
             height=int(data["height"]) if data.get("height") is not None else None,
             width=int(data["width"]) if data.get("width") is not None else None,
             name=data.get("name"),
+            wire_in=w_in,
+            wire_out=w_out,
         )
     if op == "maxpool2d":
         return MaxPool2d(
@@ -350,6 +590,8 @@ def layer_from_dict(data: Mapping[str, Any]) -> LayerSpec:
             height=int(data["height"]) if data.get("height") is not None else None,
             width=int(data["width"]) if data.get("width") is not None else None,
             name=data.get("name"),
+            wire_in=w_in,
+            wire_out=w_out,
         )
     if op == "avgpool2d":
         return AvgPool2d(
@@ -357,17 +599,21 @@ def layer_from_dict(data: Mapping[str, Any]) -> LayerSpec:
             height=int(data["height"]) if data.get("height") is not None else None,
             width=int(data["width"]) if data.get("width") is not None else None,
             name=data.get("name"),
+            wire_in=w_in,
+            wire_out=w_out,
         )
     if op in _VALID_ACTIVATIONS:
-        return Activation(op)
+        return Activation(op, wire_in=w_in, wire_out=w_out)
     if op == "dropout":
         return Dropout(
             prob=float(data.get("prob", 0.0)),
             tag=int(data["tag"]) if data.get("tag") is not None else None,
             seed=int(data.get("seed", 1)),
+            wire_in=w_in,
+            wire_out=w_out,
         )
     if op == "scale":
-        return Scale(factor=float(data["factor"]))
+        return Scale(factor=float(data["factor"]), wire_in=w_in, wire_out=w_out)
 
     raise ValueError(f"Unsupported layer op {op!r} in declarative spec")
 
@@ -389,6 +635,8 @@ class CrossEntropy(LossSpec):
     targets: str = "targets"
     label_smoothing: float = 0.0
     ignore_index: int | None = None
+    input: str | None = None
+    weight: float = 1.0
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -398,35 +646,62 @@ class CrossEntropy(LossSpec):
         }
         if self.ignore_index is not None:
             d["ignore_index"] = int(self.ignore_index)
+        if self.input is not None:
+            d["input"] = self.input
+        if self.weight != 1.0:
+            d["weight"] = float(self.weight)
         return d
 
 
 @dataclass(frozen=True)
 class MSE(LossSpec):
     targets: str = "targets"
+    input: str | None = None
+    weight: float = 1.0
 
     def to_dict(self) -> dict[str, Any]:
-        return {"op": "mse", "targets": self.targets}
+        d: dict[str, Any] = {"op": "mse", "targets": self.targets}
+        if self.input is not None:
+            d["input"] = self.input
+        if self.weight != 1.0:
+            d["weight"] = float(self.weight)
+        return d
 
 
 @dataclass(frozen=True)
 class Sum(LossSpec):
+    input: str | None = None
+    weight: float = 1.0
+
     def to_dict(self) -> dict[str, Any]:
-        return {"op": "sum"}
+        d: dict[str, Any] = {"op": "sum"}
+        if self.input is not None:
+            d["input"] = self.input
+        if self.weight != 1.0:
+            d["weight"] = float(self.weight)
+        return d
 
 
 def loss_from_dict(data: Mapping[str, Any]) -> LossSpec:
     op = str(data.get("op", "")).strip().lower()
+    src = data.get("input", data.get("in"))
+    weight = float(data.get("weight", 1.0))
     if op == "cross_entropy":
         return CrossEntropy(
             targets=str(data.get("targets", "targets")),
             label_smoothing=float(data.get("label_smoothing", 0.0)),
             ignore_index=int(data["ignore_index"]) if data.get("ignore_index") is not None else None,
+            input=str(src) if src is not None else None,
+            weight=weight,
         )
     if op == "mse":
-        return MSE(targets=str(data.get("targets", "targets")))
+        return MSE(
+            targets=str(data.get("targets", "targets")),
+            input=str(src) if src is not None else None,
+            weight=weight,
+        )
     if op == "sum":
-        return Sum()
+        return Sum(input=str(src) if src is not None else None, weight=weight)
     raise ValueError(f"Unsupported loss op {op!r}; supported: cross_entropy, mse, sum")
 
 
@@ -555,7 +830,7 @@ class ModelSpec:
     name: str
     inputs: dict[str, Input]
     layers: tuple[LayerSpec, ...]
-    loss: LossSpec | None = None
+    loss: LossSpec | tuple[LossSpec, ...] | None = None
     optimizer: OptimizerSpec | None = None
     dataset: str | None = None
     num_microbatches: int | None = None
@@ -566,7 +841,7 @@ class ModelSpec:
         inputs: Mapping[str, Input],
         layers: Sequence[LayerSpec],
         *,
-        loss: LossSpec | None = None,
+        loss: LossSpec | Sequence[LossSpec] | None = None,
         optimizer: OptimizerSpec | None = None,
         dataset: str | None = None,
         num_microbatches: int | None = None,
@@ -578,10 +853,15 @@ class ModelSpec:
         layer_tuple = tuple(layers)
         if not layer_tuple:
             raise ValueError("ModelSpec requires at least one layer")
+        norm_loss: LossSpec | tuple[LossSpec, ...] | None
+        if isinstance(loss, (list, tuple)):
+            norm_loss = tuple(loss)
+        else:
+            norm_loss = loss
         object.__setattr__(self, "name", str(name))
         object.__setattr__(self, "inputs", dict(inputs))
         object.__setattr__(self, "layers", layer_tuple)
-        object.__setattr__(self, "loss", loss)
+        object.__setattr__(self, "loss", norm_loss)
         object.__setattr__(self, "optimizer", optimizer)
         object.__setattr__(self, "dataset", dataset)
         object.__setattr__(
@@ -599,7 +879,10 @@ class ModelSpec:
         d["inputs"] = {k: v.to_dict() for k, v in self.inputs.items()}
         d["layers"] = [layer.to_dict() for layer in self.layers]
         if self.loss is not None:
-            d["loss"] = self.loss.to_dict()
+            if isinstance(self.loss, tuple):
+                d["loss"] = [ls.to_dict() for ls in self.loss]
+            else:
+                d["loss"] = self.loss.to_dict()
         if self.optimizer is not None:
             d["optimizer"] = self.optimizer.to_dict()
         return d
@@ -620,7 +903,15 @@ class ModelSpec:
         raw_inputs = data.get("inputs") or {}
         inputs = {k: Input.from_dict(v) for k, v in raw_inputs.items()}
         layers = [layer_from_dict(item) for item in (data.get("layers") or [])]
-        loss = loss_from_dict(data["loss"]) if data.get("loss") is not None else None
+        raw_loss = data.get("loss")
+        if isinstance(raw_loss, list):
+            loss: LossSpec | tuple[LossSpec, ...] | None = tuple(
+                loss_from_dict(item) for item in raw_loss
+            )
+        elif raw_loss is not None:
+            loss = loss_from_dict(raw_loss)
+        else:
+            loss = None
         optimizer = (
             optimizer_from_dict(data["optimizer"])
             if data.get("optimizer") is not None
@@ -681,10 +972,13 @@ class ModelSpec:
 __all__ = [
     "Activation",
     "AdamW",
+    "Add",
     "AvgPool2d",
     "CausalMHA",
+    "ConcatColumns",
     "Conv2d",
     "CrossEntropy",
+    "CrossMHA",
     "Dropout",
     "Embedding",
     "Input",
@@ -695,8 +989,10 @@ __all__ = [
     "MSE",
     "MaxPool2d",
     "ModelSpec",
+    "Mul",
     "Muon",
     "OptimizerSpec",
+    "Parallel",
     "Repeat",
     "Residual",
     "SGD",

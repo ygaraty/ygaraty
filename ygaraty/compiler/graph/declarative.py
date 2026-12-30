@@ -33,9 +33,10 @@ class CompiledDeclarativeTape:
     loss: str | None
     parameters: tuple[str, ...]
     inputs: dict[str, dict[str, Any]]
-    loss_spec: dict[str, Any] | None
+    loss_spec: dict[str, Any] | list[dict[str, Any]] | None
     optimizer_spec: dict[str, Any]
     summary: dict[str, Any] = field(default_factory=dict)
+    wires: dict[str, str] = field(default_factory=dict)
 
 
 def is_declarative_graph_spec(data: Mapping[str, Any]) -> bool:
@@ -103,9 +104,12 @@ def build_shape_tape_from_spec(
     inferred_ffn: int | None = None
     inferred_heads: int | None = None
     inferred_layers = 0
+    inferred_enc_layers = 0
+    inferred_src_seq_len: int | None = None
     inferred_dropout = 0.0
     inferred_channels: list[int] = []
     cur: str | None = None
+    input_seq_lens: dict[str, int] = {}
 
     # Declare continuous (float) inputs directly on the ShapeTape; keep integer
     # index inputs (tokens, targets) as metadata for embedding / cross_entropy.
@@ -115,8 +119,14 @@ def build_shape_tape_from_spec(
         shape = _norm_shape(inp_meta["shape"])
         dtype = str(inp_meta.get("dtype", "float32")).lower()
         if dtype in ("int32", "int64", "uint32", "int"):
-            if len(shape) == 2 and default_batch is None:
-                default_batch, default_seq_len = shape[0], shape[1]
+            if len(shape) == 2:
+                input_seq_lens[inp_name] = shape[1]
+                if default_batch is None:
+                    default_batch, default_seq_len = shape[0], shape[1]
+                elif inp_name in ("src_tokens", "source", "src"):
+                    inferred_src_seq_len = shape[1]
+                else:
+                    default_seq_len = shape[1]
             elif len(shape) == 1 and default_batch is None:
                 default_batch = shape[0]
             continue
@@ -151,9 +161,24 @@ def build_shape_tape_from_spec(
             i += 1
         return f"{full}_{i}"
 
+    def _resolve_wire(alias: str, *, op_label: str) -> str:
+        if alias not in env:
+            raise ValueError(
+                f"Layer {op_label!r} references undefined tensor wire {alias!r}; "
+                f"available wires: {sorted(env)}"
+            )
+        return env[alias]
+
+    def _bind_output(layer: Mapping[str, Any], op: str, tensor_id: str) -> None:
+        alias = layer.get("as")
+        if alias is None and op != "linear" and isinstance(layer.get("out"), str):
+            alias = layer["out"]
+        if alias is not None:
+            env[str(alias)] = tensor_id
+
     def _emit_layers(layers: list[Mapping[str, Any]], *, prefix: str, current: str | None) -> str:
         nonlocal inferred_vocab, inferred_hidden, inferred_ffn, inferred_heads
-        nonlocal inferred_layers, inferred_dropout
+        nonlocal inferred_layers, inferred_enc_layers, inferred_src_seq_len, inferred_dropout
 
         h = current
         for idx, layer in enumerate(layers):
@@ -168,19 +193,39 @@ def build_shape_tape_from_spec(
                 if not isinstance(sub_layers, list) or not sub_layers:
                     raise ValueError("repeat block must define a non-empty 'layers' list")
                 blk_prefix = str(layer.get("prefix", "l"))
-                inferred_layers += count
+                raw_in = layer.get("in", layer.get("inputs"))
+                if isinstance(raw_in, str):
+                    h = _resolve_wire(raw_in, op_label="repeat")
+                if blk_prefix.startswith("e") and any(
+                    isinstance(sl, Mapping) and sl.get("op") != "mha_causal"
+                    for sl in sub_layers
+                ):
+                    inferred_enc_layers += count
+                else:
+                    inferred_layers += count
                 for r in range(count):
                     h = _emit_layers(
                         sub_layers,
                         prefix=f"{prefix}{blk_prefix}{r}_",
                         current=h,
                     )
+                _bind_output(layer, "repeat", h)
                 continue
 
             op = str(layer.get("op", "")).strip().lower()
             if not op:
                 raise ValueError(f"Layer missing 'op' field: {layer!r}")
             lname = layer.get("name")
+
+            # Optional named wire input selection (`in` or `inputs`)
+            raw_in = layer.get("in", layer.get("inputs"))
+            multi_inputs: list[str] | None = None
+            if isinstance(raw_in, str):
+                h = _resolve_wire(raw_in, op_label=op)
+            elif isinstance(raw_in, (list, tuple)):
+                multi_inputs = [_resolve_wire(str(a), op_label=op) for a in raw_in]
+                if multi_inputs:
+                    h = multi_inputs[0]
 
             if op == "residual":
                 if h is None:
@@ -191,6 +236,38 @@ def build_shape_tape_from_spec(
                 h_in = h
                 h_out = _emit_layers(sub_layers, prefix=prefix, current=h_in)
                 h = tape.add(h_in, h_out)
+                _bind_output(layer, op, h)
+                continue
+
+            if op == "parallel":
+                if h is None:
+                    raise ValueError("parallel block requires an active input tensor")
+                branches = layer.get("branches")
+                if not isinstance(branches, list) or len(branches) < 2:
+                    raise ValueError("parallel block requires at least 2 branches")
+                merge = str(layer.get("merge", "add")).strip().lower()
+                h_in = h
+                outs = [
+                    _emit_layers(
+                        branch,
+                        prefix=f"{prefix}b{b_idx}_",
+                        current=h_in,
+                    )
+                    for b_idx, branch in enumerate(branches)
+                ]
+                if merge == "add":
+                    h = tape.add(outs[0], outs[1]) if len(outs) == 2 else tape.add_many(outs)
+                elif merge == "mul":
+                    h = outs[0]
+                    for other in outs[1:]:
+                        h = tape.mul(h, other)
+                elif merge in ("concat", "concat_columns"):
+                    h = tape.concat_columns(outs)
+                else:
+                    raise ValueError(
+                        f"Unsupported parallel merge {merge!r}; supported: add, mul, concat"
+                    )
+                _bind_output(layer, op, h)
                 continue
 
             if op == "embedding":
@@ -202,8 +279,8 @@ def build_shape_tape_from_spec(
                 inferred_vocab = vocab
                 inferred_hidden = dim
                 rows, seq_len = _rows_for_input(raw_inputs[inp_key])
-                if seq_len is not None and default_seq_len is None:
-                    pass
+                if seq_len is not None and inp_key in ("src_tokens", "source", "src"):
+                    inferred_src_seq_len = seq_len
                 w_name = _next_name(prefix, lname, "tok_emb")
                 w = tape.declare(
                     w_name,
@@ -216,6 +293,87 @@ def build_shape_tape_from_spec(
                 else:
                     ids = np.zeros(rows, dtype=np.int64)
                 h = tape.embedding(w, ids, padding_idx=layer.get("padding_idx"))
+                _bind_output(layer, op, h)
+                continue
+
+            if op in ("add", "mul", "concat_columns"):
+                if multi_inputs is None or len(multi_inputs) < 2:
+                    raise ValueError(
+                        f"Layer {op!r} requires at least 2 named inputs via 'in': [a, b, ...]"
+                    )
+                if op == "add":
+                    h = (
+                        tape.add(multi_inputs[0], multi_inputs[1])
+                        if len(multi_inputs) == 2
+                        else tape.add_many(multi_inputs)
+                    )
+                elif op == "mul":
+                    h = multi_inputs[0]
+                    for other in multi_inputs[1:]:
+                        h = tape.mul(h, other)
+                else:
+                    h = tape.concat_columns(multi_inputs)
+                _bind_output(layer, op, h)
+                continue
+
+            if op == "mha_cross":
+                if multi_inputs is not None and len(multi_inputs) == 2:
+                    q_in, kv_in = multi_inputs[0], multi_inputs[1]
+                elif h is not None and layer.get("kv") is not None:
+                    q_in = h
+                    kv_in = _resolve_wire(str(layer["kv"]), op_label="mha_cross")
+                else:
+                    raise ValueError(
+                        "mha_cross requires two inputs via 'in': [q_wire, kv_wire] (or active tensor + 'kv': kv_wire)"
+                    )
+                q_rows, d = tape.shapes[q_in]
+                kv_rows, d_kv = tape.shapes[kv_in]
+                heads = int(layer["heads"])
+                if d % heads != 0:
+                    raise ValueError(f"mha_cross hidden {d} not divisible by heads {heads}")
+                batch = default_batch or 1
+                seq_len = int(layer.get("seq_len") or (q_rows // batch) or q_rows)
+                src_seq_len = int(
+                    layer.get("src_seq_len")
+                    or inferred_src_seq_len
+                    or (kv_rows // batch)
+                    or kv_rows
+                )
+                inferred_src_seq_len = src_seq_len
+                inferred_heads = inferred_heads or heads
+                inferred_hidden = inferred_hidden or d
+                head_dim = d // heads
+                base = lname or f"xattn{idx}"
+                wq = tape.declare(
+                    _next_name(prefix, f"{base}_wq", f"xattn{idx}_wq"),
+                    (d, d),
+                    dict(kind="normal", std=1.0 / math.sqrt(d)),
+                    parameter=True,
+                )
+                wkv = tape.declare(
+                    _next_name(prefix, f"{base}_wkv", f"xattn{idx}_wkv"),
+                    (d_kv, 2 * d),
+                    dict(kind="normal", std=1.0 / math.sqrt(d_kv)),
+                    parameter=True,
+                )
+                wo = tape.declare(
+                    _next_name(prefix, f"{base}_wo", f"xattn{idx}_wo"),
+                    (d, d),
+                    dict(kind="normal", std=1.0 / math.sqrt(d)),
+                    parameter=True,
+                )
+                q = tape.matmul(q_in, wq)
+                kv = tape.matmul(kv_in, wkv)
+                ctx = tape.mha_cross(
+                    q, kv, seq_len=seq_len, src_seq_len=src_seq_len, head_dim=head_dim
+                )
+                h = tape.matmul(ctx, wo)
+                drop = float(layer.get("dropout", 0.0))
+                if drop > 0.0:
+                    inferred_dropout = max(inferred_dropout, drop)
+                    tag_counter[0] += 1
+                    h = tape.dropout(h, prob=drop, tag=tag_counter[0], seed=1)
+                _bind_output(layer, op, h)
                 continue
 
             if h is None:
@@ -245,6 +403,7 @@ def build_shape_tape_from_spec(
                     h = tape.add_bias(h, b)
                 if inferred_hidden is not None and out_dim > inferred_hidden and out_dim != inferred_vocab:
                     inferred_ffn = max(inferred_ffn or 0, out_dim)
+                _bind_output(layer, op, h)
                 continue
 
             if op == "layer_norm":
@@ -264,6 +423,7 @@ def build_shape_tape_from_spec(
                     parameter=True,
                 )
                 h = tape.layer_norm(h, g, b, epsilon=eps)
+                _bind_output(layer, op, h)
                 continue
 
             if op == "mha_causal":
@@ -271,7 +431,8 @@ def build_shape_tape_from_spec(
                 heads = int(layer["heads"])
                 if d % heads != 0:
                     raise ValueError(f"mha_causal hidden {d} not divisible by heads {heads}")
-                seq_len = int(layer.get("seq_len") or default_seq_len or rows)
+                batch = default_batch or 1
+                seq_len = int(layer.get("seq_len") or (rows // batch) or default_seq_len or rows)
                 head_dim = d // heads
                 inferred_heads = heads
                 inferred_hidden = inferred_hidden or d
@@ -296,6 +457,7 @@ def build_shape_tape_from_spec(
                     inferred_dropout = max(inferred_dropout, drop)
                     tag_counter[0] += 1
                     h = tape.dropout(h, prob=drop, tag=tag_counter[0], seed=1)
+                _bind_output(layer, op, h)
                 continue
 
             if op == "conv2d":
@@ -325,6 +487,7 @@ def build_shape_tape_from_spec(
                 spatial["height"] = height
                 spatial["width"] = width
                 inferred_channels.append(out_c)
+                _bind_output(layer, op, h)
                 continue
 
             if op in ("maxpool2d", "avgpool2d"):
@@ -338,22 +501,28 @@ def build_shape_tape_from_spec(
                 spatial["channels"] = c
                 spatial["height"] = 1 if avg else height // 2
                 spatial["width"] = 1 if avg else width // 2
+                _bind_output(layer, op, h)
                 continue
 
             if op == "relu":
                 h = tape.relu(h)
+                _bind_output(layer, op, h)
                 continue
             if op == "sigmoid":
                 h = tape.sigmoid(h)
+                _bind_output(layer, op, h)
                 continue
             if op == "tanh":
                 h = tape.tanh(h)
+                _bind_output(layer, op, h)
                 continue
             if op == "softmax":
                 h = tape.softmax(h)
+                _bind_output(layer, op, h)
                 continue
             if op == "scale":
                 h = tape.scale(h, float(layer["factor"]))
+                _bind_output(layer, op, h)
                 continue
             if op == "dropout":
                 drop = float(layer.get("prob", 0.0))
@@ -366,6 +535,7 @@ def build_shape_tape_from_spec(
                         tag=int(layer.get("tag", tag_counter[0])),
                         seed=int(layer.get("seed", 1)),
                     )
+                _bind_output(layer, op, h)
                 continue
 
             raise ValueError(f"Unsupported declarative layer op {op!r} in recipe {name!r}")
@@ -375,50 +545,82 @@ def build_shape_tape_from_spec(
 
     output_id = _emit_layers(list(spec["layers"]), prefix="", current=cur)
 
-    # Optional explicit loss section (omit for inference-only recipes)
+    # Optional explicit loss section (single dict or list of dicts for multi-loss DAGs)
     loss_spec_raw = spec.get("loss")
-    loss_spec = dict(loss_spec_raw) if isinstance(loss_spec_raw, Mapping) else None
+    loss_spec: dict[str, Any] | list[dict[str, Any]] | None
+    if isinstance(loss_spec_raw, Mapping):
+        loss_spec = dict(loss_spec_raw)
+        loss_items = [loss_spec]
+    elif isinstance(loss_spec_raw, list):
+        loss_spec = [dict(item) for item in loss_spec_raw]
+        loss_items = loss_spec
+    else:
+        loss_spec = None
+        loss_items = []
+
     loss_id: str | None = None
     label_smoothing = 0.0
 
-    if loss_spec is not None:
-        loss_op = str(loss_spec.get("op", "")).strip().lower()
+    def _emit_single_loss(ls: Mapping[str, Any]) -> str:
+        nonlocal label_smoothing
+        loss_op = str(ls.get("op", "")).strip().lower()
+        src_wire = ls.get("input", ls.get("in"))
+        pred_id = (
+            _resolve_wire(str(src_wire), op_label=f"loss:{loss_op}")
+            if src_wire is not None
+            else output_id
+        )
         if loss_op == "cross_entropy":
-            tgt_key = str(loss_spec.get("targets", "targets"))
+            tgt_key = str(ls.get("targets", "targets"))
             if targets_override is not None:
                 targets = np.asarray(targets_override, dtype=np.int64).ravel()
             elif tgt_key in raw_inputs:
                 t_rows, _ = _rows_for_input(raw_inputs[tgt_key])
                 targets = np.zeros(t_rows, dtype=np.int64)
             else:
-                targets = np.zeros(tape.shapes[output_id][0], dtype=np.int64)
-            label_smoothing = float(loss_spec.get("label_smoothing", 0.0))
-            loss_id = tape.cross_entropy(
-                output_id,
+                targets = np.zeros(tape.shapes[pred_id][0], dtype=np.int64)
+            ls_val = float(ls.get("label_smoothing", 0.0))
+            label_smoothing = max(label_smoothing, ls_val)
+            term = tape.cross_entropy(
+                pred_id,
                 targets,
-                label_smoothing=label_smoothing,
-                ignore_index=loss_spec.get("ignore_index"),
+                label_smoothing=ls_val,
+                ignore_index=ls.get("ignore_index"),
             )
         elif loss_op == "mse":
-            tgt_key = str(loss_spec.get("targets", "targets"))
+            tgt_key = str(ls.get("targets", "targets"))
             if tgt_key in env:
                 tgt_id = env[tgt_key]
             else:
                 tgt_id = tape.declare(
-                    tgt_key, tape.shapes[output_id], dict(kind="zeros")
+                    tgt_key, tape.shapes[pred_id], dict(kind="zeros")
                 )
+                env[tgt_key] = tgt_id
             neg_tgt = tape.scale(tgt_id, -1.0)
-            diff = tape.add(output_id, neg_tgt)
+            diff = tape.add(pred_id, neg_tgt)
             sq = tape.mul(diff, diff)
-            rows, cols = tape.shapes[output_id]
-            loss_id = tape.scale(tape.sum(sq), 1.0 / float(rows * cols))
+            rows, cols = tape.shapes[pred_id]
+            term = tape.scale(tape.sum(sq), 1.0 / float(rows * cols))
         elif loss_op == "sum":
-            loss_id = tape.sum(output_id)
+            term = tape.sum(pred_id)
         else:
             raise ValueError(
                 f"Unsupported loss op {loss_op!r} in recipe {name!r}; "
                 "supported: cross_entropy, mse, sum"
             )
+        weight = float(ls.get("weight", 1.0))
+        if weight != 1.0:
+            term = tape.scale(term, weight)
+        return term
+
+    if loss_items:
+        loss_terms = [_emit_single_loss(item) for item in loss_items]
+        if len(loss_terms) == 1:
+            loss_id = loss_terms[0]
+        elif len(loss_terms) == 2:
+            loss_id = tape.add(loss_terms[0], loss_terms[1])
+        else:
+            loss_id = tape.add_many(loss_terms)
 
         if backward:
             tape.backward(loss_id)
@@ -429,12 +631,14 @@ def build_shape_tape_from_spec(
     summary: dict[str, Any] = {
         "name": name,
         "layers": inferred_layers,
+        "enc_layers": inferred_enc_layers,
         "hidden": inferred_hidden,
         "ffn": inferred_ffn,
         "heads": inferred_heads,
         "vocab": inferred_vocab,
         "batch": default_batch,
         "seq_len": default_seq_len,
+        "src_seq_len": inferred_src_seq_len or 0,
         "dropout": inferred_dropout,
         "label_smoothing": label_smoothing,
         "channels": inferred_channels,
@@ -458,6 +662,7 @@ def build_shape_tape_from_spec(
         loss_spec=loss_spec,
         optimizer_spec=optimizer_spec,
         summary=summary,
+        wires=dict(env),
     )
 
 
