@@ -6,12 +6,13 @@ weight delivery. Contributors use verified local GGUF and C/wgpu compute.
 
 import codecs
 import hmac
+import math
 import os
 import secrets
 import struct
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np

@@ -75,8 +75,6 @@ KERNELS_DEFAULT = dict(
 def kernel_defaults(family="qwen35"):
     """Experiment 136 (DO-75): for Qwen3.5 also group one-token products of the same input into one dispatch
     (experiment 135; tokens identical, 11.5% shorter A100 step). YGARATY_GROUP_MATMUL=off: without it."""
-    import os
-
     if os.environ.get("YGARATY_KERNELS") == "off":
         return {}
     out = dict(KERNELS_DEFAULT)

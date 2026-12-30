@@ -1,6 +1,6 @@
 """Looped-transformer checkpoint family validator (Inkling 2)."""
 
-from .family_base import Family, finding
+from .family_base import PACKED, Family, finding
 
 INKLING2_STAGE = "inkling2_gpu.mjs"  # DO-95: Inkling2Stage / Inkling2ContributorStage
 INKLING2_KINDS = {"F32", "Q8_0", "IQ4_NL"}  # what inkling2_gguf's NumPy reference reads
