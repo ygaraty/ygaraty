@@ -226,6 +226,48 @@ def execute(op, inputs, attrs, *, collective=None):
         result = inputs[1] * (a > 0)
     elif op == "sum":
         result = np.array([[a.sum()]])
+    elif op == "silu":
+        sig = 1.0 / (1.0 + np.exp(-a))
+        result = a * sig
+    elif op == "silu_backward":
+        sig = 1.0 / (1.0 + np.exp(-a))
+        result = inputs[1] * sig * (1.0 + a * (1.0 - sig))
+    elif op == "rms_norm":
+        eps = float(attrs.get("epsilon", 1e-5))
+        inv = 1.0 / np.sqrt(np.mean(a * a, axis=1, keepdims=True) + eps)
+        result = a * inv * inputs[1]
+    elif op == "rms_norm_backward":
+        eps = float(attrs.get("epsilon", 1e-5))
+        w, dy = inputs[1], inputs[2]
+        inv = 1.0 / np.sqrt(np.mean(a * a, axis=1, keepdims=True) + eps)
+        if int(attrs.get("index", 0)) == 1:
+            result = (dy * a * inv).sum(axis=0, keepdims=True)
+        else:
+            dot = np.mean(dy * w * a, axis=1, keepdims=True)
+            result = (dy * w - a * dot * (inv * inv)) * inv
+    elif op in ("rope", "rope_backward"):
+        seq_len = int(attrs["seq_len"])
+        head_dim = int(attrs["head_dim"])
+        theta = float(attrs.get("theta", 10000.0))
+        half = head_dim // 2
+        rows, cols = a.shape
+        n_heads = cols // head_dim
+        pos = (np.arange(rows, dtype=np.float64) % seq_len)[:, None, None]
+        freqs = np.exp(
+            (-2.0 * np.arange(half, dtype=np.float64) / head_dim)
+            * np.log(theta)
+        )[None, None, :]
+        angles = pos * freqs
+        c, s = np.cos(angles), np.sin(angles)
+        x = a.reshape(rows, n_heads, head_dim)
+        x0, x1 = x[:, :, :half], x[:, :, half:]
+        if op == "rope":
+            y0 = x0 * c - x1 * s
+            y1 = x0 * s + x1 * c
+        else:
+            y0 = x0 * c + x1 * s
+            y1 = -x0 * s + x1 * c
+        result = np.concatenate([y0, y1], axis=2).reshape(rows, cols)
     elif op == "transpose":
         result = a.T
     elif op == "reduce_rows":

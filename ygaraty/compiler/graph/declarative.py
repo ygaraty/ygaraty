@@ -449,6 +449,33 @@ def build_shape_tape_from_spec(
                 _bind_output(layer, op, h)
                 continue
 
+            if op == "rms_norm":
+                d = tape.shapes[h][1]
+                eps = float(layer.get("eps", layer.get("epsilon", 1e-5)))
+                base = lname or f"rmsnorm{idx}"
+                w = tape.declare(
+                    _next_name(prefix, f"{base}_w", f"rmsnorm{idx}_w"),
+                    (1, d),
+                    dict(kind="ones"),
+                    parameter=True,
+                )
+                h = tape.rms_norm(h, w, epsilon=eps)
+                _bind_output(layer, op, h)
+                continue
+
+            if op == "rope":
+                rows, d = tape.shapes[h]
+                heads = layer.get("heads")
+                head_dim = int(layer["head_dim"]) if layer.get("head_dim") is not None else (
+                    d // int(heads) if heads is not None else d
+                )
+                batch = default_batch or 1
+                seq_len = int(layer.get("seq_len") or (rows // batch) or default_seq_len or rows)
+                theta = float(layer.get("theta", 10000.0))
+                h = tape.rope(h, seq_len=seq_len, head_dim=head_dim, theta=theta)
+                _bind_output(layer, op, h)
+                continue
+
             if op == "mha_causal":
                 rows, d = tape.shapes[h]
                 heads = int(layer["heads"])
@@ -529,6 +556,10 @@ def build_shape_tape_from_spec(
 
             if op == "relu":
                 h = tape.relu(h)
+                _bind_output(layer, op, h)
+                continue
+            if op == "silu":
+                h = tape.silu(h)
                 _bind_output(layer, op, h)
                 continue
             if op == "sigmoid":

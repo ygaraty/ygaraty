@@ -458,6 +458,8 @@ class NativeTrainingExecutor:
                 if op_code in (25, 26, 28, 29, 30)
                 else attrs.get("prob", 0.0)
                 if op_code == 27
+                else attrs.get("theta", 10000.0)
+                if op_code in (35, 36)
                 else attrs.get("learning_rate", 0.0)
             )
             beta1 = float(attrs.get("beta1", 0.0))
@@ -726,6 +728,8 @@ class NativeTrainingExecutor:
                 if op_code in (25, 26, 28, 29, 30)
                 else attrs.get("prob", 0.0)
                 if op_code == 27
+                else attrs.get("theta", 10000.0)
+                if op_code in (35, 36)
                 else attrs.get("learning_rate", 0.0)
             )
             beta1 = float(attrs.get("beta1", 0.0))

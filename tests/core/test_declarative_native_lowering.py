@@ -39,11 +39,13 @@ RECIPES_DIR = REPO_ROOT / "recipes"
 
 
 def _try_native_executor(*, mixed_precision: bool = False):
+    import subprocess
+
     if not is_native_training_available():
         return None
     try:
         return NativeTrainingExecutor(mixed_precision=mixed_precision)
-    except RuntimeError:
+    except (RuntimeError, OSError, subprocess.CalledProcessError):
         return None
 
 

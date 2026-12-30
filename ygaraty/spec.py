@@ -23,7 +23,7 @@ from ygaraty.compiler.graph.declarative import (
     lower_shape_tape_to_step_plan,
 )
 
-_VALID_ACTIVATIONS = frozenset({"relu", "sigmoid", "tanh", "softmax"})
+_VALID_ACTIVATIONS = frozenset({"relu", "silu", "sigmoid", "tanh", "softmax"})
 
 
 # ---------------------------------------------------------------------------
@@ -149,6 +149,44 @@ class LayerNorm(LayerSpec):
         d: dict[str, Any] = {"op": "layer_norm", "eps": float(self.eps)}
         if self.name is not None:
             d["name"] = self.name
+        return _attach_wires(d, self.wire_in, self.wire_out)
+
+
+@dataclass(frozen=True)
+class RMSNorm(LayerSpec):
+    eps: float = 1e-5
+    name: str | None = None
+    wire_in: str | None = None
+    wire_out: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {"op": "rms_norm", "eps": float(self.eps)}
+        if self.name is not None:
+            d["name"] = self.name
+        return _attach_wires(d, self.wire_in, self.wire_out)
+
+
+@dataclass(frozen=True)
+class RoPE(LayerSpec):
+    head_dim: int | None = None
+    heads: int | None = None
+    seq_len: int | None = None
+    theta: float = 10000.0
+    wire_in: str | None = None
+    wire_out: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.head_dim is None and self.heads is None:
+            raise ValueError("RoPE requires either head_dim or heads")
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {"op": "rope", "theta": float(self.theta)}
+        if self.head_dim is not None:
+            d["head_dim"] = int(self.head_dim)
+        if self.heads is not None:
+            d["heads"] = int(self.heads)
+        if self.seq_len is not None:
+            d["seq_len"] = int(self.seq_len)
         return _attach_wires(d, self.wire_in, self.wire_out)
 
 
@@ -556,6 +594,22 @@ def layer_from_dict(data: Mapping[str, Any]) -> LayerSpec:
         return LayerNorm(
             eps=float(data.get("eps", data.get("epsilon", 1e-5))),
             name=data.get("name"),
+            wire_in=w_in,
+            wire_out=w_out,
+        )
+    if op == "rms_norm":
+        return RMSNorm(
+            eps=float(data.get("eps", data.get("epsilon", 1e-5))),
+            name=data.get("name"),
+            wire_in=w_in,
+            wire_out=w_out,
+        )
+    if op == "rope":
+        return RoPE(
+            head_dim=int(data["head_dim"]) if data.get("head_dim") is not None else None,
+            heads=int(data["heads"]) if data.get("heads") is not None else None,
+            seq_len=int(data["seq_len"]) if data.get("seq_len") is not None else None,
+            theta=float(data.get("theta", 10000.0)),
             wire_in=w_in,
             wire_out=w_out,
         )
@@ -1008,8 +1062,10 @@ __all__ = [
     "Muon",
     "OptimizerSpec",
     "Parallel",
+    "RMSNorm",
     "Repeat",
     "Residual",
+    "RoPE",
     "SGD",
     "Scale",
     "StageBoundary",

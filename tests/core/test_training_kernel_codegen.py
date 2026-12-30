@@ -36,8 +36,8 @@ class TrainingKernelCodegenTests(unittest.TestCase):
     def test_executor_op_tables_match_single_source_specs(self):
         self.assertIs(executor.POINT_OPS, POINT_OPS)
         self.assertIs(executor.CONV_OPS, CONV_OPS)
-        self.assertEqual(len(POINT_OP_SPECS), 31)
-        self.assertEqual([s.code for s in POINT_OP_SPECS], list(range(31)))
+        self.assertEqual(len(POINT_OP_SPECS), 37)
+        self.assertEqual([s.code for s in POINT_OP_SPECS], list(range(37)))
         self.assertEqual(len(CONV_OP_SPECS), 8)
         self.assertEqual([s.code for s in CONV_OP_SPECS], list(range(8)))
 

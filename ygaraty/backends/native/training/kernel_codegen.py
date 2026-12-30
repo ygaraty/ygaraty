@@ -45,6 +45,8 @@ class Dialect:
     log_fn: str
     sqrt_fn: str
     rsqrt_fn: str
+    cos_fn: str
+    sin_fn: str
     barrier_stmt: str
     shared_qual: str
     pass_arena_to_store: bool
@@ -65,6 +67,12 @@ class Dialect:
 
     def rsqrt(self, expr: str) -> str:
         return f"{self.rsqrt_fn}({expr})"
+
+    def cos(self, expr: str) -> str:
+        return f"{self.cos_fn}({expr})"
+
+    def sin(self, expr: str) -> str:
+        return f"{self.sin_fn}({expr})"
 
     def store(self, dest: str, row: str, col: str, val: str) -> str:
         if self.pass_arena_to_store:
@@ -147,6 +155,8 @@ METAL = Dialect(
     log_fn="log",
     sqrt_fn="sqrt",
     rsqrt_fn="rsqrt",
+    cos_fn="cos",
+    sin_fn="sin",
     barrier_stmt="threadgroup_barrier(mem_flags::mem_threadgroup);",
     shared_qual="threadgroup",
     pass_arena_to_store=True,
@@ -167,6 +177,8 @@ VULKAN = Dialect(
     log_fn="log",
     sqrt_fn="sqrt",
     rsqrt_fn="inversesqrt",
+    cos_fn="cos",
+    sin_fn="sin",
     barrier_stmt="barrier();",
     shared_qual="shared",
     pass_arena_to_store=False,
@@ -187,6 +199,8 @@ HIP = Dialect(
     log_fn="logf",
     sqrt_fn="sqrtf",
     rsqrt_fn="rsqrtf",
+    cos_fn="cosf",
+    sin_fn="sinf",
     barrier_stmt="__syncthreads();",
     shared_qual="__shared__",
     pass_arena_to_store=True,
@@ -255,6 +269,12 @@ POINT_OP_SPECS: tuple[PointOpSpec, ...] = (
     PointOpSpec(28, "mha_cross_fwd", has_point_kernel=False, has_row_fast_kernel=True, description="Fused cross-attention forward"),
     PointOpSpec(29, "mha_cross_bwd_q", has_point_kernel=False, has_row_fast_kernel=True, description="Fused cross-attention backward dQ"),
     PointOpSpec(30, "mha_cross_bwd_kv", has_point_kernel=False, has_row_fast_kernel=True, description="Fused cross-attention backward dKV"),
+    PointOpSpec(31, "silu", description="SiLU / Swish activation"),
+    PointOpSpec(32, "silu_backward", description="SiLU backward"),
+    PointOpSpec(33, "rms_norm", description="RMSNorm forward"),
+    PointOpSpec(34, "rms_norm_backward", description="RMSNorm backward (dx/dweight)"),
+    PointOpSpec(35, "rope", description="Rotary position embeddings forward"),
+    PointOpSpec(36, "rope_backward", description="Rotary position embeddings backward"),
 )
 
 CONV_OP_SPECS: tuple[ConvOpSpec, ...] = (
@@ -589,6 +609,66 @@ def emit_point_f32_body(t: Dialect) -> str:
                 h ^= h >> 16u;
                 float u = float(h & 0x00FFFFFFu) * ({f1} / {t.f("16777216.0")});
                 value = (u >= d.p0) ? (x / ({f1} - d.p0)) : {f0};
+            }}
+        }} else if (op == 31u) {{
+            float sig = {f1} / ({f1} + {t.exp("-x")});
+            value = x * sig;
+        }} else if (op == 32u) {{
+            float sig = {f1} / ({f1} + {t.exp("-x")});
+            float dy = arena[at_view(d.b, row, col)];
+            value = dy * sig * ({f1} + x * ({f1} - sig));
+        }} else if (op == 33u) {{
+            float ms = {f0};
+            for ({u} j = 0u; j < d.a.cols; j++) {{
+                float v = arena[at_view(d.a, row, j)];
+                ms += v * v;
+            }}
+            float inv = {t.rsqrt("ms / float(d.a.cols) + d.p3")};
+            value = x * inv * arena[at_view(d.b, 0u, col)];
+        }} else if (op == 34u) {{
+            if (d.aux_index == 1u) {{
+                float acc = {f0};
+                for ({u} r = 0u; r < d.a.rows; r++) {{
+                    float ms = {f0};
+                    for ({u} j = 0u; j < d.a.cols; j++) {{
+                        float v = arena[at_view(d.a, r, j)];
+                        ms += v * v;
+                    }}
+                    float inv = {t.rsqrt("ms / float(d.a.cols) + d.p3")};
+                    acc += arena[at_view(d.c, r, col)] * arena[at_view(d.a, r, col)] * inv;
+                }}
+                value = acc;
+            }} else {{
+                float ms = {f0};
+                float dot = {f0};
+                for ({u} j = 0u; j < d.a.cols; j++) {{
+                    float v = arena[at_view(d.a, row, j)];
+                    ms += v * v;
+                    dot += arena[at_view(d.c, row, j)] * arena[at_view(d.b, 0u, j)] * v;
+                }}
+                float inv = {t.rsqrt("ms / float(d.a.cols) + d.p3")};
+                float mean_dot = dot / float(d.a.cols);
+                float dyw = arena[at_view(d.c, row, col)] * arena[at_view(d.b, 0u, col)];
+                value = (dyw - x * mean_dot * inv * inv) * inv;
+            }}
+        }} else if (op == 35u || op == 36u) {{
+            {u} T = d.count;
+            {u} Dh = d.aux_index;
+            {u} half_d = Dh / 2u;
+            {u} pos = row % T;
+            {u} h_off = (col / Dh) * Dh;
+            {u} local_c = col - h_off;
+            {u} pair_i = (local_c < half_d) ? local_c : (local_c - half_d);
+            float freq = {t.exp("(-2.0f * float(pair_i) / float(Dh)) * " + t.log("d.p0")) if t.float_suffix else t.exp("(-2.0 * float(pair_i) / float(Dh)) * " + t.log("d.p0"))};
+            float ang = float(pos) * freq;
+            float ca = {t.cos("ang")};
+            float sa = {t.sin("ang")};
+            float x0 = arena[at_view(d.a, row, h_off + pair_i)];
+            float x1 = arena[at_view(d.a, row, h_off + pair_i + half_d)];
+            if (op == 35u) {{
+                value = (local_c < half_d) ? (x0 * ca - x1 * sa) : (x0 * sa + x1 * ca);
+            }} else {{
+                value = (local_c < half_d) ? (x0 * ca + x1 * sa) : (-x0 * sa + x1 * ca);
             }}
         }}
     }}
