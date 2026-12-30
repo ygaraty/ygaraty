@@ -38,6 +38,12 @@ def build_parser():
         help="Path to a recipe file (.json, .toml, or .py[:symbol]) describing the model",
     )
     parser.add_argument(
+        "--distribution",
+        choices=["local", "diloco", "pipeline"],
+        default="local",
+        help="Parallelism strategy: local (in-process), diloco (data-parallel LAN/WAN), or pipeline (1F1B stages)",
+    )
+    parser.add_argument(
         "--config",
         type=Path,
         help="JSON model config; defaults to a tiny Transformer",
@@ -76,8 +82,105 @@ def build_parser():
     return parser
 
 
+def _extract_distribution(argv: list[str]) -> tuple[str | None, list[str]]:
+    """Extract `--distribution <mode>` or `--distribution=<mode>` without parsing other flags."""
+    dist: str | None = None
+    rest: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--distribution" and i + 1 < len(argv):
+            dist = argv[i + 1].strip().lower()
+            i += 2
+            continue
+        if tok.startswith("--distribution="):
+            dist = tok.split("=", 1)[1].strip().lower()
+            i += 1
+            continue
+        rest.append(tok)
+        i += 1
+    return dist, rest
+
+
+def _run_declarative_local(loaded, *, rounds: int, local_steps: int) -> int:
+    """Execute any declarative recipe directly via its compiled ShapeTape StepPlan."""
+    import subprocess
+
+    from ygaraty.backends.native.training.executor import (
+        NativeTrainingExecutor,
+        is_native_training_available,
+    )
+    from ygaraty.runtime.local import execute_plan
+
+    plan, weights, moments = loaded.to_step_plan(seed=2026)
+    ex = None
+    if is_native_training_available():
+        try:
+            ex = NativeTrainingExecutor(mixed_precision=False)
+        except (RuntimeError, OSError, subprocess.CalledProcessError):
+            ex = None
+
+    all_losses: list[float] = []
+    backend_used = "cpu"
+    try:
+        if ex is not None:
+            backend_used = ex.backend
+            for _ in range(rounds):
+                weights, moments, round_losses, _ = ex.run_round(
+                    [plan] * local_steps, weights, moments
+                )
+                all_losses.extend(float(x) for x in round_losses)
+        else:
+            for _ in range(rounds * local_steps):
+                env = dict(plan.constants)
+                for name, pid in plan.parameters.items():
+                    env[pid] = weights[name].astype(np.float64)
+                for kind in ("m", "v"):
+                    for name, sid in plan.state_parameters[kind].items():
+                        env[sid] = moments[kind][name].astype(np.float64)
+                out = execute_plan(plan.tasks, env, [plan.loss, *plan.updates.values()])
+                all_losses.append(float(out[plan.loss].item()))
+                weights = {
+                    n: out[plan.updates[pid]].astype(np.float32)
+                    for n, pid in plan.parameters.items()
+                }
+                moments = {
+                    kind: {
+                        n: out[plan.updates[sid]].astype(np.float32)
+                        for n, sid in plan.state_parameters[kind].items()
+                    }
+                    for kind in ("m", "v")
+                }
+    finally:
+        if ex is not None:
+            ex.close()
+
+    print(
+        json.dumps(
+            {
+                "model": loaded.name,
+                "distribution": "local",
+                "backend": backend_used,
+                "rounds": rounds,
+                "local_steps": local_steps,
+                "losses": all_losses,
+            }
+        )
+    )
+    return 0
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    dist, forwarded = _extract_distribution(argv)
+    if dist == "diloco":
+        from .native_cli import main_diloco
+
+        return main_diloco(forwarded)
+    if dist == "pipeline":
+        from .native_cli import main_pipeline
+
+        return main_pipeline(forwarded)
     if argv and argv[0] == "lan":
         from .lan import main as lan
 
@@ -110,6 +213,10 @@ def main(argv=None):
         from ygaraty.training.recipe_loader import load_recipe_file
 
         loaded = load_recipe_file(args.recipe)
+        if loaded.is_declarative() and not args.portable and not args.export_round and not args.batch and not args.weights:
+            return _run_declarative_local(
+                loaded, rounds=args.rounds, local_steps=args.local_steps
+            )
         recipe = loaded.to_local_recipe(
             learning_rate=args.learning_rate,
             tile_size=args.tile_size,

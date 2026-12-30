@@ -304,13 +304,26 @@ def build_shape_tape_from_spec(
                 rows, seq_len = _rows_for_input(raw_inputs[inp_key])
                 if seq_len is not None and inp_key in ("src_tokens", "source", "src"):
                     inferred_src_seq_len = seq_len
-                w_name = _next_name(prefix, lname, "tok_emb")
-                w = tape.declare(
-                    w_name,
-                    (vocab, dim),
-                    dict(kind="normal", std=1.0 / math.sqrt(dim)),
-                    parameter=True,
-                )
+                tie = layer.get("tie")
+                if tie is not None:
+                    w = str(tie)
+                    if w not in tape.shapes:
+                        raise ValueError(
+                            f"embedding tie={w!r} references undeclared parameter; "
+                            f"declared parameters: {tape.parameters}"
+                        )
+                    if tape.shapes[w] != (vocab, dim):
+                        raise ValueError(
+                            f"embedding tie={w!r} shape {tape.shapes[w]} != {(vocab, dim)}"
+                        )
+                else:
+                    w_name = _next_name(prefix, lname, "tok_emb")
+                    w = tape.declare(
+                        w_name,
+                        (vocab, dim),
+                        dict(kind="normal", std=1.0 / math.sqrt(dim)),
+                        parameter=True,
+                    )
                 if ids_override and inp_key in ids_override:
                     ids = np.asarray(ids_override[inp_key], dtype=np.int64).ravel()
                 else:
@@ -409,13 +422,31 @@ def build_shape_tape_from_spec(
                 out_dim = int(layer["out"])
                 use_bias = bool(layer.get("bias", True))
                 base = lname or f"linear{idx}"
-                w = tape.declare(
-                    _next_name(prefix, f"{base}_w" if use_bias else base, f"linear{idx}_w"),
-                    (in_dim, out_dim),
-                    dict(kind="normal", std=1.0 / math.sqrt(in_dim)),
-                    parameter=True,
-                )
-                h = tape.matmul(h, w)
+                tie = layer.get("tie")
+                if tie is not None:
+                    w = str(tie)
+                    if w not in tape.shapes:
+                        raise ValueError(
+                            f"linear tie={w!r} references undeclared parameter; "
+                            f"declared parameters: {tape.parameters}"
+                        )
+                    w_shape = tape.shapes[w]
+                    if w_shape == (in_dim, out_dim):
+                        w_eff = w
+                    elif w_shape == (out_dim, in_dim):
+                        w_eff = tape.transpose(w)
+                    else:
+                        raise ValueError(
+                            f"linear tie={w!r} shape {w_shape} incompatible with ({in_dim}, {out_dim})"
+                        )
+                else:
+                    w_eff = tape.declare(
+                        _next_name(prefix, f"{base}_w" if use_bias else base, f"linear{idx}_w"),
+                        (in_dim, out_dim),
+                        dict(kind="normal", std=1.0 / math.sqrt(in_dim)),
+                        parameter=True,
+                    )
+                h = tape.matmul(h, w_eff)
                 if use_bias:
                     b = tape.declare(
                         _next_name(prefix, f"{base}_b", f"linear{idx}_b"),

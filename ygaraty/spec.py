@@ -99,6 +99,7 @@ class Embedding(LayerSpec):
     input: str = "tokens"
     name: str | None = None
     padding_idx: int | None = None
+    tie: str | None = None
     wire_out: str | None = None
 
     def __post_init__(self) -> None:
@@ -116,6 +117,8 @@ class Embedding(LayerSpec):
             d["name"] = self.name
         if self.padding_idx is not None:
             d["padding_idx"] = int(self.padding_idx)
+        if self.tie is not None:
+            d["tie"] = self.tie
         return _attach_wires(d, None, self.wire_out)
 
 
@@ -124,6 +127,7 @@ class Linear(LayerSpec):
     out: int
     bias: bool = True
     name: str | None = None
+    tie: str | None = None
     wire_in: str | None = None
     wire_out: str | None = None
 
@@ -135,6 +139,8 @@ class Linear(LayerSpec):
         d: dict[str, Any] = {"op": "linear", "out": int(self.out), "bias": bool(self.bias)}
         if self.name is not None:
             d["name"] = self.name
+        if self.tie is not None:
+            d["tie"] = self.tie
         return _attach_wires(d, self.wire_in, self.wire_out)
 
 
@@ -580,6 +586,7 @@ def layer_from_dict(data: Mapping[str, Any]) -> LayerSpec:
             input=str(data.get("input", "tokens")),
             name=data.get("name"),
             padding_idx=data.get("padding_idx"),
+            tie=str(data["tie"]) if data.get("tie") is not None else None,
             wire_out=w_out,
         )
     if op == "linear":
@@ -587,6 +594,7 @@ def layer_from_dict(data: Mapping[str, Any]) -> LayerSpec:
             out=int(data["out"]),
             bias=bool(data.get("bias", True)),
             name=data.get("name"),
+            tie=str(data["tie"]) if data.get("tie") is not None else None,
             wire_in=w_in,
             wire_out=w_out,
         )

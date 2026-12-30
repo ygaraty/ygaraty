@@ -327,21 +327,25 @@ ygaraty join --runtime native --slot 0
 Training recipes are explicit declarative `.json` / `.toml` files (declaring `inputs`, `layers` with `repeat` and `residual` blocks, `loss`, and `optimizer` — lowered straight onto a `ShapeTape` via `build_shape_tape_from_spec`) or Python `.py[:symbol]` files:
 
 ```sh
-# Native Metal / Vulkan / ROCm HIP Transformer DiLoCo over chunked YGT1 TCP
-ygaraty train diloco --recipe recipes/causal_lm_tiny.json --workers 2 --rounds 4 --local-steps 8
+# Local pure ShapeTape training (runs compiled StepPlan on Metal/Vulkan/HIP or CPU)
+ygaraty train --recipe recipes/llama_tiny.json --distribution local --rounds 2 --local-steps 4
 
-# Multi-stage 1F1B Pipeline Transformer
-ygaraty train pipeline --recipe recipes/causal_lm_100m.json --num-stages 2 --stage 0
+# Data-parallel DiLoCo over chunked YGT1 TCP
+ygaraty train --recipe recipes/causal_lm_tiny.json --distribution diloco --workers 2 --rounds 4 --local-steps 8
 
-# Emit an Alpa-style cluster plan for any recipe file
+# Multi-stage 1F1B Pipeline parallelism
+ygaraty train --recipe recipes/causal_lm_100m.json --distribution pipeline --num-stages 2 --stage 0
+
+# Orthogonal dry-run planner (emit Alpa or generic ShapeTape stage plan without training)
 ygaraty train plan --recipe recipes/causal_lm_100m.json
+ygaraty train plan --recipe recipes/convnet_fashion_mnist.json --devices-per-island 2
 
-# Browser WebGPU + native contributor transactional DiLoCo
+# Orthogonal session server (invite remote browser WebGPU or native contributors via token)
 ygaraty train serve --recipe recipes/convnet_fashion_mnist.json --num-workers 2 --open-browser
 ygaraty train contribute --url http://127.0.0.1:8000 --token <TOKEN> --backend auto
 
-# Custom Python Tape recipe file (`.py` or `.py:symbol`)
-ygaraty train --recipe recipes/custom_mlp_tape.py --workers 2 --rounds 2
+# Custom Python ModelSpec / Tape recipe file (`.py` or `.py:symbol`)
+ygaraty train --recipe recipes/custom_lm_spec.py --distribution diloco --workers 2 --rounds 2
 ```
 
 You can also inspect or differentiate any declarative recipe directly in Python:

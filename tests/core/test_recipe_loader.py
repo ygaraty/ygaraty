@@ -213,6 +213,91 @@ class FileBasedRecipeLoaderTests(unittest.TestCase):
         self.assertEqual(compiled.tape.shapes[compiled.output], (2, 16))
         self.assertEqual(len(compiled.tape.gradients), 0)
 
+    def test_weight_tying_on_embedding_and_transposed_lm_head(self):
+        from ygaraty.spec import (
+            CrossEntropy,
+            Embedding,
+            Input,
+            Linear,
+            ModelSpec,
+            RMSNorm,
+        )
+
+        model = ModelSpec(
+            name="tied-lm",
+            inputs={
+                "tokens": Input((2, 8), dtype="int32"),
+                "targets": Input((2, 8), dtype="int32"),
+            },
+            layers=[
+                Embedding(vocab=32, dim=16, input="tokens", name="tok_emb"),
+                RMSNorm(name="norm_f"),
+                Linear(out=32, bias=False, tie="tok_emb", name="lm_head"),
+            ],
+            loss=CrossEntropy(targets="targets"),
+        )
+        self.assertEqual(model, ModelSpec.from_dict(model.to_dict()))
+        compiled = model.compile(backward=True)
+        # Only tok_emb and norm_f_w exist (no duplicate lm_head parameter)
+        self.assertEqual(compiled.parameters, ("tok_emb", "norm_f_w"))
+        self.assertIn("tok_emb", compiled.tape.gradients)
+
+    def test_train_cli_distribution_flag_routing_and_local_execution(self):
+        from unittest.mock import patch
+
+        from ygaraty.training.__main__ import main as train_main
+
+        with patch("ygaraty.training.native_cli.main_diloco", return_value=0) as m_diloco:
+            rc = train_main(
+                ["--recipe", "recipes/causal_lm_tiny.json", "--distribution", "diloco", "--rounds", "1"]
+            )
+            self.assertEqual(rc, 0)
+            m_diloco.assert_called_once_with(
+                ["--recipe", "recipes/causal_lm_tiny.json", "--rounds", "1"]
+            )
+
+        with patch("ygaraty.training.native_cli.main_pipeline", return_value=0) as m_pipe:
+            rc = train_main(
+                ["--recipe", "recipes/causal_lm_100m.json", "--distribution=pipeline", "--stage", "0"]
+            )
+            self.assertEqual(rc, 0)
+            m_pipe.assert_called_once_with(
+                ["--recipe", "recipes/causal_lm_100m.json", "--stage", "0"]
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "mlp.json"
+            p.write_text(
+                json.dumps(
+                    {
+                        "name": "tiny-local-mlp",
+                        "inputs": {
+                            "x": {"dtype": "float32", "shape": [2, 4]},
+                            "targets": {"dtype": "float32", "shape": [2, 2]},
+                        },
+                        "layers": [
+                            {"op": "linear", "out": 4, "bias": True, "name": "fc0"},
+                            {"op": "relu"},
+                            {"op": "linear", "out": 2, "bias": True, "name": "fc1"},
+                        ],
+                        "loss": {"op": "mse", "targets": "targets"},
+                        "optimizer": {"kind": "sgd", "lr": 0.01},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = train_main(
+                    ["--recipe", str(p), "--distribution", "local", "--rounds", "1", "--local-steps", "2"]
+                )
+            self.assertEqual(rc, 0)
+            res = json.loads(buf.getvalue())
+            self.assertEqual(res["model"], "tiny-local-mlp")
+            self.assertEqual(res["distribution"], "local")
+            self.assertEqual(len(res["losses"]), 2)
+
+
 
 
 if __name__ == "__main__":
