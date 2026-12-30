@@ -687,10 +687,14 @@ def run_worker_node(
     wire_dtype: str = "f32le",
     spec: TransformerTierSpec | None = None,
     batch_sampler=None,
+    step_plan_builder=None,
 ) -> dict:
     """Connect to the LAN DiLoCo coordinator and execute local GPU rounds."""
     spec = spec or TIERS[tier]
-    plan, weights, moments = build_transformer_step_plan(spec, seed=seed)
+    if step_plan_builder is not None:
+        plan, weights, moments = step_plan_builder(seed)
+    else:
+        plan, weights, moments = build_transformer_step_plan(spec, seed=seed)
     ex = MetalTrainingExecutor(mixed_precision=mixed_precision)
     try:
         compiled = ex.compile_step_schedule(plan, weights, moments)
@@ -862,12 +866,16 @@ def run_coordinator(
     timeout: float = 3600.0,
     on_listen=None,
     on_round=None,
+    step_plan_builder=None,
 ) -> dict:
     """Coordinate a live LAN DiLoCo Transformer session over fresh-socket YGT1 TCP."""
     import sys
 
     spec = spec or TIERS[tier]
-    _, weights, moments = build_transformer_step_plan(spec, seed=seed)
+    if step_plan_builder is not None:
+        _, weights, moments = step_plan_builder(seed)
+    else:
+        _, weights, moments = build_transformer_step_plan(spec, seed=seed)
     param_count = sum(a.size for a in weights.values())
     outer_vel = {k: np.zeros_like(v, dtype=np.float32) for k, v in weights.items()}
     start_round = 1
@@ -905,7 +913,10 @@ def run_coordinator(
         enc_layers=spec.enc_layers,
         src_seq_len=spec.src_seq_len,
     )
-    eval_plan, _, _ = build_transformer_step_plan(eval_spec, seed=seed)
+    if step_plan_builder is not None:
+        eval_plan, _, _ = step_plan_builder(seed)
+    else:
+        eval_plan, _, _ = build_transformer_step_plan(eval_spec, seed=seed)
     eval_ex = MetalTrainingExecutor(mixed_precision=True)
     eval_compiled = eval_ex.compile_step_schedule(eval_plan, weights, moments)
 

@@ -77,6 +77,17 @@ class LoadedRecipe:
             targets_override=targets_override,
         )
 
+    def to_step_plan(self, *, seed: int = 2026, dtype: Any = None):
+        """Lower a declarative recipe directly to a native ``(StepPlan, weights, moments)``."""
+        import numpy as np
+
+        from ygaraty.compiler.graph.declarative import lower_shape_tape_to_step_plan
+
+        compiled = self.to_shape_tape(backward=True)
+        return lower_shape_tape_to_step_plan(
+            compiled, seed=seed, dtype=np.float32 if dtype is None else dtype
+        )
+
     def _normalized_spec_dict(self, cfg: dict[str, Any]) -> dict[str, Any]:
         """If ``cfg`` is a declarative layer-by-layer graph, compile & validate it on ShapeTape."""
         from ygaraty.compiler.graph.declarative import (

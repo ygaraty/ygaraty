@@ -34,3 +34,35 @@ class Task:
 
     def describe(self):
         return asdict(self)
+
+
+@dataclass
+class StepPlan:
+    tasks: list
+    constants: dict
+    parameters: dict
+    updates: dict
+    loss: str
+    step: int
+    state_parameters: dict | None = None
+
+    def describe(self):
+        """Portable data-only plan; weights and moments are sent once per
+        round."""
+        return dict(
+            tasks=[t.describe() for t in self.tasks],
+            constants={
+                k: dict(shape=list(a.shape), data=a.ravel().tolist())
+                for k, a in self.constants.items()
+            },
+            parameters=self.parameters,
+            updates=self.updates,
+            loss=self.loss,
+            step=self.step,
+            **(
+                {"state_parameters": self.state_parameters}
+                if self.state_parameters is not None
+                else {}
+            ),
+        )
+

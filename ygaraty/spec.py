@@ -20,6 +20,7 @@ from ygaraty.compiler.graph.declarative import (
     CompiledDeclarativeTape,
     build_shape_tape_from_spec,
     init_weights_from_tape,
+    lower_shape_tape_to_step_plan,
 )
 
 _VALID_ACTIVATIONS = frozenset({"relu", "sigmoid", "tanh", "softmax"})
@@ -669,6 +670,12 @@ class ModelSpec:
     ) -> dict[str, np.ndarray]:
         """Compile and deterministically initialize all parameters."""
         return init_weights_from_tape(self.compile(backward=False), seed=seed, dtype=dtype)
+
+    def to_step_plan(self, *, seed: int = 2026, dtype: Any = np.float32):
+        """Compile and lower directly to a native ``(StepPlan, weights, moments)``."""
+        return lower_shape_tape_to_step_plan(
+            self.compile(backward=True), seed=seed, dtype=dtype
+        )
 
 
 __all__ = [

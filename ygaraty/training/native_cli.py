@@ -78,10 +78,14 @@ def main_diloco(argv: list[str] | None = None) -> int:
     p.add_argument("--seed", type=int, default=2026)
     args = p.parse_args(argv)
 
+    step_plan_builder = None
     if args.recipe:
         from ygaraty.training.recipe_loader import load_recipe_file
 
-        spec = load_recipe_file(args.recipe).to_transformer_tier_spec()
+        loaded = load_recipe_file(args.recipe)
+        spec = loaded.to_transformer_tier_spec()
+        if loaded.is_declarative():
+            step_plan_builder = lambda seed: loaded.to_step_plan(seed=seed)  # noqa: E731
     else:
         spec = TIERS[args.tier]
 
@@ -95,6 +99,7 @@ def main_diloco(argv: list[str] | None = None) -> int:
             seed=args.seed,
             mixed_precision=not args.fp32,
             wire_dtype=args.wire_dtype,
+            step_plan_builder=step_plan_builder,
         )
         print(json.dumps(rep, indent=2))
         return 0
@@ -123,6 +128,7 @@ def main_diloco(argv: list[str] | None = None) -> int:
                         seed=args.seed,
                         mixed_precision=not args.fp32,
                         wire_dtype=args.wire_dtype,
+                        step_plan_builder=step_plan_builder,
                     )
                 except Exception as exc:
                     local_err.append(exc)
@@ -145,6 +151,7 @@ def main_diloco(argv: list[str] | None = None) -> int:
         seed=args.seed,
         wire_dtype=args.wire_dtype,
         on_listen=on_listen,
+        step_plan_builder=step_plan_builder,
     )
     for t in local_thread:
         t.join(15.0)

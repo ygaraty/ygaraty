@@ -486,3 +486,112 @@ def init_weights_from_tape(
             arr = rng.normal(0.0, std, shape).astype(dtype)
         weights[p] = arr
     return weights
+
+
+def lower_shape_tape_to_step_plan(
+    compiled: CompiledDeclarativeTape,
+    *,
+    seed: int = 2026,
+    dtype: Any = np.float32,
+):
+    """Lower any differentiable ``CompiledDeclarativeTape`` directly to a native ``StepPlan``.
+
+    Produces a whole-tensor ``Task`` DAG (forward + reverse-mode backward +
+    AdamW / Muon / SGD optimizer updates) ready for ``NativeTrainingExecutor``
+    (Metal, Vulkan, ROCm/HIP) or CPU ``execute_plan``.
+    """
+    from ygaraty.compiler.graph.optimizer import append_whole_tensor_optimizer
+    from ygaraty.compiler.graph.tasks import Input as TaskInput
+    from ygaraty.compiler.graph.tasks import StepPlan, Task
+
+    if compiled.loss is None:
+        raise ValueError(
+            f"Recipe {compiled.name!r} has no 'loss' and cannot be lowered to a training StepPlan"
+        )
+
+    tape = compiled.tape
+    if tape.loss is None:
+        tape.backward(compiled.loss, input_gradients=False)
+
+    tasks: list[Task] = [
+        Task(
+            node.id,
+            node.op,
+            [TaskInput(inp) for inp in node.inputs],
+            tuple(node.shape),
+            dict(node.attrs),
+        )
+        for node in tape.nodes
+    ]
+
+    weights = init_weights_from_tape(compiled, seed=seed, dtype=dtype)
+    param_set = set(compiled.parameters)
+    constants: dict[str, np.ndarray] = {}
+    for name, meta in tape.values.items():
+        if name in param_set:
+            continue
+        if isinstance(meta, Mapping) and meta.get("kind") == "constant":
+            constants[name] = np.asarray(meta["data"], dtype=dtype)
+        elif isinstance(meta, Mapping) and "shape" in meta:
+            constants[name] = np.zeros(tuple(meta["shape"]), dtype=dtype)
+
+    parameters = {p: p for p in compiled.parameters}
+    grads = {p: tape.gradients[p] for p in compiled.parameters if p in tape.gradients}
+
+    opt = compiled.optimizer_spec or {}
+    opt_kind = str(opt.get("kind", opt.get("optimizer", "adam"))).strip().lower()
+    if opt_kind == "adamw":
+        opt_kind = "adam"
+    lr = float(opt.get("lr", opt.get("learning_rate", 1e-3)))
+    weight_decay = float(opt.get("weight_decay", 0.0))
+    clip_norm = float(opt.get("clip_norm", 0.0))
+    muon_lr_mult = float(opt.get("muon_lr_mult", 20.0))
+    muon_momentum = float(opt.get("muon_momentum", 0.95))
+    muon_ns_steps = int(opt.get("muon_ns_steps", opt.get("muon_steps", 5)))
+
+    raw_state_params = {
+        "m": {p: f"adam_m_{p}" for p in compiled.parameters},
+        "v": {p: f"adam_v_{p}" for p in compiled.parameters},
+    }
+    updates = append_whole_tensor_optimizer(
+        tasks,
+        {p: weights[p].shape for p in compiled.parameters},
+        parameters,
+        raw_state_params,
+        grads,
+        learning_rate=lr,
+        optimizer=opt_kind,
+        beta1=float(opt.get("beta1", 0.9)),
+        beta2=float(opt.get("beta2", 0.98)),
+        epsilon=float(opt.get("epsilon", 1e-8)),
+        weight_decay=weight_decay,
+        clip_norm=clip_norm,
+        step=1,
+        muon_momentum=muon_momentum,
+        muon_ns_steps=muon_ns_steps,
+        muon_lr_mult=muon_lr_mult,
+    )
+
+    state_parameters = {
+        kind: {
+            p: sid
+            for p, sid in raw_state_params[kind].items()
+            if sid in updates
+        }
+        for kind in ("m", "v")
+    }
+    moments = {
+        kind: {p: np.zeros_like(weights[p]) for p in state_parameters[kind]}
+        for kind in ("m", "v")
+    }
+    plan = StepPlan(
+        tasks,
+        constants,
+        parameters,
+        updates,
+        compiled.loss,
+        1,
+        state_parameters,
+    )
+    return plan, weights, moments
+
