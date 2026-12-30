@@ -1,0 +1,13 @@
+{
+  "kind": "causal_lm",
+  "name": "tiny-causal-lm",
+  "layers": 2,
+  "hidden": 128,
+  "ffn": 512,
+  "heads": 4,
+  "vocab": 1024,
+  "batch": 4,
+  "seq_len": 64,
+  "lr": 0.001,
+  "optimizer": "adam"
+}

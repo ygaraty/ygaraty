@@ -32,6 +32,12 @@ def build_parser():
         help="Updates per round (typically 100–500 in larger experiments)",
     )
     parser.add_argument(
+        "--recipe",
+        type=str,
+        default=None,
+        help="Path to a recipe file (.json, .toml, or .py[:symbol]) describing the model",
+    )
+    parser.add_argument(
         "--config",
         type=Path,
         help="JSON model config; defaults to a tiny Transformer",
@@ -100,25 +106,36 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.rounds < 1 or args.workers < 1:
         parser.error("rounds and workers must be positive")
-    config = (
-        json.loads(args.config.read_text())
-        if args.config
-        else dict(
-            vocab=16,
-            embedding=8,
-            hidden=16,
-            layers=1,
-            heads=2,
-            max_length=8,
-            dropout=0.0,
+    if args.recipe:
+        from ygaraty.training.recipe_loader import load_recipe_file
+
+        loaded = load_recipe_file(args.recipe)
+        recipe = loaded.to_local_recipe(
+            learning_rate=args.learning_rate,
+            tile_size=args.tile_size,
+            portable=args.portable or bool(args.export_round),
         )
-    )
-    recipe = TransformerRecipe(
-        config,
-        learning_rate=args.learning_rate,
-        tile_size=args.tile_size,
-        portable=args.portable or bool(args.export_round),
-    )
+        config = dict(getattr(recipe, "config", loaded.config))
+    else:
+        config = (
+            json.loads(args.config.read_text())
+            if args.config
+            else dict(
+                vocab=16,
+                embedding=8,
+                hidden=16,
+                layers=1,
+                heads=2,
+                max_length=8,
+                dropout=0.0,
+            )
+        )
+        recipe = TransformerRecipe(
+            config,
+            learning_rate=args.learning_rate,
+            tile_size=args.tile_size,
+            portable=args.portable or bool(args.export_round),
+        )
     if args.weights:
         with np.load(args.weights, allow_pickle=False) as file:
             weights = {

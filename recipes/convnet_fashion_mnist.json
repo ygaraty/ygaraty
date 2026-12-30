@@ -1,0 +1,12 @@
+{
+  "kind": "convnet",
+  "name": "fashion-mnist-convnet",
+  "dataset": "fashion-mnist",
+  "channels": [8, 16, 16],
+  "batch_size": 8,
+  "learning_rate": 0.001,
+  "optimizer": "muon",
+  "muon_learning_rate": 0.02,
+  "muon_momentum": 0.95,
+  "muon_steps": 5
+}

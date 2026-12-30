@@ -81,6 +81,12 @@ async def serve(session, host, port, share, open_browser):
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--recipe",
+        type=str,
+        default=None,
+        help="Path to a recipe file (.json, .toml, or .py[:symbol]) describing the model & optimizer",
+    )
+    parser.add_argument(
         "--dataset", choices=tuple(SOURCES), default="fashion-mnist"
     )
     parser.add_argument(
@@ -133,12 +139,20 @@ def main(argv=None):
     try:
         if not 1 <= args.port <= 65535:
             raise ValueError("Port must be between 1 and 65535")
-        config = TrainingConfig(
-            **{
-                name: getattr(args, name)
-                for name in TrainingConfig.__dataclass_fields__
-            }
-        )
+        cfg_kwargs = {
+            name: getattr(args, name)
+            for name in TrainingConfig.__dataclass_fields__
+        }
+        if args.recipe:
+            from ygaraty.training.recipe_loader import load_recipe_file
+
+            overrides = load_recipe_file(args.recipe).serve_overrides()
+            for key, val in overrides.items():
+                if key == "dataset":
+                    args.dataset = val
+                elif key in cfg_kwargs:
+                    cfg_kwargs[key] = val
+        config = TrainingConfig(**cfg_kwargs)
         if args.share:
             from ygaraty.backends.webgpu.sharing import PublicTunnel
 

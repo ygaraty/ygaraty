@@ -255,14 +255,20 @@ ygaraty join --runtime native --slot 0
 
 ```sh
 # Native Metal / Vulkan / ROCm HIP Transformer DiLoCo over chunked YGT1 TCP
-ygaraty train diloco --tier tiny --workers 2 --rounds 4 --local-steps 8
+ygaraty train diloco --recipe recipes/causal_lm_tiny.json --workers 2 --rounds 4 --local-steps 8
 
 # Multi-stage 1F1B Pipeline Transformer
-ygaraty train pipeline --stages 2 --stage 0
+ygaraty train pipeline --recipe recipes/causal_lm_100m.json --num-stages 2 --stage 0
+
+# Emit an Alpa-style cluster plan for any recipe file
+ygaraty train plan --recipe recipes/causal_lm_100m.json
 
 # Browser WebGPU + native contributor transactional DiLoCo
-ygaraty train serve --dataset fashion-mnist --num-workers 2 --optimizer muon --open-browser
+ygaraty train serve --recipe recipes/convnet_fashion_mnist.json --num-workers 2 --open-browser
 ygaraty train contribute --url http://127.0.0.1:8000 --token <TOKEN> --backend auto
+
+# Custom Python Tape recipe file (`.py` or `.py:symbol`)
+ygaraty train --recipe recipes/custom_mlp_tape.py --workers 2 --rounds 2
 ```
 
 ---
