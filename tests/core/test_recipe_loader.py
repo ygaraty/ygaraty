@@ -117,6 +117,103 @@ class FileBasedRecipeLoaderTests(unittest.TestCase):
         )
         self.assertTrue(args.recipe.endswith("convnet_fashion_mnist.json"))
 
+    def test_declarative_bundled_recipes_compile_to_shape_tape(self):
+        if not RECIPES_DIR.is_dir():
+            self.skipTest("Bundled recipes/ directory not present in isolated wheel")
+
+        from ygaraty.compiler.graph.declarative import init_weights_from_tape
+
+        tiny = load_recipe_file(RECIPES_DIR / "causal_lm_tiny.json")
+        self.assertTrue(tiny.is_declarative())
+        compiled = tiny.to_shape_tape(backward=True)
+        self.assertIsNotNone(compiled.loss)
+        self.assertEqual(compiled.tape.shapes[compiled.output], (4 * 64, 1024))
+        self.assertEqual(compiled.tape.shapes[compiled.loss], (1, 1))
+        self.assertEqual(compiled.summary["layers"], 2)
+        self.assertEqual(compiled.summary["hidden"], 128)
+        self.assertEqual(compiled.summary["ffn"], 512)
+        self.assertEqual(compiled.summary["heads"], 4)
+        self.assertEqual(compiled.summary["vocab"], 1024)
+        # Every declared parameter must have a gradient after backward=True
+        for p in compiled.parameters:
+            self.assertIn(p, compiled.tape.gradients)
+        weights = init_weights_from_tape(compiled, seed=7)
+        self.assertEqual(set(weights), set(compiled.parameters))
+
+        conv = load_recipe_file(RECIPES_DIR / "convnet_fashion_mnist.json")
+        self.assertTrue(conv.is_declarative())
+        conv_tape = conv.to_shape_tape(backward=True)
+        self.assertEqual(conv_tape.tape.shapes[conv_tape.output], (8, 10))
+        self.assertEqual(conv_tape.summary["channels"], [8, 16, 16])
+        for p in conv_tape.parameters:
+            self.assertIn(p, conv_tape.tape.gradients)
+
+    def test_declarative_custom_mlp_mse_executes_forward_and_backward_on_cpu(self):
+        import numpy as np
+
+        from ygaraty.compiler.graph.declarative import (
+            build_shape_tape_from_spec,
+            init_weights_from_tape,
+        )
+        from ygaraty.compiler.graph.plan import split
+        from ygaraty.runtime.local import execute_plan
+
+        spec = {
+            "name": "custom-mlp-regressor",
+            "inputs": {
+                "x": {"dtype": "float32", "shape": [4, 6]},
+                "targets": {"dtype": "float32", "shape": [4, 2]},
+            },
+            "layers": [
+                {"op": "linear", "out": 8, "bias": True, "name": "fc1"},
+                {"op": "relu"},
+                {"op": "linear", "out": 2, "bias": True, "name": "fc2"},
+            ],
+            "loss": {"op": "mse", "targets": "targets"},
+            "optimizer": {"kind": "sgd", "lr": 0.01},
+        }
+        compiled = build_shape_tape_from_spec(spec, backward=True)
+        tasks = split(compiled.tape, tile_size=16)
+
+        rng = np.random.default_rng(123)
+        values = init_weights_from_tape(compiled, seed=123, dtype=np.float64)
+        values["x"] = rng.normal(size=(4, 6))
+        values["targets"] = rng.normal(size=(4, 2))
+        # Seed scalar constant used by backward
+        for name, meta in compiled.tape.values.items():
+            if name not in values and meta.get("kind") == "constant":
+                values[name] = np.asarray(meta["data"], dtype=np.float64)
+
+        grads = [compiled.tape.gradients[p] for p in compiled.parameters]
+        res = execute_plan(tasks, values, [compiled.loss, *grads])
+        loss_val = float(res[compiled.loss].item())
+        self.assertGreater(loss_val, 0.0)
+        for p, g in zip(compiled.parameters, grads):
+            self.assertEqual(res[g].shape, compiled.tape.shapes[p])
+
+    def test_declarative_inference_only_recipe_without_loss(self):
+        from ygaraty.compiler.graph.declarative import build_shape_tape_from_spec
+
+        spec = {
+            "name": "inference-only-block",
+            "inputs": {"x": {"dtype": "float32", "shape": [2, 16]}},
+            "layers": [
+                {
+                    "op": "residual",
+                    "layers": [
+                        {"op": "layer_norm", "name": "ln"},
+                        {"op": "linear", "out": 16, "bias": False, "name": "proj"},
+                    ],
+                },
+                {"op": "softmax"},
+            ],
+        }
+        compiled = build_shape_tape_from_spec(spec, backward=False)
+        self.assertIsNone(compiled.loss)
+        self.assertEqual(compiled.tape.shapes[compiled.output], (2, 16))
+        self.assertEqual(len(compiled.tape.gradients), 0)
+
+
 
 if __name__ == "__main__":
     unittest.main()

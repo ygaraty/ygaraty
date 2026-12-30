@@ -26,6 +26,76 @@ class LoadedRecipe:
     config: dict[str, Any]
     python_obj: Any = None
 
+    def is_declarative(self) -> bool:
+        from ygaraty.compiler.graph.declarative import is_declarative_graph_spec
+
+        return is_declarative_graph_spec(self.config)
+
+    def to_shape_tape(
+        self,
+        *,
+        backward: bool = False,
+        ids_override: dict[str, Any] | None = None,
+        targets_override: Any = None,
+    ):
+        """Compile a declarative JSON/TOML recipe directly onto a ``ShapeTape``."""
+        from ygaraty.compiler.graph.declarative import (
+            CompiledDeclarativeTape,
+            build_shape_tape_from_spec,
+        )
+
+        if isinstance(self.python_obj, CompiledDeclarativeTape):
+            return self.python_obj
+        if callable(self.python_obj):
+            built = self.python_obj()
+            if isinstance(built, CompiledDeclarativeTape):
+                return built
+            if isinstance(built, dict):
+                return build_shape_tape_from_spec(
+                    built,
+                    backward=backward,
+                    ids_override=ids_override,
+                    targets_override=targets_override,
+                )
+        return build_shape_tape_from_spec(
+            self.config,
+            backward=backward,
+            ids_override=ids_override,
+            targets_override=targets_override,
+        )
+
+    def _normalized_spec_dict(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        """If ``cfg`` is a declarative layer-by-layer graph, compile & validate it on ShapeTape."""
+        from ygaraty.compiler.graph.declarative import (
+            build_shape_tape_from_spec,
+            is_declarative_graph_spec,
+        )
+
+        if not is_declarative_graph_spec(cfg):
+            return cfg
+        compiled = build_shape_tape_from_spec(cfg, backward=False)
+        flat = dict(compiled.summary)
+        opt = compiled.optimizer_spec
+        flat["optimizer"] = str(opt.get("kind", opt.get("optimizer", "adam")))
+        if "lr" in opt or "learning_rate" in opt:
+            flat["lr"] = float(opt.get("lr", opt.get("learning_rate")))
+        for opt_key in (
+            "weight_decay",
+            "clip_norm",
+            "warmup_steps",
+            "lr_schedule",
+            "total_steps",
+            "min_lr_ratio",
+            "muon_lr_mult",
+            "muon_learning_rate",
+            "muon_momentum",
+            "muon_ns_steps",
+            "muon_steps",
+        ):
+            if opt_key in opt:
+                flat[opt_key] = opt[opt_key]
+        return flat
+
     def to_transformer_tier_spec(self):
         from ygaraty.training.lan_diloco_transformer import TransformerTierSpec
 
@@ -36,8 +106,12 @@ class LoadedRecipe:
             if isinstance(built, TransformerTierSpec):
                 return built
             if isinstance(built, dict):
-                return _dict_to_transformer_tier_spec(built, fallback_name=self.name)
-        return _dict_to_transformer_tier_spec(self.config, fallback_name=self.name)
+                return _dict_to_transformer_tier_spec(
+                    self._normalized_spec_dict(built), fallback_name=self.name
+                )
+        return _dict_to_transformer_tier_spec(
+            self._normalized_spec_dict(self.config), fallback_name=self.name
+        )
 
     def to_pipeline_spec(self):
         from ygaraty.training.lan_1f1b_transformer import PipelineModelSpec
@@ -49,8 +123,12 @@ class LoadedRecipe:
             if isinstance(built, PipelineModelSpec):
                 return built
             if isinstance(built, dict):
-                return _dict_to_pipeline_spec(built, fallback_name=self.name)
-        return _dict_to_pipeline_spec(self.config, fallback_name=self.name)
+                return _dict_to_pipeline_spec(
+                    self._normalized_spec_dict(built), fallback_name=self.name
+                )
+        return _dict_to_pipeline_spec(
+            self._normalized_spec_dict(self.config), fallback_name=self.name
+        )
 
     def to_local_recipe(
         self,
@@ -107,10 +185,11 @@ class LoadedRecipe:
             built = self.python_obj()
             if isinstance(built, dict):
                 cfg = built
+        cfg = self._normalized_spec_dict(cfg)
         out: dict[str, Any] = {}
-        if "dataset" in cfg:
+        if "dataset" in cfg and cfg["dataset"]:
             out["dataset"] = str(cfg["dataset"])
-        if "channels" in cfg:
+        if "channels" in cfg and cfg["channels"]:
             out["channels"] = [int(c) for c in cfg["channels"]]
         if "learning_rate" in cfg or "lr" in cfg:
             out["learning_rate"] = float(cfg.get("learning_rate", cfg.get("lr")))
@@ -205,7 +284,7 @@ def load_recipe_file(ref: str | Path) -> LoadedRecipe:
             raise ValueError(f"JSON recipe {path} must be a top-level object")
         return LoadedRecipe(
             source=path.resolve(),
-            kind=str(data.get("kind", "causal_lm")),
+            kind=str(data.get("kind", "declarative" if isinstance(data.get("layers"), list) else "causal_lm")),
             name=str(data.get("name", path.stem)),
             config=data,
         )
@@ -214,7 +293,7 @@ def load_recipe_file(ref: str | Path) -> LoadedRecipe:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
         return LoadedRecipe(
             source=path.resolve(),
-            kind=str(data.get("kind", "causal_lm")),
+            kind=str(data.get("kind", "declarative" if isinstance(data.get("layers"), list) else "causal_lm")),
             name=str(data.get("name", path.stem)),
             config=data,
         )

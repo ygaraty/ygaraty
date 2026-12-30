@@ -324,6 +324,8 @@ ygaraty join --runtime native --slot 0
 
 ### Distributed Training
 
+Training recipes are explicit declarative `.json` / `.toml` files (declaring `inputs`, `layers` with `repeat` and `residual` blocks, `loss`, and `optimizer` — lowered straight onto a `ShapeTape` via `build_shape_tape_from_spec`) or Python `.py[:symbol]` files:
+
 ```sh
 # Native Metal / Vulkan / ROCm HIP Transformer DiLoCo over chunked YGT1 TCP
 ygaraty train diloco --recipe recipes/causal_lm_tiny.json --workers 2 --rounds 4 --local-steps 8
@@ -340,6 +342,15 @@ ygaraty train contribute --url http://127.0.0.1:8000 --token <TOKEN> --backend a
 
 # Custom Python Tape recipe file (`.py` or `.py:symbol`)
 ygaraty train --recipe recipes/custom_mlp_tape.py --workers 2 --rounds 2
+```
+
+You can also inspect or differentiate any declarative recipe directly in Python:
+
+```python
+from ygaraty.training.recipe_loader import load_recipe_file
+
+compiled = load_recipe_file("recipes/causal_lm_tiny.json").to_shape_tape(backward=True)
+print("Parameters:", len(compiled.parameters), "Tape nodes:", len(compiled.tape.nodes))
 ```
 
 ---
