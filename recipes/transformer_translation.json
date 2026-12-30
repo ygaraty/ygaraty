@@ -6,7 +6,8 @@
     "targets": { "dtype": "int32", "shape": [2, 8] }
   },
   "layers": [
-    { "op": "embedding", "input": "src_tokens", "vocab": 16, "dim": 8, "name": "src_emb" },
+    { "op": "embedding", "input": "src_tokens", "vocab": 16, "dim": 8, "name": "tok_emb" },
+    { "op": "rope", "heads": 2, "theta": 10000.0 },
     {
       "repeat": 1,
       "prefix": "e",
@@ -14,8 +15,8 @@
         {
           "op": "residual",
           "layers": [
-            { "op": "layer_norm", "eps": 1e-5, "name": "ln1" },
-            { "op": "mha_causal", "heads": 2, "name": "self_attn" }
+            { "op": "layer_norm", "eps": 1e-5, "name": "ln1", "as": "e_norm1" },
+            { "op": "mha_cross", "in": ["e_norm1", "e_norm1"], "heads": 2, "name": "self_attn" }
           ]
         },
         {
@@ -30,7 +31,8 @@
       ]
     },
     { "op": "layer_norm", "eps": 1e-5, "name": "enc_ln_f", "as": "enc_out" },
-    { "op": "embedding", "input": "tgt_tokens", "vocab": 16, "dim": 8, "name": "tgt_emb" },
+    { "op": "embedding", "input": "tgt_tokens", "vocab": 16, "dim": 8, "tie": "tok_emb" },
+    { "op": "rope", "heads": 2, "theta": 10000.0 },
     {
       "repeat": 1,
       "prefix": "d",
@@ -61,7 +63,7 @@
       ]
     },
     { "op": "layer_norm", "eps": 1e-5, "name": "dec_ln_f" },
-    { "op": "linear", "out": 16, "bias": false, "name": "lm_head" }
+    { "op": "linear", "out": 16, "bias": false, "tie": "tok_emb", "name": "lm_head" }
   ],
   "loss": {
     "op": "cross_entropy",

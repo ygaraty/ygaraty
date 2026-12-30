@@ -202,3 +202,19 @@ class ModelSpecDSLTests(unittest.TestCase):
             Input((0, 4))
         with self.assertRaises(ValueError):
             ModelSpec(name="empty", inputs={"x": Input((2, 2))}, layers=[])
+
+    def test_educational_python_recipes_match_json_counterparts_1_to_1(self):
+        if not RECIPES_DIR.is_dir():
+            self.skipTest("Bundled recipes/ directory not present in isolated wheel")
+
+        for stem in ("llama_tiny", "transformer_translation", "convnet_fashion_mnist"):
+            json_spec = ModelSpec.load(RECIPES_DIR / f"{stem}.json")
+            py_loaded = load_recipe_file(RECIPES_DIR / f"{stem}.py")
+            py_spec = py_loaded.python_obj()
+            self.assertEqual(py_spec, json_spec, f"Mismatch between {stem}.py and {stem}.json")
+
+            t_json = json_spec.compile(backward=True)
+            t_py = py_loaded.to_shape_tape(backward=True)
+            self.assertEqual(t_json.parameters, t_py.parameters)
+            self.assertEqual(len(t_json.tape.nodes), len(t_py.tape.nodes))
+
