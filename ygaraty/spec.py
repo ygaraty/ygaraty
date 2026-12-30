@@ -386,6 +386,19 @@ class Scale(LayerSpec):
 
 
 @dataclass(frozen=True)
+class StageBoundary(LayerSpec):
+    """Explicit pipeline stage cut-point marker on a declarative ``ShapeTape``."""
+
+    name: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {"op": "stage_boundary"}
+        if self.name is not None:
+            d["name"] = self.name
+        return d
+
+
+@dataclass(frozen=True)
 class Residual(LayerSpec):
     layers: tuple[LayerSpec, ...]
     wire_in: str | None = None
@@ -614,6 +627,8 @@ def layer_from_dict(data: Mapping[str, Any]) -> LayerSpec:
         )
     if op == "scale":
         return Scale(factor=float(data["factor"]), wire_in=w_in, wire_out=w_out)
+    if op == "stage_boundary":
+        return StageBoundary(name=str(data["name"]) if data.get("name") is not None else None)
 
     raise ValueError(f"Unsupported layer op {op!r} in declarative spec")
 
@@ -997,6 +1012,7 @@ __all__ = [
     "Residual",
     "SGD",
     "Scale",
+    "StageBoundary",
     "Sum",
     "layer_from_dict",
     "loss_from_dict",

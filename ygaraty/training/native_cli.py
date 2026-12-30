@@ -282,10 +282,38 @@ def main_plan(argv: list[str] | None = None) -> int:
     )
     args = p.parse_args(argv)
 
+    caps = (
+        [float(x) for x in args.stage_capacities.split(",") if x.strip()]
+        if args.stage_capacities
+        else [1.0] * args.devices_per_island
+    )
+
     if args.recipe:
         from ygaraty.training.recipe_loader import load_recipe_file
 
-        ps = load_recipe_file(args.recipe).to_pipeline_spec()
+        loaded = load_recipe_file(args.recipe)
+        if loaded.is_declarative():
+            compiled = loaded.to_shape_tape(backward=False)
+            s = compiled.summary
+            is_transformer = bool(s.get("vocab") and s.get("layers") and s.get("heads"))
+            if not is_transformer:
+                from ygaraty.compiler.graph.cost import (
+                    plan_blocks_to_stages,
+                    profile_shape_tape_blocks,
+                )
+
+                blocks = profile_shape_tape_blocks(compiled)
+                plan_dict = plan_blocks_to_stages(
+                    blocks,
+                    device_tflops=[args.device_tflops * c for c in caps],
+                    device_vram_bytes=[int(args.device_vram_gb * (1024**3))] * len(caps),
+                    inter_stage_bw_gb_s=args.lan_gbps / 8.0,
+                    num_microbatches=int(s.get("num_microbatches", 4)),
+                )
+                plan_dict["model"] = compiled.name
+                print(json.dumps(plan_dict, indent=2))
+                return 0
+        ps = loaded.to_pipeline_spec()
     else:
         ps = PIPELINE_SPECS[args.spec]
     model = TrainingModelSpec(
@@ -297,11 +325,6 @@ def main_plan(argv: list[str] | None = None) -> int:
         vocab=ps.vocab,
         seq_len=ps.seq_len,
         global_batch=ps.micro_batch * ps.num_microbatches,
-    )
-    caps = (
-        [float(x) for x in args.stage_capacities.split(",") if x.strip()]
-        if args.stage_capacities
-        else [1.0] * args.devices_per_island
     )
     meshes = [
         DeviceMesh(

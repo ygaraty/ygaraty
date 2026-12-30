@@ -37,6 +37,7 @@ class CompiledDeclarativeTape:
     optimizer_spec: dict[str, Any]
     summary: dict[str, Any] = field(default_factory=dict)
     wires: dict[str, str] = field(default_factory=dict)
+    stage_boundaries: tuple[dict[str, Any], ...] = ()
 
 
 def is_declarative_graph_spec(data: Mapping[str, Any]) -> bool:
@@ -110,6 +111,7 @@ def build_shape_tape_from_spec(
     inferred_channels: list[int] = []
     cur: str | None = None
     input_seq_lens: dict[str, int] = {}
+    stage_boundaries: list[dict[str, Any]] = []
 
     # Declare continuous (float) inputs directly on the ShapeTape; keep integer
     # index inputs (tokens, targets) as metadata for embedding / cross_entropy.
@@ -209,6 +211,13 @@ def build_shape_tape_from_spec(
                         prefix=f"{prefix}{blk_prefix}{r}_",
                         current=h,
                     )
+                    stage_boundaries.append(
+                        {
+                            "name": f"{prefix}{blk_prefix}{r}",
+                            "node_index": len(tape.nodes),
+                            "tensor": h,
+                        }
+                    )
                 _bind_output(layer, "repeat", h)
                 continue
 
@@ -226,6 +235,20 @@ def build_shape_tape_from_spec(
                 multi_inputs = [_resolve_wire(str(a), op_label=op) for a in raw_in]
                 if multi_inputs:
                     h = multi_inputs[0]
+
+            if op == "stage_boundary":
+                if h is None:
+                    raise ValueError("stage_boundary requires an active input tensor")
+                bname = str(lname or f"boundary_{len(stage_boundaries)}")
+                stage_boundaries.append(
+                    {
+                        "name": bname,
+                        "node_index": len(tape.nodes),
+                        "tensor": h,
+                    }
+                )
+                _bind_output(layer, op, h)
+                continue
 
             if op == "residual":
                 if h is None:
@@ -663,6 +686,7 @@ def build_shape_tape_from_spec(
         optimizer_spec=optimizer_spec,
         summary=summary,
         wires=dict(env),
+        stage_boundaries=tuple(stage_boundaries),
     )
 
 

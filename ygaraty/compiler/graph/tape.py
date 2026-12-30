@@ -1260,6 +1260,7 @@ class Tape:
         for value in list(pieces):
             combine(value)
         self.loss = loss
+        self.all_gradients = dict(gradients)
         self.gradients = {}
         owned = {
             p for layer in self.owned_layers.values() for p in layer["params"]

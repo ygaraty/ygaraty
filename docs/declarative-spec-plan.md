@@ -133,5 +133,5 @@
 | **Phase 1** | Typed Python DSL (`ygaraty.spec`) with 1-to-1 JSON/TOML round-trip | `ygaraty/spec.py`, `tests/core/test_spec_dsl.py` | **Done** |
 | **Phase 2** | Generic `ShapeTape` → native GPU `StepPlan` lowering | `declarative.py` / `native_lowering.py`, `native_cli.py` | **Done** |
 | **Phase 3** | Named wires (`in`/`out`) for arbitrary DAGs (SwiGLU, Enc-Dec, skips) | `declarative.py`, `ygaraty/spec.py`, `recipes/transformer_translation.json` | **Done** |
-| **Phase 4** | `StageBoundary` + generic `ShapeTape` block cost profiling & 1F1B slicing | `cost.py`, `partitioner.py`, `native_cli.py` | Pending |
+| **Phase 4** | `StageBoundary` + generic `ShapeTape` block cost profiling & 1F1B slicing | `cost.py`, `partitioner.py`, `native_cli.py` | **Done** |
 | **Phase 5** | Differentiable `rms_norm`, `silu`, `rope` + single-source GPU codegen | `tape.py`, `kernels.py`, `kernel_codegen.py`, `recipes/llama_tiny.json` | Pending |
