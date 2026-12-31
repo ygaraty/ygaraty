@@ -1,10 +1,28 @@
 # Distributed Training
 
-In Ygaraty, **training is a user-level workload** defined by an explicit declarative recipe (`.json`, `.toml`, or Python `ModelSpec`), lowered onto `ShapeTape`, differentiated via `tape.backward(loss)`, and compiled into a whole-tensor `StepPlan` (Metal, Vulkan, ROCm/HIP) or tiled `Task` DAG (WebGPU / CPU).
+From the perspective of the Ygaraty framework, **training is a differentiable `ShapeTape` workload**. Any model — Transformer, Llama-style LLM, Encoder-Decoder seq2seq, ConvNet, or custom multi-loss DAG — is described explicitly in a `.json`, `.toml`, or Python `ModelSpec` file, compiled onto `ShapeTape`, differentiated via reverse-mode autodiff (`tape.backward(loss)`), and lowered into a whole-tensor `StepPlan` (for Metal, Vulkan, ROCm/HIP) or tiled `Task` DAG (for WebGPU / CPU).
+
+```{mermaid}
+flowchart LR
+    R["Declarative Recipe (.json / .toml / ModelSpec)"] --> S["build_shape_tape_from_spec (ShapeTape + Wires + StageBoundary)"]
+    S --> B["tape.backward(loss) (Reverse-Mode Autodiff)"]
+    B --> SP["lower_shape_tape_to_step_plan (Tasks + AdamW / Muon / SGD)"]
+    S --> CP["profile_shape_tape_blocks & plan_blocks_to_stages (DP)"]
+    SP --> EX["NativeTrainingExecutor (gpu_runtime.h: Metal / Vulkan / HIP) + WebGPU / CPU"]
+    CP --> EX
+    EX --> D["--distribution {local, diloco, pipeline} (+ orthogonal plan / serve)"]
+```
+
+## How Training Maps onto Framework Primitives
+
+1. **Explicit model + loss + optimizer (`ModelSpec` / JSON / TOML):** Every layer (`embedding`, `linear`, `rms_norm`, `layer_norm`, `rope`, `mha_causal`, `mha_cross`, `conv2d`, `pool2d`, `silu`, `relu`, `residual`, `parallel`, `repeat`), every wire (`in`/`as`, weight tying `tie`), every loss (`cross_entropy`, `mse`, `sum`, or multi-loss lists), and the optimizer (`adamw`, `muon`, `sgd`) are declared explicitly in a user-owned recipe file.
+2. **Graph differentiation (`tape.backward(loss)`):** Reverse-mode autodiff appends gradient nodes directly onto the same `ShapeTape` — including automatic differentiation through first-class collectives (`all_reduce`, `reduce_scatter`, `all_gather`, `p2p_send`, `p2p_recv`).
+3. **Whole-tensor `StepPlan` lowering (`lower_shape_tape_to_step_plan`):** Forward nodes, backward nodes, gradient clipping, and optimizer updates (`AdamW`, `Muon`, or `SGD`) are compiled once into a resident GPU arena schedule executed by `NativeTrainingExecutor` over the unified `gpu_runtime.h` ABI.
+4. **Generic block profiling & stage slicing (`cost.py` + `partition.py`):** `profile_shape_tape_blocks()` measures FLOPs, parameter bytes, activation bytes, and inter-stage boundary bytes directly from `ShapeTape` — allowing `plan_blocks_to_stages()` and `slice_shape_tape_stage()` to partition **any** architecture (not just Transformers) across heterogeneous GPUs.
 
 ## Unified CLI: `--recipe` + `--distribution`
 
-Model definition, parallelism strategy, session hosting, and dry-run planning are cleanly separated:
+Model definition, parallelism strategy, dry-run planning, and worker session hosting are orthogonal:
 
 | Command / Flag | Role |
 | :--- | :--- |

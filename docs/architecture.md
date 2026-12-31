@@ -1,33 +1,18 @@
 # Framework Architecture
 
-Ygaraty is built around a strict separation between **model description**, **graph compilation & planning**, and **hardware execution**. Neither inference nor training has per-model servers, arenas, or runners.
+Ygaraty is a **general distributed computing framework for heterogeneous GPUs** built around a strict separation between **workload description**, **graph compilation & planning**, and **hardware execution**. Neither inference nor training has per-model servers, arenas, or runners.
 
-```text
-  User Workload (ModelSpec / JSON / TOML / ShapeTape)
-                         │
-                         ▼
-         ┌───────────────────────────────┐
-         │   Compiler & Graph IR         │
-         │  • Tape / ShapeTape           │
-         │  • Reverse-mode autodiff      │
-         │  • Declarative DAG compiler   │
-         │  • Block cost profiler & DP   │
-         │  • Stage partitioner (P2P)    │
-         └───────┬───────────────┬───────┘
-                 │               │
-        Inference│               │Training
-                 ▼               ▼
-    ┌────────────────────┐ ┌──────────────────────┐
-    │ StageImageV2 +     │ │ Whole-tensor / Tiled │
-    │ Arena Slot Planner │ │ StepPlan + Optimizer │
-    │ (kernel_registry)  │ │ (AdamW / Muon / SGD) │
-    └────────┬───────────┘ └──────────┬───────────┘
-             │                        │
-             ▼                        ▼
-    ┌────────────────────────────────────────────┐
-    │  Unified Native GPU ABI (gpu_runtime.h)    │
-    │  Metal · Vulkan · ROCm/HIP  (+ WebGPU/CPU) │
-    └────────────────────────────────────────────┘
+```{mermaid}
+flowchart TD
+    W["User Workload (ModelSpec / JSON / TOML / ShapeTape)"] --> IR["Graph IR (Tape & ShapeTape)"]
+    IR --> AD["Reverse-Mode Autodiff & Declarative DAG Compiler"]
+    IR --> PL["Block Cost Profiler & Exact-DP Stage Partitioner (P2P)"]
+    PL --> INF["Inference Path: StageImageV2 + Arena Slot Aliasing"]
+    AD --> TRN["Training Path: Whole-Tensor / Tiled StepPlan + Optimizer"]
+    INF --> LNK["Target Linker (Metal / Vulkan / WebGPU WGSL)"]
+    TRN --> CG["Single-Source Kernel Codegen (37 Point + 8 Conv Ops)"]
+    LNK --> ABI["Unified Native GPU Runtime ABI (gpu_runtime.h) + WebGPU / CPU"]
+    CG --> ABI
 ```
 
 ## Core Layers
@@ -49,4 +34,4 @@ Ygaraty is built around a strict separation between **model description**, **gra
 
 ## Package Layer Boundaries
 
-`ygaraty/compiler/` has **zero upward imports** from `training/`, `serving/`, `backends/`, or `models/` (enforced continuously by `tests/core/test_architecture_boundaries.py`). See `AGENTS.md` in the repository root for the full set of engineering rules ("The Ygaraty Way").
+`ygaraty/compiler/` has **zero upward imports** from `training/`, `serving/`, `backends/`, or `models/` (enforced continuously by `tests/core/test_architecture_boundaries.py`). See [Extending Ygaraty](extending.md) and `AGENTS.md` for contributor rules ("The Ygaraty Way").
