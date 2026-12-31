@@ -19,7 +19,10 @@ from pathlib import Path
 
 import numpy as np
 
-from ygaraty.backends.native.metal_training import MetalTrainingExecutor
+from ygaraty.backends.native.training.executor import (
+    MetalTrainingExecutor,
+    open_training_executor,
+)
 from ygaraty.compiler.tasks import Input, Task
 from ygaraty.training import tensor_transport
 from ygaraty.training.transformer import StepPlan
@@ -670,6 +673,299 @@ def sample_batch_from_stream(
     return stream[idx].ravel(), stream[idx + 1].ravel()
 
 
+def _is_int_dtype(dtype_str: str) -> bool:
+    d = str(dtype_str).lower()
+    return d.startswith("int") or d.startswith("uint")
+
+
+def _schema_is_token_stream(
+    input_schema: dict[str, dict], input_vocabs: dict[str, int]
+) -> bool:
+    if not input_schema or not input_vocabs:
+        return False
+    return all(
+        _is_int_dtype(meta.get("dtype", "float32")) and len(meta.get("shape", ())) == 2
+        for meta in input_schema.values()
+    )
+
+
+def _normalize_input_array(arr: np.ndarray, meta: dict) -> np.ndarray:
+    """Coerce an array chunk into the shape/dtype expected by the compiled StepPlan."""
+    shape = tuple(int(d) for d in meta["shape"])
+    dt = str(meta.get("dtype", "float32")).lower()
+    a = np.asarray(arr)
+    if _is_int_dtype(dt):
+        return a.astype(np.int64, copy=False).reshape(-1)
+    if a.dtype == np.uint8:
+        a = a.astype(np.float32) / 255.0
+    else:
+        a = a.astype(np.float32, copy=False)
+    if len(shape) == 4:
+        return a.reshape(shape[0], shape[1] * shape[2] * shape[3])
+    return a.reshape(shape)
+
+
+def sample_schema_batch(
+    input_schema: dict[str, dict],
+    input_vocabs: dict[str, int],
+    target_classes: dict[str, int],
+    rng: np.random.Generator,
+) -> dict[str, np.ndarray]:
+    """Generate one deterministic synthetic batch matching any recipe's input schema."""
+    batch: dict[str, np.ndarray] = {}
+    for name, meta in input_schema.items():
+        shape = tuple(int(d) for d in meta["shape"])
+        dt = str(meta.get("dtype", "float32")).lower()
+        if _is_int_dtype(dt):
+            hi = int(input_vocabs.get(name, target_classes.get(name, 2)))
+            hi = max(2, hi)
+            arr = rng.integers(0, hi, size=shape, dtype=np.int64)
+            batch[name] = arr.ravel()
+        else:
+            arr = rng.normal(0.0, 0.5, size=shape).astype(np.float32)
+            batch[name] = _normalize_input_array(arr, meta)
+    return batch
+
+
+def sample_batch_from_arrays(
+    arrays: dict[str, np.ndarray],
+    input_schema: dict[str, dict],
+    rng: np.random.Generator,
+    *,
+    input_vocabs: dict[str, int] | None = None,
+    target_classes: dict[str, int] | None = None,
+) -> dict[str, np.ndarray]:
+    """Sample a minibatch from named dataset arrays aligned on leading dimension N."""
+    first_arr = next(iter(arrays.values()))
+    n_total = int(first_arr.shape[0])
+    batch_size = int(next(iter(input_schema.values()))["shape"][0])
+    replace = n_total < batch_size
+    idx = rng.choice(n_total, size=batch_size, replace=replace)
+    batch: dict[str, np.ndarray] = {}
+    for name, meta in input_schema.items():
+        if name in arrays:
+            batch[name] = _normalize_input_array(arrays[name][idx], meta)
+        else:
+            batch[name] = sample_schema_batch(
+                {name: meta},
+                input_vocabs or {},
+                target_classes or {},
+                rng,
+            )[name]
+    return batch
+
+
+def sample_token_schema_batch(
+    stream: np.ndarray,
+    input_schema: dict[str, dict],
+    input_vocabs: dict[str, int],
+    target_classes: dict[str, int],
+    rng: np.random.Generator,
+) -> dict[str, np.ndarray]:
+    """Sample a Causal LM or Seq2Seq batch dict from a 1D integer token stream."""
+    keys = list(input_schema.keys())
+    if "src_tokens" in input_schema and "tgt_tokens" in input_schema:
+        src_b, src_t = (int(d) for d in input_schema["src_tokens"]["shape"])
+        tgt_b, tgt_t = (int(d) for d in input_schema["tgt_tokens"]["shape"])
+        src_vocab = max(2, int(input_vocabs.get("src_tokens", 256)))
+        tgt_vocab = max(2, int(input_vocabs.get("tgt_tokens", src_vocab)))
+        tgt_cls = max(2, int(target_classes.get("targets", tgt_vocab)))
+        span = src_t + tgt_t + 1
+        max_start = max(1, len(stream) - span)
+        starts = rng.integers(0, max_start, size=src_b)
+        src_idx = starts[:, None] + np.arange(src_t, dtype=np.int64)[None, :]
+        dec_idx = (starts + src_t)[:, None] + np.arange(tgt_t, dtype=np.int64)[None, :]
+        out: dict[str, np.ndarray] = {
+            "src_tokens": (stream[src_idx % len(stream)] % src_vocab).astype(np.int64).ravel(),
+            "tgt_tokens": (stream[dec_idx % len(stream)] % tgt_vocab).astype(np.int64).ravel(),
+        }
+        if "targets" in input_schema:
+            out["targets"] = (stream[(dec_idx + 1) % len(stream)] % tgt_cls).astype(np.int64).ravel()
+        return out
+
+    # Standard Causal LM: first non-target key is tokens, targets is next-token shift
+    tok_key = next((k for k in keys if k != "targets"), keys[0])
+    b, t = (int(d) for d in input_schema[tok_key]["shape"])
+    vocab = max(2, int(input_vocabs.get(tok_key, 256)))
+    tgt_cls = max(2, int(target_classes.get("targets", vocab)))
+    inp, tgt = sample_batch_from_stream(stream, b, t, rng)
+    out = {tok_key: (inp % vocab).astype(np.int64)}
+    if "targets" in input_schema:
+        out["targets"] = (tgt % tgt_cls).astype(np.int64)
+    return out
+
+
+def load_recipe_training_data(
+    bundle,
+    *,
+    data_path: Path | None = None,
+    dataset_name: str | None = None,
+    data_dir: Path | None = None,
+    corpus_root: Path | None = None,
+    synthetic: bool = False,
+    seed: int = 2026,
+) -> dict:
+    """Resolve train/val data for any ``DiLoCoRecipeBundle``.
+
+    Returns a dict with ``train_tokens``, ``val_tokens``, ``train_arrays``,
+    ``val_arrays``, and ``source`` describing what was loaded.
+    """
+    if synthetic:
+        return dict(
+            train_tokens=None,
+            val_tokens=None,
+            train_arrays=None,
+            val_arrays=None,
+            source="synthetic",
+        )
+
+    schema = bundle.input_schema
+    if data_path is not None:
+        with np.load(Path(data_path), allow_pickle=False) as npz:
+            files = set(npz.files)
+            if any(k.startswith("train/") for k in files):
+                train_arrays = {
+                    k[len("train/") :]: np.asarray(npz[k])
+                    for k in files
+                    if k.startswith("train/")
+                }
+                val_arrays = {
+                    k[len("val/") :]: np.asarray(npz[k])
+                    for k in files
+                    if k.startswith("val/")
+                }
+                if not val_arrays:
+                    val_arrays = train_arrays
+            else:
+                raw = {k: np.asarray(npz[k]) for k in files if k in schema}
+                if not raw:
+                    raise ValueError(
+                        f"NPZ {data_path} contains none of recipe inputs {sorted(schema)}; "
+                        f"found keys {sorted(files)}"
+                    )
+                n_total = int(next(iter(raw.values())).shape[0])
+                split = max(bundle.batch_size, int(n_total * 0.9))
+                if split >= n_total:
+                    train_arrays = raw
+                    val_arrays = raw
+                else:
+                    train_arrays = {k: v[:split] for k, v in raw.items()}
+                    val_arrays = {k: v[split:] for k, v in raw.items()}
+        return dict(
+            train_tokens=None,
+            val_tokens=None,
+            train_arrays=train_arrays,
+            val_arrays=val_arrays,
+            source=f"npz:{data_path}",
+        )
+
+    ds_name = dataset_name or bundle.dataset
+    if ds_name in ("mnist", "fashion-mnist"):
+        from ygaraty.training.datasets import load_dataset
+
+        cache_dir = data_dir or (Path.home() / ".cache/ygaraty/datasets")
+        try:
+            ds = load_dataset(ds_name, cache_dir)
+        except Exception:
+            if dataset_name is not None:
+                raise
+            # Offline fallback when dataset was only a recipe default hint
+            return dict(
+                train_tokens=None,
+                val_tokens=None,
+                train_arrays=None,
+                val_arrays=None,
+                source="synthetic-fallback",
+            )
+        img_key = next(
+            (k for k, m in schema.items() if not _is_int_dtype(m.get("dtype", "float32"))),
+            "images",
+        )
+        tgt_key = next(
+            (k for k, m in schema.items() if _is_int_dtype(m.get("dtype", "float32"))),
+            "targets",
+        )
+        return dict(
+            train_tokens=None,
+            val_tokens=None,
+            train_arrays={
+                img_key: ds.train_images.astype(np.float32) / 255.0,
+                tgt_key: ds.train_labels.astype(np.int64),
+            },
+            val_arrays={
+                img_key: ds.test_images.astype(np.float32) / 255.0,
+                tgt_key: ds.test_labels.astype(np.int64),
+            },
+            source=f"dataset:{ds_name}",
+        )
+
+    if _schema_is_token_stream(schema, bundle.input_vocabs):
+        vocab = max(bundle.input_vocabs.values())
+        tr, va = load_repo_corpus_tokens(corpus_root or Path.cwd(), vocab)
+        return dict(
+            train_tokens=tr,
+            val_tokens=va,
+            train_arrays=None,
+            val_arrays=None,
+            source=f"corpus:{corpus_root or Path.cwd()}",
+        )
+
+    return dict(
+        train_tokens=None,
+        val_tokens=None,
+        train_arrays=None,
+        val_arrays=None,
+        source="synthetic",
+    )
+
+
+def _compute_bundle_lr(opt_spec: dict, step: int) -> float | None:
+    warmup = int(opt_spec.get("warmup_steps", 0))
+    sched = str(opt_spec.get("lr_schedule", "inv_sqrt"))
+    if warmup <= 0 and sched != "cosine":
+        return None
+    lr = float(opt_spec.get("lr", opt_spec.get("learning_rate", 1e-3)))
+    if sched == "cosine":
+        return cosine_lr(
+            step,
+            lr,
+            warmup,
+            int(opt_spec.get("total_steps", 0)),
+            float(opt_spec.get("min_lr_ratio", 0.1)),
+        )
+    return inv_sqrt_lr(step, lr, warmup)
+
+
+def _pack_shard_arrays(
+    arrays: dict[str, np.ndarray],
+) -> tuple[dict[str, np.ndarray], dict[str, list[int]]]:
+    """Pack arbitrary-rank shard arrays into rank-2 float32 tensors for YGT1 transport."""
+    payload: dict[str, np.ndarray] = {}
+    shapes: dict[str, list[int]] = {}
+    for k, v in arrays.items():
+        arr = np.asarray(v)
+        shapes[k] = list(arr.shape)
+        n = int(arr.shape[0])
+        payload[f"ds/{k}"] = arr.astype(np.float32).reshape(n, -1)
+    return payload, shapes
+
+
+def _unpack_shard_arrays(
+    tensors: dict[str, np.ndarray],
+    shapes: dict[str, list[int]],
+    input_schema: dict[str, dict],
+) -> dict[str, np.ndarray]:
+    out: dict[str, np.ndarray] = {}
+    for k, orig_shape in shapes.items():
+        tk = f"ds/{k}"
+        if tk not in tensors:
+            continue
+        arr = tensors[tk].reshape(tuple(int(d) for d in orig_shape))
+        dt = str(input_schema.get(k, {}).get("dtype", "float32")).lower()
+        out[k] = np.rint(arr).astype(np.int64) if _is_int_dtype(dt) else arr.astype(np.float32)
+    return out
+
+
 _recv_exact = tensor_transport.recv_exact
 send_chunked_msg = tensor_transport.send_chunked_msg
 recv_chunked_msg = tensor_transport.recv_chunked_msg
@@ -686,16 +982,41 @@ def run_worker_node(
     mixed_precision: bool = True,
     wire_dtype: str = "f32le",
     spec: TransformerTierSpec | None = None,
+    recipe_bundle=None,
+    backend: str = "auto",
     batch_sampler=None,
     step_plan_builder=None,
 ) -> dict:
-    """Connect to the LAN DiLoCo coordinator and execute local GPU rounds."""
-    spec = spec or TIERS[tier]
-    if step_plan_builder is not None:
-        plan, weights, moments = step_plan_builder(seed)
+    """Connect to the LAN DiLoCo coordinator and execute local rounds for any recipe."""
+    if recipe_bundle is not None:
+        plan, weights, moments = recipe_bundle.step_plan_builder(seed)
+        opt_spec = recipe_bundle.optimizer_spec or {}
+        batch_size = int(recipe_bundle.batch_size)
+        tokens_per_step = int(recipe_bundle.tokens_per_step)
+        dropout_prob = float(
+            opt_spec.get(
+                "dropout",
+                (recipe_bundle.summary or {}).get("dropout", 0.0),
+            )
+        )
     else:
-        plan, weights, moments = build_transformer_step_plan(spec, seed=seed)
-    ex = MetalTrainingExecutor(mixed_precision=mixed_precision)
+        spec = spec or TIERS[tier]
+        if step_plan_builder is not None:
+            plan, weights, moments = step_plan_builder(seed)
+        else:
+            plan, weights, moments = build_transformer_step_plan(spec, seed=seed)
+        opt_spec = {
+            "lr": spec.lr,
+            "warmup_steps": spec.warmup_steps,
+            "lr_schedule": spec.lr_schedule,
+            "total_steps": spec.total_steps,
+            "min_lr_ratio": spec.min_lr_ratio,
+        }
+        batch_size = int(spec.batch)
+        tokens_per_step = int(spec.batch * spec.seq_len)
+        dropout_prob = float(spec.dropout)
+
+    ex = open_training_executor(backend=backend, mixed_precision=mixed_precision)
     try:
         compiled = ex.compile_step_schedule(plan, weights, moments)
         init_meta, init_tensors, tx0, rx0 = _rpc_call(
@@ -710,7 +1031,16 @@ def run_worker_node(
             {},
         )
         worker_id = int(init_meta["worker_id"])
-        shard = init_tensors["shard"].astype(np.uint32).ravel() if "shard" in init_tensors else np.empty(0, dtype=np.uint32)
+        shard = (
+            init_tensors["shard"].astype(np.uint32).ravel()
+            if "shard" in init_tensors
+            else np.empty(0, dtype=np.uint32)
+        )
+        shard_arrays: dict[str, np.ndarray] = {}
+        if recipe_bundle is not None and init_meta.get("shard_shapes"):
+            shard_arrays = _unpack_shard_arrays(
+                init_tensors, init_meta["shard_shapes"], recipe_bundle.input_schema
+            )
         rng = np.random.default_rng(int(init_meta["worker_seed"]))
         step_counter = int(init_meta.get("start_step", 0))
 
@@ -746,8 +1076,8 @@ def run_worker_node(
             round_gpu_s = 0.0
             pos_cache: dict[tuple[int, int], np.ndarray] = {}
             last_bucket: tuple[int | None, int | None] = (None, None)
-            BT = spec.batch * spec.seq_len
-            BS = spec.batch * (spec.src_seq_len or spec.seq_len)
+            BT = spec.batch * spec.seq_len if spec is not None else 0
+            BS = spec.batch * (spec.src_seq_len or spec.seq_len) if spec is not None else 0
 
             def _get_pos(total_rows: int, seq_t: int) -> np.ndarray:
                 key = (total_rows, seq_t)
@@ -760,8 +1090,15 @@ def run_worker_node(
             for _ in range(h_steps):
                 step_counter += 1
                 if batch_sampler is not None:
-                    sample = batch_sampler(worker_id, spec.batch, spec.seq_len, rng)
-                    if len(sample) == 4:
+                    sample = batch_sampler(
+                        worker_id,
+                        batch_size,
+                        spec.seq_len if spec is not None else 0,
+                        rng,
+                    )
+                    if isinstance(sample, dict):
+                        ex.set_compiled_batch(compiled, sample)
+                    elif len(sample) == 4:
                         src_ids, inp, tgt, bspec = sample
                         b_src_t, b_dec_t = int(bspec[0]), int(bspec[1])
                         if last_bucket != (b_src_t, b_dec_t):
@@ -786,14 +1123,41 @@ def run_worker_node(
                     else:
                         inp, tgt = sample
                         ex.set_compiled_tokens(compiled, inp, tgt)
+                elif recipe_bundle is not None:
+                    if shard_arrays:
+                        batch_dict = sample_batch_from_arrays(
+                            shard_arrays,
+                            recipe_bundle.input_schema,
+                            rng,
+                            input_vocabs=recipe_bundle.input_vocabs,
+                            target_classes=recipe_bundle.target_classes,
+                        )
+                    elif shard.size > 0:
+                        batch_dict = sample_token_schema_batch(
+                            shard,
+                            recipe_bundle.input_schema,
+                            recipe_bundle.input_vocabs,
+                            recipe_bundle.target_classes,
+                            rng,
+                        )
+                    else:
+                        batch_dict = sample_schema_batch(
+                            recipe_bundle.input_schema,
+                            recipe_bundle.input_vocabs,
+                            recipe_bundle.target_classes,
+                            rng,
+                        )
+                    ex.set_compiled_batch(compiled, batch_dict)
                 else:
                     inp, tgt = sample_batch_from_stream(
                         shard, spec.batch, spec.seq_len, rng
                     )
                     ex.set_compiled_tokens(compiled, inp, tgt)
-                if spec.warmup_steps > 0 or spec.lr_schedule == "cosine":
-                    ex.set_compiled_lr(compiled, compute_lr(spec, step_counter))
-                if spec.dropout > 0.0:
+
+                lr_now = _compute_bundle_lr(opt_spec, step_counter)
+                if lr_now is not None:
+                    ex.set_compiled_lr(compiled, lr_now)
+                if dropout_prob > 0.0:
                     ex.set_compiled_dropout(
                         compiled, seed=(worker_id + 1) * 1000003 + step_counter, training=True
                     )
@@ -829,17 +1193,19 @@ def run_worker_node(
             total_rx += rx_d
             cur_round += 1
 
-        return dict(
+        out = dict(
             device=ex.device_name,
             backend=ex.backend,
             local_steps=local_steps,
             total_steps=total_steps,
-            total_tokens=total_steps * spec.batch * spec.seq_len,
+            total_samples=total_steps * batch_size,
+            total_tokens=total_steps * tokens_per_step,
             gpu_seconds=round(total_gpu_s, 3),
             net_seconds=round(total_net_s, 3),
             tx_mb=round(total_tx / (1024 * 1024), 2),
             rx_mb=round(total_rx / (1024 * 1024), 2),
         )
+        return out
     finally:
         ex.close()
 
@@ -851,6 +1217,8 @@ def run_coordinator(
     rounds: int,
     train_tokens: np.ndarray | None = None,
     val_tokens: np.ndarray | None = None,
+    train_arrays: dict[str, np.ndarray] | None = None,
+    val_arrays: dict[str, np.ndarray] | None = None,
     bind_host: str = "0.0.0.0",
     port: int = 0,
     outer_lr: float = 0.7,
@@ -858,7 +1226,9 @@ def run_coordinator(
     seed: int = 2026,
     wire_dtype: str = "f32le",
     spec: TransformerTierSpec | None = None,
-    val_batches: list[tuple[np.ndarray, np.ndarray]] | None = None,
+    recipe_bundle=None,
+    backend: str = "auto",
+    val_batches: list | None = None,
     checkpoint_dir: Path | None = None,
     resume_from: Path | None = None,
     eval_interval: int = 0,
@@ -868,14 +1238,49 @@ def run_coordinator(
     on_round=None,
     step_plan_builder=None,
 ) -> dict:
-    """Coordinate a live LAN DiLoCo Transformer session over fresh-socket YGT1 TCP."""
+    """Coordinate a live LAN DiLoCo session over fresh-socket YGT1 TCP for any recipe."""
     import sys
 
-    spec = spec or TIERS[tier]
-    if step_plan_builder is not None:
-        _, weights, moments = step_plan_builder(seed)
+    if recipe_bundle is not None:
+        model_name = recipe_bundle.name
+        batch_size = int(recipe_bundle.batch_size)
+        tokens_per_step = int(recipe_bundle.tokens_per_step)
+        _, weights, moments = recipe_bundle.step_plan_builder(seed)
+        eval_builder = recipe_bundle.eval_step_plan_builder or recipe_bundle.step_plan_builder
+        eval_plan, _, _ = eval_builder(seed)
     else:
-        _, weights, moments = build_transformer_step_plan(spec, seed=seed)
+        spec = spec or TIERS[tier]
+        model_name = spec.name
+        batch_size = int(spec.batch)
+        tokens_per_step = int(spec.batch * spec.seq_len)
+        if step_plan_builder is not None:
+            _, weights, moments = step_plan_builder(seed)
+        else:
+            _, weights, moments = build_transformer_step_plan(spec, seed=seed)
+        eval_spec = TransformerTierSpec(
+            name=spec.name,
+            layers=spec.layers,
+            hidden=spec.hidden,
+            ffn=spec.ffn,
+            heads=spec.heads,
+            vocab=spec.vocab,
+            batch=spec.batch,
+            seq_len=spec.seq_len,
+            lr=spec.lr,
+            label_smoothing=0.0,
+            weight_decay=0.0,
+            dropout=0.0,
+            warmup_steps=0,
+            ignore_index=spec.ignore_index,
+            clip_norm=0.0,
+            enc_layers=spec.enc_layers,
+            src_seq_len=spec.src_seq_len,
+        )
+        if step_plan_builder is not None:
+            eval_plan, _, _ = step_plan_builder(seed)
+        else:
+            eval_plan, _, _ = build_transformer_step_plan(eval_spec, seed=seed)
+
     param_count = sum(a.size for a in weights.values())
     outer_vel = {k: np.zeros_like(v, dtype=np.float32) for k, v in weights.items()}
     start_round = 1
@@ -886,45 +1291,57 @@ def run_coordinator(
         start_steps = ckpt_meta["total_steps"]
 
     if val_batches is None:
-        assert val_tokens is not None
         val_rng = np.random.default_rng(seed + 999)
-        val_batches = [
-            sample_batch_from_stream(val_tokens, spec.batch, spec.seq_len, val_rng)
-            for _ in range(4)
-        ]
+        if recipe_bundle is not None:
+            if val_arrays:
+                val_batches = [
+                    sample_batch_from_arrays(
+                        val_arrays,
+                        recipe_bundle.input_schema,
+                        val_rng,
+                        input_vocabs=recipe_bundle.input_vocabs,
+                        target_classes=recipe_bundle.target_classes,
+                    )
+                    for _ in range(4)
+                ]
+            elif val_tokens is not None and len(val_tokens) > 0:
+                val_batches = [
+                    sample_token_schema_batch(
+                        val_tokens,
+                        recipe_bundle.input_schema,
+                        recipe_bundle.input_vocabs,
+                        recipe_bundle.target_classes,
+                        val_rng,
+                    )
+                    for _ in range(4)
+                ]
+            else:
+                val_batches = [
+                    sample_schema_batch(
+                        recipe_bundle.input_schema,
+                        recipe_bundle.input_vocabs,
+                        recipe_bundle.target_classes,
+                        val_rng,
+                    )
+                    for _ in range(4)
+                ]
+        else:
+            assert val_tokens is not None
+            val_batches = [
+                sample_batch_from_stream(val_tokens, spec.batch, spec.seq_len, val_rng)
+                for _ in range(4)
+            ]
 
-    # Build a clean eval plan with label_smoothing=0.0 so reported val loss is true NLL
-    eval_spec = TransformerTierSpec(
-        name=spec.name,
-        layers=spec.layers,
-        hidden=spec.hidden,
-        ffn=spec.ffn,
-        heads=spec.heads,
-        vocab=spec.vocab,
-        batch=spec.batch,
-        seq_len=spec.seq_len,
-        lr=spec.lr,
-        label_smoothing=0.0,
-        weight_decay=0.0,
-        dropout=0.0,
-        warmup_steps=0,
-        ignore_index=spec.ignore_index,
-        clip_norm=0.0,
-        enc_layers=spec.enc_layers,
-        src_seq_len=spec.src_seq_len,
-    )
-    if step_plan_builder is not None:
-        eval_plan, _, _ = step_plan_builder(seed)
-    else:
-        eval_plan, _, _ = build_transformer_step_plan(eval_spec, seed=seed)
-    eval_ex = MetalTrainingExecutor(mixed_precision=True)
+    eval_ex = open_training_executor(backend=backend, mixed_precision=True)
     eval_compiled = eval_ex.compile_step_schedule(eval_plan, weights, moments)
 
     def eval_val_loss(w: dict[str, np.ndarray]) -> float:
         eval_ex.load_compiled_weights(eval_compiled, w)
         losses = []
         for batch in val_batches:
-            if len(batch) == 3:
+            if isinstance(batch, dict):
+                losses.append(eval_ex.eval_compiled_batch(eval_compiled, batch))
+            elif len(batch) == 3:
                 s_ids, x_ids, y_ids = batch
                 losses.append(eval_ex.eval_compiled_loss(eval_compiled, x_ids, y_ids, src_ids=s_ids))
             else:
@@ -939,6 +1356,8 @@ def run_coordinator(
     cond = threading.Condition(lock)
     workers_meta: list[dict] = []
     shard_len = (len(train_tokens) // num_workers) if train_tokens is not None else 0
+    array_n = int(next(iter(train_arrays.values())).shape[0]) if train_arrays else 0
+    array_shard_len = array_n // num_workers if array_n >= num_workers else 0
     end_round = start_round + rounds - 1
     current_round = start_round
     round_deltas: dict[int, tuple[dict, dict[str, np.ndarray]]] = {}
@@ -946,7 +1365,13 @@ def run_coordinator(
     train_start_t = [0.0]
     done_workers = set()
     round_logs: list[dict] = []
-    stats = dict(total_tokens=0, total_steps=start_steps, total_sync_s=0.0, total_bytes=0)
+    stats = dict(
+        total_samples=0,
+        total_tokens=0,
+        total_steps=start_steps,
+        total_sync_s=0.0,
+        total_bytes=0,
+    )
     swa_weights: dict[str, np.ndarray] = {}
     swa_count = [0]
     finished = threading.Event()
@@ -967,16 +1392,26 @@ def run_coordinator(
                         if train_tokens is not None
                         else None
                     )
+                    worker_arrays = None
+                    if train_arrays:
+                        if array_shard_len > 0:
+                            lo = wid * array_shard_len
+                            hi = array_n if wid == num_workers - 1 else (wid + 1) * array_shard_len
+                            worker_arrays = {k: v[lo:hi] for k, v in train_arrays.items()}
+                        else:
+                            worker_arrays = train_arrays
                     if len(workers_meta) == num_workers:
                         now = time.perf_counter()
                         train_start_t[0] = now
                         round_start_t[0] = now
                         cond.notify_all()
-                init_payload = (
-                    {"shard": shard.astype(np.float32).reshape(1, -1)}
-                    if shard is not None
-                    else {}
-                )
+                init_payload: dict[str, np.ndarray] = {}
+                shard_shapes: dict[str, list[int]] = {}
+                if shard is not None:
+                    init_payload["shard"] = shard.astype(np.float32).reshape(1, -1)
+                if worker_arrays is not None:
+                    arr_payload, shard_shapes = _pack_shard_arrays(worker_arrays)
+                    init_payload.update(arr_payload)
                 tx_b = send_chunked_msg(
                     conn,
                     dict(
@@ -985,6 +1420,7 @@ def run_coordinator(
                         worker_seed=seed + 100 * (wid + 1),
                         start_round=start_round,
                         start_step=start_steps // max(1, num_workers),
+                        shard_shapes=shard_shapes,
                     ),
                     init_payload,
                 )
@@ -1030,7 +1466,8 @@ def run_coordinator(
                             step_counts = [int(round_deltas[i][0]["steps"]) for i in range(num_workers)]
                             sum_steps = sum(step_counts)
                             stats["total_steps"] += sum_steps
-                            stats["total_tokens"] += sum_steps * spec.batch * spec.seq_len
+                            stats["total_samples"] += sum_steps * batch_size
+                            stats["total_tokens"] += sum_steps * tokens_per_step
                             for k in weights:
                                 avg_delta = np.zeros_like(weights[k], dtype=np.float32)
                                 for i, sc in enumerate(step_counts):
@@ -1082,7 +1519,8 @@ def run_coordinator(
                             rec = dict(
                                 round=current_round,
                                 steps=sum_steps,
-                                tokens=sum_steps * spec.batch * spec.seq_len,
+                                samples=sum_steps * batch_size,
+                                tokens=sum_steps * tokens_per_step,
                                 wall_s=round(round_wall, 3),
                                 max_gpu_s=round(max_gpu_s, 3),
                                 sync_s=round(sync_s, 3),
@@ -1094,9 +1532,9 @@ def run_coordinator(
                             round_logs.append(rec)
                             if on_round is not None:
                                 on_round(rec)
-                            val_str = f" val_nll={val_now:.4f}" if val_now is not None else ""
+                            val_str = f" val_loss={val_now:.4f}" if val_now is not None else ""
                             print(
-                                f"[diloco {spec.name} {num_workers}w] round {current_round}/{end_round}: "
+                                f"[diloco {model_name} {num_workers}w] round {current_round}/{end_round}: "
                                 f"wall={round_wall:.2f}s max_gpu={max_gpu_s:.2f}s sync={sync_s:.2f}s "
                                 f"loss={mean_loss:.4f}{val_str}",
                                 file=sys.stderr,
@@ -1152,10 +1590,11 @@ def run_coordinator(
                     total_steps=stats["total_steps"],
                     val_loss=swa_val_loss,
                 )
-        flops_total = 6.0 * param_count * stats["total_tokens"]
+        flops_total = 6.0 * param_count * stats["total_tokens"] if stats["total_tokens"] > 0 else 0.0
         result = dict(
-            tier=spec.name,
-            params_m=round(param_count / 1e6, 2),
+            model=model_name,
+            tier=model_name,
+            params_m=round(param_count / 1e6, 4),
             num_workers=num_workers,
             workers=[
                 dict(
@@ -1166,12 +1605,14 @@ def run_coordinator(
                 for m in workers_meta
             ],
             rounds=rounds,
+            total_samples=stats["total_samples"],
+            samples_per_sec=round(stats["total_samples"] / max(1e-6, train_wall_s), 1),
             total_tokens=stats["total_tokens"],
             train_wall_s=round(train_wall_s, 3),
             sync_overhead_pct=round(100.0 * stats["total_sync_s"] / max(1e-6, train_wall_s), 1),
             tokens_per_sec=round(stats["total_tokens"] / max(1e-6, train_wall_s), 1),
             useful_gflops=round((flops_total / max(1e-6, train_wall_s)) / 1e9, 1),
-            network_mb=round(stats["total_bytes"] / (1024 * 1024), 1),
+            network_mb=round(stats["total_bytes"] / (1024 * 1024), 2),
             val_loss_start=round(init_val_loss, 4),
             val_loss_end=round(final_val_loss, 4),
             round_logs=round_logs,

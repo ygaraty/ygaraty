@@ -17,6 +17,23 @@ from typing import Any
 
 
 @dataclass(frozen=True)
+class DiLoCoRecipeBundle:
+    """Model-agnostic training bundle consumed by synchronous DiLoCo."""
+
+    name: str
+    input_schema: dict[str, dict[str, Any]]
+    input_vocabs: dict[str, int]
+    target_classes: dict[str, int]
+    optimizer_spec: dict[str, Any]
+    batch_size: int
+    tokens_per_step: int
+    step_plan_builder: Any
+    eval_step_plan_builder: Any | None = None
+    dataset: str | None = None
+    summary: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
 class LoadedRecipe:
     """Normalized handle for a recipe loaded from a JSON, TOML, or Python file."""
 
@@ -26,10 +43,30 @@ class LoadedRecipe:
     config: dict[str, Any]
     python_obj: Any = None
 
-    def is_declarative(self) -> bool:
-        from ygaraty.compiler.graph.declarative import is_declarative_graph_spec
+    def _resolved_declarative_obj(self) -> Any:
+        from ygaraty.compiler.graph.declarative import (
+            CompiledDeclarativeTape,
+            is_declarative_graph_spec,
+        )
+        from ygaraty.spec import ModelSpec
 
-        return is_declarative_graph_spec(self.config)
+        if isinstance(self.python_obj, (CompiledDeclarativeTape, ModelSpec)):
+            return self.python_obj
+        if callable(self.python_obj):
+            try:
+                built = self.python_obj()
+            except TypeError:
+                built = None
+            if isinstance(built, (CompiledDeclarativeTape, ModelSpec)):
+                return built
+            if isinstance(built, dict) and is_declarative_graph_spec(built):
+                return built
+        if is_declarative_graph_spec(self.config):
+            return self.config
+        return None
+
+    def is_declarative(self) -> bool:
+        return self._resolved_declarative_obj() is not None
 
     def to_shape_tape(
         self,
@@ -86,6 +123,170 @@ class LoadedRecipe:
         compiled = self.to_shape_tape(backward=True)
         return lower_shape_tape_to_step_plan(
             compiled, seed=seed, dtype=np.float32 if dtype is None else dtype
+        )
+
+    def to_diloco_bundle(
+        self,
+        *,
+        batch_size_override: int | None = None,
+        learning_rate_override: float | None = None,
+    ) -> DiLoCoRecipeBundle:
+        """Build a model-agnostic ``DiLoCoRecipeBundle`` for any recipe type."""
+        import numpy as np
+
+        if self.is_declarative():
+            compiled = self.to_shape_tape(backward=False)
+            summary = dict(compiled.summary)
+            input_schema = {
+                k: {
+                    "dtype": str(v.get("dtype", "float32")).lower(),
+                    "shape": [int(d) for d in v["shape"]],
+                }
+                for k, v in compiled.inputs.items()
+            }
+            batch_size = int(summary.get("batch") or 1)
+            seq_len = int(summary.get("seq_len") or 0)
+            tokens_per_step = batch_size * seq_len if seq_len > 0 else 0
+            opt_spec = dict(compiled.optimizer_spec or {})
+            if learning_rate_override is not None:
+                opt_spec["lr"] = float(learning_rate_override)
+
+            def _build_decl(seed: int):
+                return self.to_step_plan(seed=seed)
+
+            return DiLoCoRecipeBundle(
+                name=compiled.name,
+                input_schema=input_schema,
+                input_vocabs=dict(summary.get("input_vocabs") or {}),
+                target_classes=dict(summary.get("target_classes") or {}),
+                optimizer_spec=opt_spec,
+                batch_size=batch_size,
+                tokens_per_step=tokens_per_step,
+                step_plan_builder=_build_decl,
+                eval_step_plan_builder=_build_decl,
+                dataset=summary.get("dataset"),
+                summary=summary,
+            )
+
+        # Legacy Python Recipe object (e.g. MLPRecipe, ConvNetRecipe, TransformerRecipe)
+        if self.python_obj is not None:
+            built_obj = (
+                self.python_obj(learning_rate=learning_rate_override)
+                if callable(self.python_obj)
+                else self.python_obj
+            )
+            if hasattr(built_obj, "compile") and hasattr(built_obj, "initial_weights"):
+                from ygaraty.training.mlp import ImageBatch, MLPRecipe
+
+                if isinstance(built_obj, MLPRecipe):
+                    bs = int(batch_size_override or 8)
+                    in_dim = int(built_obj.config["inputs"])
+                    n_classes = int(built_obj.config["classes"])
+                    input_schema = {
+                        "x": {"dtype": "float32", "shape": [bs, in_dim]},
+                        "targets": {"dtype": "int32", "shape": [bs]},
+                    }
+
+                    def _build_mlp(seed: int):
+                        dummy = ImageBatch(
+                            np.zeros((bs, in_dim), dtype=np.float64),
+                            np.zeros((bs,), dtype=np.int64),
+                        )
+                        plan = built_obj.compile(dummy, step=1)
+                        # Tag cross_entropy/ce_backward tasks with target_name="targets"
+                        for t in plan.tasks:
+                            if t.op in ("cross_entropy", "ce_backward"):
+                                t.attrs["target_name"] = "targets"
+                        w = {
+                            k: v.astype(np.float32)
+                            for k, v in built_obj.initial_weights(seed=seed).items()
+                        }
+                        m = {
+                            kind: {k: np.zeros_like(v) for k, v in w.items()}
+                            for kind in ("m", "v")
+                        }
+                        return plan, w, m
+
+                    return DiLoCoRecipeBundle(
+                        name=self.name,
+                        input_schema=input_schema,
+                        input_vocabs={},
+                        target_classes={"targets": n_classes},
+                        optimizer_spec={
+                            "kind": "adam",
+                            "lr": float(built_obj.learning_rate),
+                        },
+                        batch_size=bs,
+                        tokens_per_step=0,
+                        step_plan_builder=_build_mlp,
+                        eval_step_plan_builder=_build_mlp,
+                        summary={"kind": "mlp", "inputs": in_dim, "classes": n_classes},
+                    )
+
+        # Fallback: flat causal_lm / TransformerTierSpec JSON/TOML/Python spec
+        from ygaraty.training.lan_diloco_transformer import (
+            TransformerTierSpec,
+            build_transformer_step_plan,
+        )
+
+        spec = self.to_transformer_tier_spec()
+        if learning_rate_override is not None:
+            from dataclasses import replace
+
+            spec = replace(spec, lr=float(learning_rate_override))
+        if spec.enc_layers > 0:
+            src_t = spec.src_seq_len or spec.seq_len
+            input_schema = {
+                "src_tokens": {"dtype": "int32", "shape": [spec.batch, src_t]},
+                "tgt_tokens": {"dtype": "int32", "shape": [spec.batch, spec.seq_len]},
+                "targets": {"dtype": "int32", "shape": [spec.batch, spec.seq_len]},
+            }
+            input_vocabs = {"src_tokens": spec.vocab, "tgt_tokens": spec.vocab}
+        else:
+            input_schema = {
+                "tokens": {"dtype": "int32", "shape": [spec.batch, spec.seq_len]},
+                "targets": {"dtype": "int32", "shape": [spec.batch, spec.seq_len]},
+            }
+            input_vocabs = {"tokens": spec.vocab}
+
+        eval_spec = TransformerTierSpec(
+            name=spec.name,
+            layers=spec.layers,
+            hidden=spec.hidden,
+            ffn=spec.ffn,
+            heads=spec.heads,
+            vocab=spec.vocab,
+            batch=spec.batch,
+            seq_len=spec.seq_len,
+            lr=spec.lr,
+            label_smoothing=0.0,
+            weight_decay=0.0,
+            dropout=0.0,
+            warmup_steps=0,
+            ignore_index=spec.ignore_index,
+            clip_norm=0.0,
+            enc_layers=spec.enc_layers,
+            src_seq_len=spec.src_seq_len,
+        )
+        return DiLoCoRecipeBundle(
+            name=spec.name,
+            input_schema=input_schema,
+            input_vocabs=input_vocabs,
+            target_classes={"targets": spec.vocab},
+            optimizer_spec={
+                "kind": spec.optimizer,
+                "lr": spec.lr,
+                "warmup_steps": spec.warmup_steps,
+                "lr_schedule": spec.lr_schedule,
+                "total_steps": spec.total_steps,
+                "min_lr_ratio": spec.min_lr_ratio,
+                "dropout": spec.dropout,
+            },
+            batch_size=spec.batch,
+            tokens_per_step=spec.batch * spec.seq_len,
+            step_plan_builder=lambda seed: build_transformer_step_plan(spec, seed=seed),
+            eval_step_plan_builder=lambda seed: build_transformer_step_plan(eval_spec, seed=seed),
+            summary={"vocab": spec.vocab, "layers": spec.layers, "hidden": spec.hidden},
         )
 
     def _normalized_spec_dict(self, cfg: dict[str, Any]) -> dict[str, Any]:

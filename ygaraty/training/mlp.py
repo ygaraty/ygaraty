@@ -32,13 +32,12 @@ class ImageBatch:
 
 
 def normalize(images):
-    """Integer pixels in CIFAR layout to per-channel standardized float64
-    rows."""
-    x = (
-        np.asarray(images, dtype=np.float64).reshape(len(images), 3, -1)
-        / 255.0
-    )
-    return ((x - MEAN[:, None]) / STD[:, None]).reshape(len(images), -1)
+    """Integer pixels to standardized float64 rows (CIFAR RGB or grayscale)."""
+    arr = np.asarray(images, dtype=np.float64)
+    if arr.shape[1] % 3 != 0:
+        return arr / 255.0
+    x = arr.reshape(len(arr), 3, -1) / 255.0
+    return ((x - MEAN[:, None]) / STD[:, None]).reshape(len(arr), -1)
 
 
 class MLPRecipe:

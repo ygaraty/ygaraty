@@ -109,6 +109,8 @@ def build_shape_tape_from_spec(
     inferred_src_seq_len: int | None = None
     inferred_dropout = 0.0
     inferred_channels: list[int] = []
+    input_vocabs: dict[str, int] = {}
+    target_classes: dict[str, int] = {}
     cur: str | None = None
     input_seq_lens: dict[str, int] = {}
     stage_boundaries: list[dict[str, Any]] = []
@@ -301,6 +303,7 @@ def build_shape_tape_from_spec(
                 dim = int(layer["dim"])
                 inferred_vocab = vocab
                 inferred_hidden = dim
+                input_vocabs[inp_key] = vocab
                 rows, seq_len = _rows_for_input(raw_inputs[inp_key])
                 if seq_len is not None and inp_key in ("src_tokens", "source", "src"):
                     inferred_src_seq_len = seq_len
@@ -328,7 +331,12 @@ def build_shape_tape_from_spec(
                     ids = np.asarray(ids_override[inp_key], dtype=np.int64).ravel()
                 else:
                     ids = np.zeros(rows, dtype=np.int64)
-                h = tape.embedding(w, ids, padding_idx=layer.get("padding_idx"))
+                h = tape.embedding(
+                    w,
+                    ids,
+                    padding_idx=layer.get("padding_idx"),
+                    input_name=inp_key,
+                )
                 _bind_output(layer, op, h)
                 continue
 
@@ -666,11 +674,13 @@ def build_shape_tape_from_spec(
                 targets = np.zeros(tape.shapes[pred_id][0], dtype=np.int64)
             ls_val = float(ls.get("label_smoothing", 0.0))
             label_smoothing = max(label_smoothing, ls_val)
+            target_classes[tgt_key] = int(tape.shapes[pred_id][1])
             term = tape.cross_entropy(
                 pred_id,
                 targets,
                 label_smoothing=ls_val,
                 ignore_index=ls.get("ignore_index"),
+                target_name=tgt_key,
             )
         elif loss_op == "mse":
             tgt_key = str(ls.get("targets", "targets"))
@@ -727,6 +737,8 @@ def build_shape_tape_from_spec(
         "dropout": inferred_dropout,
         "label_smoothing": label_smoothing,
         "channels": inferred_channels,
+        "input_vocabs": input_vocabs,
+        "target_classes": target_classes,
         "num_parameters": sum(
             int(math.prod(tape.shapes[p])) for p in tape.parameters
         ),
