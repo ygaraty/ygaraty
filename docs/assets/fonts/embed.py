@@ -14,8 +14,6 @@ from pathlib import Path
 HERE = Path(__file__).parent
 STYLE = HERE.parent / "style.css"
 FACES = [
-    ("Fraunces", "normal", "300 600", "fraunces.woff2"),
-    ("Fraunces", "italic", "300 600", "fraunces-italic.woff2"),
     ("IBM Plex Sans", "normal", "100 700", "ibm-plex-sans.woff2"),
     ("IBM Plex Mono", "normal", "400", "ibm-plex-mono-400.woff2"),
     ("IBM Plex Mono", "normal", "500", "ibm-plex-mono-500.woff2"),
