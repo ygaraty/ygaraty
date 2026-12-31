@@ -1,117 +1,95 @@
 # Quickstart
 
-This guide takes you from zero to a working local chat and OpenAI-compatible API in a few minutes.
+Get Ygaraty installed, verify your local GPU backends, and run your first framework graph, inference session, and training recipe in a few minutes.
 
 ## 1. Install
 
-Requires **Python 3.12+**, **Git**, and **curl** on macOS or Linux.
-
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ygaraty/ygaraty/main/install.sh | bash -s -- --install-only
-export PATH="$HOME/.local/share/ygaraty/venv/bin:$PATH"
+git clone https://github.com/ygaraty/ygaraty.git
+cd ygaraty
+python3.12 -m venv venv && source venv/bin/activate
+pip install -e ".[server,prepare]"
 ```
 
-Add the `export PATH=...` line to `~/.zshrc` (macOS/Zsh) or `~/.bashrc` (Linux/Bash) so `ygaraty` works in new terminals.
+Or use the release installer:
 
-Run a quick hardware check:
+```sh
+curl -fsSL https://raw.githubusercontent.com/ygaraty/ygaraty/main/install.sh | bash
+```
+
+Verify available GPU toolchains (Apple Metal, Linux Vulkan, AMD ROCm/HIP, WebGPU):
 
 ```sh
 ygaraty doctor
 ```
 
-`ygaraty doctor` checks your GPU backend (Apple Metal or Linux Vulkan) and RAM, and prints the exact command recommended for your machine. Native Metal and Vulkan workers run without Deno.
+## 2. Author & Compile a Graph (`ModelSpec` → `ShapeTape`)
 
-## 2. Run a model on one machine
+Every workload in Ygaraty starts as a computation graph on `Tape` or `ShapeTape`. You can author models with the typed Python DSL (`ygaraty.spec`) or an equivalent `.json`/`.toml` file:
 
-Try Qwen3.5-0.8B first. Its quantized weights are about 530 MB. The preview
-estimates additional disk space for the download and prepared model.
+```python
+from ygaraty.spec import (
+    Activation, AdamW, CausalMHA, CrossEntropy, Embedding,
+    Input, ModelSpec, Parallel, RMSNorm, Repeat, Residual, RoPE, Linear,
+)
+
+model = ModelSpec(
+    name="llama-tiny",
+    inputs={"tokens": Input((2, 32), dtype="int32"), "targets": Input((2, 32), dtype="int32")},
+    layers=[
+        Embedding(vocab=512, dim=64, input="tokens", name="tok_emb"),
+        Repeat(2, prefix="l", layers=[
+            Residual([RMSNorm(name="norm1"), RoPE(heads=4), CausalMHA(heads=4, name="attn")]),
+            Residual([
+                RMSNorm(name="norm2"),
+                Parallel([
+                    [Linear(192, bias=False, name="w_gate"), Activation("silu")],
+                    [Linear(192, bias=False, name="w_up")],
+                ], merge="mul"),
+                Linear(64, bias=False, name="w_down"),
+            ]),
+        ]),
+        RMSNorm(name="norm_f"),
+        Linear(512, bias=False, name="lm_head"),
+    ],
+    loss=CrossEntropy(targets="targets"),
+    optimizer=AdamW(lr=1e-3),
+)
+
+compiled = model.compile(backward=True)
+print("Parameters:", compiled.summary["num_parameters"], "Nodes:", len(compiled.tape.nodes))
+```
+
+## 3. Run Training from a Recipe File
+
+Run any declarative `.json`, `.toml`, or `.py` recipe locally, across DiLoCo workers, or across 1F1B pipeline stages:
 
 ```sh
-ygaraty run qwen3.5-0.8b --dry-run
+# Local execution on Metal / Vulkan / HIP (or CPU fallback)
+ygaraty train --recipe recipes/llama_tiny.json --distribution local --rounds 1 --local-steps 4
+
+# Dry-run heterogeneous cluster placement plan (works for Transformers, ConvNets, MLPs, etc.)
+ygaraty train plan --recipe recipes/causal_lm_100m.json
+ygaraty train plan --recipe recipes/convnet_fashion_mnist.json --devices-per-island 2
+
+# Data-parallel DiLoCo across multiple machines
+ygaraty train --recipe recipes/causal_lm_tiny.json --distribution diloco --workers 2 --rounds 4
+```
+
+See [Training](training.md) and [Declarative Recipes](recipes.md) for full details.
+
+## 4. Run Distributed Inference
+
+Run open-weight models on one machine or split across multiple heterogeneous GPUs with a built-in web chat and OpenAI-compatible `/v1` API:
+
+```sh
+# Single machine with web chat + OpenAI API
 ygaraty run qwen3.5-0.8b --open-chat
-```
 
-Wait for **Ready**, then ask **What is 7 times 8?** in the browser or
-terminal. Type `/exit` in the terminal to stop before trying another example.
-The first run downloads weights and builds the native GPU engine. Later
-runs reuse those files.
-
-For larger models, see the [Qwen4 guide](qwen4.md). You can also pass a
-local folder or a GGUF file to `ygaraty run`.
-
-## 3. Run in the background & connect coding tools
-
-To keep Ygaraty running cleanly in the background as a local OpenAI API server (plain `http://127.0.0.1:8765/v1`, no TLS cert warnings, auto-wrapped in `caffeinate` on macOS):
-
-```sh
-ygaraty run qwen3.5-0.8b --no-auth --bg
-```
-
-Then manage it from any terminal:
-
-```sh
-ygaraty ps          # wait for ready, then open chat
-ygaraty open
-ygaraty connect     # print copy-paste configs for curl, Python OpenAI SDK, Cursor, Continue
-ygaraty logs -f     # follow live logs
-ygaraty stop        # stop the background session cleanly
-```
-
-## 4. Pool two laptops over Wi-Fi
-
-Laptop 1 hosts the coordinator and runs the first worker. Laptop 2 runs
-the second worker. Both need the same model. Preview the download and disk
-requirements first.
-
-On laptop 1, start the coordinator and keep this terminal open.
-
-```sh
-ygaraty launch unsloth/Qwen4-35B-A3B-GGUF:IQ2_S --workers 2 --splits auto --lan --warmup --show-invite --open-chat
-```
-
-In a second terminal on laptop 1, join as worker 0.
-
-```sh
+# Pool two heterogeneous laptops over LAN with automatic stage splitting
+ygaraty launch unsloth/Qwen3.5-9B-GGUF:Q4_K_M --workers 2 --splits auto --lan --show-invite --open-chat
+# On each worker:
 ygaraty join --runtime native --slot 0
 ```
 
-On laptop 2, join as worker 1.
-
-```sh
-ygaraty join --runtime native --slot 1
-```
-
-Paste the complete contributor invitation at each hidden prompt. It includes
-the model reference and TLS certificate pin. Keep it private. When both
-workers finish loading and chat shows **Ready**, send a message on laptop 1.
-
-## 5. Try a tiny browser-only model (optional)
-
-No native toolchain or local GGUF download required — runs inside Chrome or Edge WebGPU with ~1 GB GPU memory:
-
-```sh
-ygaraty launch --model qwen3.5-0.8b --num-workers 1 --show-invite --open-chat
-```
-
-Open the printed contributor link in Chrome or Edge and click **Accept and contribute**. See [Public bundles](public-bundles.md) for all browser-runnable models.
-
-## Manage cached models & benchmarks
-
-```sh
-ygaraty pull unsloth/Qwen4-35B-A3B-GGUF:IQ2_S   # pre-download without starting a server
-ygaraty ls                                       # list cached GGUF models & disk usage
-ygaraty bench unsloth/Qwen4-35B-A3B-GGUF:IQ2_S  # run a quick local decode speed benchmark
-ygaraty rm unsloth/Qwen4-35B-A3B-GGUF           # delete a model from Ygaraty's cache
-```
-
-To preview a broader cleanup on this computer, run `ygaraty cache clear --dry-run`.
-Run `ygaraty cache clear` to review the same categories and confirm deletion.
-See [Free disk space](daily-use.md#free-disk-space) for example output and SSH options.
-
-## Update Ygaraty
-
-Stop any running sessions (`ygaraty stop --all`), then update without deleting cached models or workspaces:
-
-```sh
-ygaraty update
-```
+See [Distributed Inference](inference.md) and [OpenAI-Compatible API](api.md) for client setup.

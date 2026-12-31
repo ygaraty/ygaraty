@@ -12,7 +12,7 @@ supply `YGARATY_TURN_SECRET` in the server environment. The secret must match
 coturn's `static-auth-secret`. Then use the usual command:
 
 ```sh
-ygaraty launch --model s5-nano --num-workers 2 --open-chat
+ygaraty launch --model qwen3.5-0.8b --num-workers 2 --open-chat
 ```
 
 The default `--route auto` selects WebRTC when TURN is configured, otherwise the
@@ -22,7 +22,7 @@ message rather than silently changing the intended route.
 You can also select the route and supply the secret through a protected file:
 
 ```sh
-ygaraty launch --model s5-nano --num-workers 2 --open-chat \
+ygaraty launch --model qwen3.5-0.8b --num-workers 2 --open-chat \
   --route webrtc --turn-host turn.example.org \
   --turn-secret-file /etc/ygaraty/turn.secret
 ```

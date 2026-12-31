@@ -39,7 +39,7 @@ Define computation once as a **`Tape` / `ShapeTape`** graph. Ygaraty's compiler,
 
 [First chat recording](docs/assets/first-run.cast) (cached weights, replay with `asciinema play docs/assets/first-run.cast`)
 
-[Remote workers](docs/ssh.md) · [Hardware calculator](docs/commands.md#plan-hardware-and-manage-transfers) · [Chat tools](docs/daily-use.md#compare-two-sessions) · [Housekeeping roadmap](docs/architecture-housekeeping.md)
+[Framework Architecture](docs/architecture.md) · [Declarative Recipes](docs/recipes.md) · [Inference](docs/inference.md) · [Training](docs/training.md) · [Remote workers](docs/ssh.md)
 
 ---
 
@@ -178,7 +178,7 @@ See [docs/distributed-training.md](docs/distributed-training.md) and [docs/nativ
 
 ## Measured Performance
 
-Real measurements on consumer laptops (full details in [TESTED.md](TESTED.md), [docs/model-review.md](docs/model-review.md), and [docs/qwen4.md](docs/qwen4.md)).
+Real measurements on consumer laptops (full details in [TESTED.md](TESTED.md) and [docs/native-training.md](docs/native-training.md)).
 
 ### Sparse MoE models
 

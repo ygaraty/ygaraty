@@ -420,4 +420,4 @@ running independently.
 
 Close the SSH forward with Ctrl+C. On the remote computer run
 `ygaraty stop 8765` and check `ygaraty ps`. For a model split across
-two GPUs, follow the [Qwen4 guide](qwen4.md) instead.
+two GPUs, follow the [Distributed Inference](inference.md) guide instead.

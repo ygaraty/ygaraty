@@ -364,20 +364,20 @@ and reproduction commands.
 All native Metal/Vulkan training paths are wired directly into the `ygaraty train` CLI:
 
 ```bash
-# 1. Join an HTTP DiLoCo session natively on Metal/Vulkan (no Deno/Chromium)
+# 1. Join an HTTP DiLoCo session natively on Metal/Vulkan/HIP (no Deno/Chromium)
 ygaraty train contribute --url http://192.168.1.10:8000 --token <JOIN_TOKEN> --mixed-precision
 
-# 2. Run compiled-schedule Transformer DiLoCo over chunked f16le YGT1 TCP
-ygaraty train diloco --tier 30m --workers 3 --rounds 4 --local-steps 16 --wire-dtype f16le
-ygaraty train diloco --worker --host 192.168.1.10 --port 19800 --tier 30m --local-steps 40
+# 2. Run compiled-schedule declarative DiLoCo over chunked f16le YGT1 TCP
+ygaraty train --recipe recipes/causal_lm_tiny.json --distribution diloco --workers 3 --rounds 4 --local-steps 16 --wire-dtype f16le
+ygaraty train --recipe recipes/causal_lm_tiny.json --distribution diloco --worker --host 192.168.1.10 --port 19800 --local-steps 40
 
-# 3. Emit an Alpa-style (TP, 1F1B uneven layer split, DiLoCo islands) plan
-ygaraty train plan --spec 300m --stage-capacities 3.1,1.6,1.0
+# 3. Emit an Alpa or generic ShapeTape placement plan for any recipe
+ygaraty train plan --recipe recipes/causal_lm_100m.json --stage-capacities 3.1,1.6,1.0
 
-# 4. Run a 3-stage heterogeneous 1F1B Pipeline Transformer (Metal -> Vulkan -> Metal)
-ygaraty train pipeline --spec 300m --stage 0 --num-stages 3 --layer-split 12,7,5 --next-port 19826
-ygaraty train pipeline --spec 300m --stage 2 --num-stages 3 --layer-split 12,7,5 --prev-port 19827
-ygaraty train pipeline --spec 300m --stage 1 --num-stages 3 --layer-split 12,7,5 --prev-host <S0_IP> --prev-port 19826 --next-host <S2_IP> --next-port 19827
+# 4. Run a 3-stage heterogeneous 1F1B Pipeline (Metal -> Vulkan -> Metal)
+ygaraty train --recipe recipes/causal_lm_100m.json --distribution pipeline --stage 0 --num-stages 3 --layer-split 6,4,2 --next-port 19826
+ygaraty train --recipe recipes/causal_lm_100m.json --distribution pipeline --stage 2 --num-stages 3 --layer-split 6,4,2 --prev-port 19827
+ygaraty train --recipe recipes/causal_lm_100m.json --distribution pipeline --stage 1 --num-stages 3 --layer-split 6,4,2 --prev-host <S0_IP> --prev-port 19826 --next-host <S2_IP> --next-port 19827
 ```
 
 ### Regularization, Gradient Clipping, Cross-Attention & Encoder-Decoder Core

@@ -11,7 +11,7 @@ ygaraty launch --model qwen3.5-9b --num-workers 2 \
 
 Launch opens the authenticated chat and prints the RAM per worker, a contributor
 invitation and the API URL ending in `/v1`. Public sharing requires
-`cloudflared` ([setup](advanced.md)); omit `--public` for local-only access.
+`cloudflared`; omit `--public` for local-only access.
 Open the contributor link yourself or share it with others, and wait for both
 workers to load their weights. Keep the server and contributors running.
 
@@ -100,7 +100,7 @@ curl -H "Authorization: Bearer $OWNER_KEY" http://127.0.0.1:8765/v1/status
 
 ```json
 {
-  "model": "s5-nano",
+  "model": "qwen3.5-0.8b",
   "state": "ready",
   "context_tokens": 16384,
   "max_output_tokens": 4096,
