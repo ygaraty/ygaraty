@@ -3,7 +3,7 @@
 Ygaraty is a **general distributed computing framework for heterogeneous GPUs** (Apple Metal, Linux Vulkan, AMD ROCm/HIP, and browser WebGPU). **Inference and training are user-level workloads** built on the same graph IR, compiler, memory arena, and planners.
 
 This tutorial walks through:
-1. Building and executing a differentiable `Tape` graph
+1. `Tape` vs. `ShapeTape` — and running both inference-only and differentiable `Tape` graphs
 2. Adding distributed collectives (`all_reduce`, `p2p_send/recv`) to a `Tape`
 3. Compiling a Transformer training graph with `mha_causal`, `Muon`/`AdamW`, and Alpa planning
 4. Adding a new inference model using **only a `ShapeTape` recipe** (no custom lowerer, arena, or server)
@@ -29,9 +29,80 @@ ygaraty doctor
 
 ---
 
-## Part 1 · Your First Differentiable `Tape` Graph
+## `Tape` vs. `ShapeTape`
 
-Every workload in Ygaraty starts as a computation graph recorded on a `Tape` (explicit NumPy arrays) or `ShapeTape` (shape-only declarations for large graphs).
+Every workload in Ygaraty starts as a computation graph recorded on either `Tape` (`ygaraty/compiler/graph/tape.py`) or its shape-only subclass `ShapeTape` (`ygaraty/compiler/graph/shapes.py`):
+
+| Aspect | `Tape` | `ShapeTape(Tape)` |
+| :--- | :--- | :--- |
+| **Tensor storage** | Holds real NumPy arrays in `tape.values` (`input()`, `parameter()`) | Stores **metadata only** (shapes, dtypes, initializers) — zero weight allocation in RAM (`input()` rejects >1,024 elements) |
+| **Persistent state** | None (stateless DAG) | `declare_state(name, shape, dtype=...)` for KV caches, DeltaNet recurrent state, and optimizer moments (`tape.states`) |
+| **Custom / StageIR ops** | Internal `_op(...)` | Public `tape.op(op, inputs, shape, attrs=...)` for declarative inference & compiler graphs |
+| **Autodiff (`backward`)** | Yes | Yes (inherits every `Tape` op and `tape.backward()`) |
+| **Primary use** | Small graphs, unit tests, immediate Python/NumPy execution (`evaluate(tape)`) | Large models & GPU compilation (`lower_tape_to_stage_ir`, `lower_registered_tape`, `partition_tape`) where weights live in GGUF/safetensors or GPU buffers |
+
+In short: **`Tape`** is an eager-data graph; **`ShapeTape`** is the exact same graph without holding tensor data in memory, plus persistent state declarations (`declare_state`) so you can compile 30B+ inference or multi-GPU training graphs in milliseconds.
+
+---
+
+## Part 1 · Inference-Only & Differentiable `Tape` Graphs
+
+### 1a. Inference-only forward pass (no `backward()`)
+
+Inference is just a `Tape` evaluated forward-only via `evaluate(tape)`:
+
+```python
+import numpy as np
+from ygaraty import Tape
+from ygaraty.runtime import evaluate
+
+rng = np.random.default_rng(42)
+V, T, D, FFN = 64, 8, 32, 64
+
+tape = Tape()
+tok_emb = tape.parameter("tok_emb", rng.normal(0, 0.1, (V, D)).astype(np.float32))
+tokens = np.array([1, 5, 12, 3, 9, 2, 7, 4], dtype=np.int64)
+causal_mask = tape.input(
+    "causal_mask",
+    np.triu(np.full((T, T), -1e9, dtype=np.float32), k=1),
+)
+
+h = tape.embedding(tok_emb, tokens)
+for layer in range(2):
+    ln1_w = tape.parameter(f"l{layer}_ln1_w", np.ones((1, D), np.float32))
+    ln1_b = tape.parameter(f"l{layer}_ln1_b", np.zeros((1, D), np.float32))
+    wq = tape.parameter(f"l{layer}_wq", rng.normal(0, 0.1, (D, D)).astype(np.float32))
+    wk = tape.parameter(f"l{layer}_wk", rng.normal(0, 0.1, (D, D)).astype(np.float32))
+    wv = tape.parameter(f"l{layer}_wv", rng.normal(0, 0.1, (D, D)).astype(np.float32))
+    wo = tape.parameter(f"l{layer}_wo", rng.normal(0, 0.1, (D, D)).astype(np.float32))
+    ln2_w = tape.parameter(f"l{layer}_ln2_w", np.ones((1, D), np.float32))
+    ln2_b = tape.parameter(f"l{layer}_ln2_b", np.zeros((1, D), np.float32))
+    w1 = tape.parameter(f"l{layer}_w1", rng.normal(0, 0.1, (D, FFN)).astype(np.float32))
+    w2 = tape.parameter(f"l{layer}_w2", rng.normal(0, 0.1, (FFN, D)).astype(np.float32))
+
+    # Causal self-attention
+    x = tape.layer_norm(h, ln1_w, ln1_b)
+    q, k, v = tape.matmul(x, wq), tape.matmul(x, wk), tape.matmul(x, wv)
+    scores = tape.scale(tape.matmul(q, tape.transpose(k)), 1.0 / np.sqrt(D))
+    probs = tape.softmax(tape.add(scores, causal_mask))
+    h = tape.add(h, tape.matmul(tape.matmul(probs, v), wo))
+
+    # Feed-forward block
+    m = tape.layer_norm(h, ln2_w, ln2_b)
+    h = tape.add(h, tape.matmul(tape.relu(tape.matmul(m, w1)), w2))
+
+ln_f_w = tape.parameter("ln_f_w", np.ones((1, D), np.float32))
+ln_f_b = tape.parameter("ln_f_b", np.zeros((1, D), np.float32))
+lm_head = tape.parameter("lm_head", rng.normal(0, 0.1, (D, V)).astype(np.float32))
+logits = tape.matmul(tape.layer_norm(h, ln_f_w, ln_f_b), lm_head, name="logits")
+
+values = evaluate(tape)
+print("logits shape:", values[logits].shape, "next_token:", int(np.argmax(values[logits][-1])))
+```
+
+### 1b. Differentiable training pass (`tape.backward()`)
+
+Add a scalar loss and call `tape.backward(loss)` to turn any `Tape` into a tiled, memory-admitted training plan:
 
 ```python
 from ygaraty.compiler import (
@@ -253,16 +324,37 @@ ygaraty join --runtime native --slot 0
 
 ### Distributed Training
 
+Training recipes are explicit declarative `.json` / `.toml` files (declaring `inputs`, `layers` with `repeat` and `residual` blocks, `loss`, and `optimizer` — lowered straight onto a `ShapeTape` via `build_shape_tape_from_spec`) or Python `.py[:symbol]` files:
+
 ```sh
-# Native Metal / Vulkan / ROCm HIP Transformer DiLoCo over chunked YGT1 TCP
-ygaraty train diloco --tier tiny --workers 2 --rounds 4 --local-steps 8
+# Local pure ShapeTape training (runs compiled StepPlan on Metal/Vulkan/HIP or CPU)
+ygaraty train --recipe recipes/llama_tiny.json --distribution local --rounds 2 --local-steps 4
 
-# Multi-stage 1F1B Pipeline Transformer
-ygaraty train pipeline --stages 2 --stage 0
+# Data-parallel DiLoCo over chunked YGT1 TCP
+ygaraty train --recipe recipes/causal_lm_tiny.json --distribution diloco --workers 2 --rounds 4 --local-steps 8
 
-# Browser WebGPU + native contributor transactional DiLoCo
-ygaraty train serve --dataset fashion-mnist --num-workers 2 --optimizer muon --open-browser
+# Multi-stage 1F1B Pipeline parallelism
+ygaraty train --recipe recipes/causal_lm_100m.json --distribution pipeline --num-stages 2 --stage 0
+
+# Orthogonal dry-run planner (emit Alpa or generic ShapeTape stage plan without training)
+ygaraty train plan --recipe recipes/causal_lm_100m.json
+ygaraty train plan --recipe recipes/convnet_fashion_mnist.json --devices-per-island 2
+
+# Orthogonal session server (invite remote browser WebGPU or native contributors via token)
+ygaraty train serve --recipe recipes/convnet_fashion_mnist.json --num-workers 2 --open-browser
 ygaraty train contribute --url http://127.0.0.1:8000 --token <TOKEN> --backend auto
+
+# Custom Python ModelSpec / Tape recipe file (`.py` or `.py:symbol`)
+ygaraty train --recipe recipes/custom_lm_spec.py --distribution diloco --workers 2 --rounds 2
+```
+
+You can also inspect or differentiate any declarative recipe directly in Python:
+
+```python
+from ygaraty.training.recipe_loader import load_recipe_file
+
+compiled = load_recipe_file("recipes/causal_lm_tiny.json").to_shape_tape(backward=True)
+print("Parameters:", len(compiled.parameters), "Tape nodes:", len(compiled.tape.nodes))
 ```
 
 ---

@@ -479,6 +479,66 @@ __global__ void point_f32(float *arena, YGPointDims d, uint32_t *fault, const ui
                 float u = float(h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
                 value = (u >= d.p0) ? (x / (1.0f - d.p0)) : 0.0f;
             }
+        } else if (op == 31u) {
+            float sig = 1.0f / (1.0f + expf(-x));
+            value = x * sig;
+        } else if (op == 32u) {
+            float sig = 1.0f / (1.0f + expf(-x));
+            float dy = arena[at_view(d.b, row, col)];
+            value = dy * sig * (1.0f + x * (1.0f - sig));
+        } else if (op == 33u) {
+            float ms = 0.0f;
+            for (uint32_t j = 0u; j < d.a.cols; j++) {
+                float v = arena[at_view(d.a, row, j)];
+                ms += v * v;
+            }
+            float inv = rsqrtf(ms / float(d.a.cols) + d.p3);
+            value = x * inv * arena[at_view(d.b, 0u, col)];
+        } else if (op == 34u) {
+            if (d.aux_index == 1u) {
+                float acc = 0.0f;
+                for (uint32_t r = 0u; r < d.a.rows; r++) {
+                    float ms = 0.0f;
+                    for (uint32_t j = 0u; j < d.a.cols; j++) {
+                        float v = arena[at_view(d.a, r, j)];
+                        ms += v * v;
+                    }
+                    float inv = rsqrtf(ms / float(d.a.cols) + d.p3);
+                    acc += arena[at_view(d.c, r, col)] * arena[at_view(d.a, r, col)] * inv;
+                }
+                value = acc;
+            } else {
+                float ms = 0.0f;
+                float dot = 0.0f;
+                for (uint32_t j = 0u; j < d.a.cols; j++) {
+                    float v = arena[at_view(d.a, row, j)];
+                    ms += v * v;
+                    dot += arena[at_view(d.c, row, j)] * arena[at_view(d.b, 0u, j)] * v;
+                }
+                float inv = rsqrtf(ms / float(d.a.cols) + d.p3);
+                float mean_dot = dot / float(d.a.cols);
+                float dyw = arena[at_view(d.c, row, col)] * arena[at_view(d.b, 0u, col)];
+                value = (dyw - x * mean_dot * inv * inv) * inv;
+            }
+        } else if (op == 35u || op == 36u) {
+            uint32_t T = d.count;
+            uint32_t Dh = d.aux_index;
+            uint32_t half_d = Dh / 2u;
+            uint32_t pos = row % T;
+            uint32_t h_off = (col / Dh) * Dh;
+            uint32_t local_c = col - h_off;
+            uint32_t pair_i = (local_c < half_d) ? local_c : (local_c - half_d);
+            float freq = expf((-2.0f * float(pair_i) / float(Dh)) * logf(d.p0));
+            float ang = float(pos) * freq;
+            float ca = cosf(ang);
+            float sa = sinf(ang);
+            float x0 = arena[at_view(d.a, row, h_off + pair_i)];
+            float x1 = arena[at_view(d.a, row, h_off + pair_i + half_d)];
+            if (op == 35u) {
+                value = (local_c < half_d) ? (x0 * ca - x1 * sa) : (x0 * sa + x1 * ca);
+            } else {
+                value = (local_c < half_d) ? (x0 * ca + x1 * sa) : (-x0 * sa + x1 * ca);
+            }
         }
     }
     store_checked(arena, d.dest, row, col, value, fault);

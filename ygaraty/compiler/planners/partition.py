@@ -294,3 +294,76 @@ def partition_tape(
         for idx, (first, last, wname, backend, est) in enumerate(specs)
     )
     return PartitionedGraph(stages=stages, dag_dict=dag_dict)
+
+
+def slice_shape_tape_stage(
+    compiled,
+    node_start: int,
+    node_end: int,
+    *,
+    stage_id: int,
+    num_stages: int,
+    insert_p2p: bool = False,
+) -> tuple[ShapeTape, list[str], list[str]]:
+    """Slice ``compiled.tape.nodes[node_start:node_end]`` into a standalone stage ``ShapeTape``.
+
+    Returns ``(stage_tape, boundary_inputs, boundary_outputs)``.
+    """
+    src_tape = compiled.tape
+    param_set = set(compiled.parameters)
+    stage_nodes = src_tape.nodes[node_start:node_end]
+    stage_node_ids = {n.id for n in stage_nodes}
+    downstream_inputs = {
+        inp for n in src_tape.nodes[node_end:] for inp in n.inputs
+    }
+
+    stage_tape = ShapeTape()
+    boundary_inputs: list[str] = []
+    boundary_outputs: list[str] = []
+    remap: dict[str, str] = {}
+
+    for node in stage_nodes:
+        for inp in node.inputs:
+            if inp in stage_node_ids or inp in stage_tape.shapes or inp in remap:
+                continue
+            if inp in param_set:
+                meta = dict(src_tape.values[inp])
+                meta.pop("shape", None)
+                stage_tape.declare(inp, src_tape.shapes[inp], meta, parameter=True)
+            elif inp in src_tape.values:
+                meta = dict(src_tape.values[inp])
+                meta.pop("shape", None)
+                stage_tape.declare(inp, src_tape.shapes[inp], meta, parameter=False)
+            else:
+                boundary_inputs.append(inp)
+                if insert_p2p and stage_id > 0:
+                    recv_id = stage_tape.p2p_recv(
+                        src_tape.shapes[inp], peer=stage_id - 1, tag=len(boundary_inputs) - 1
+                    )
+                    remap[inp] = recv_id
+                else:
+                    stage_tape.declare(
+                        inp, src_tape.shapes[inp], dict(kind="zeros"), parameter=False
+                    )
+
+    for node in stage_nodes:
+        mapped_inputs = [remap.get(inp, inp) for inp in node.inputs]
+        out_id = stage_tape.op(
+            node.op,
+            mapped_inputs,
+            tuple(node.shape),
+            attrs=dict(node.attrs),
+            name=node.id,
+        )
+        if node.id in downstream_inputs:
+            boundary_outputs.append(out_id)
+            if insert_p2p and stage_id < num_stages - 1:
+                stage_tape.p2p_send(
+                    out_id, peer=stage_id + 1, tag=len(boundary_outputs) - 1
+                )
+
+    if not boundary_outputs and stage_nodes:
+        boundary_outputs.append(stage_nodes[-1].id)
+
+    return stage_tape, boundary_inputs, boundary_outputs
+

@@ -1,0 +1,46 @@
+{
+  "name": "100m-causal-lm",
+  "num_microbatches": 4,
+  "inputs": {
+    "tokens": { "dtype": "int32", "shape": [6, 128] },
+    "targets": { "dtype": "int32", "shape": [6, 128] }
+  },
+  "layers": [
+    { "op": "embedding", "input": "tokens", "vocab": 8192, "dim": 768, "name": "tok_emb" },
+    {
+      "repeat": 12,
+      "prefix": "l",
+      "layers": [
+        {
+          "op": "residual",
+          "layers": [
+            { "op": "layer_norm", "eps": 1e-5, "name": "ln1" },
+            { "op": "mha_causal", "heads": 12, "name": "attn" }
+          ]
+        },
+        {
+          "op": "residual",
+          "layers": [
+            { "op": "layer_norm", "eps": 1e-5, "name": "ln2" },
+            { "op": "linear", "out": 3072, "bias": false, "name": "ffn_up" },
+            { "op": "relu" },
+            { "op": "linear", "out": 768, "bias": false, "name": "ffn_down" }
+          ]
+        }
+      ]
+    },
+    { "op": "layer_norm", "eps": 1e-5, "name": "ln_f" },
+    { "op": "linear", "out": 8192, "bias": false, "name": "lm_head" }
+  ],
+  "loss": {
+    "op": "cross_entropy",
+    "targets": "targets",
+    "label_smoothing": 0.0
+  },
+  "optimizer": {
+    "kind": "adam",
+    "lr": 0.0003,
+    "weight_decay": 0.0,
+    "clip_norm": 0.0
+  }
+}

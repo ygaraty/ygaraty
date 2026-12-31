@@ -139,18 +139,20 @@ Training uses the same `Tape` / `ShapeTape` graph compiler, differentiable colle
 
 ```sh
 # 1. Native Metal / Vulkan / ROCm HIP Transformer DiLoCo over chunked YGT1 TCP
-ygaraty train diloco --tier tiny --workers 2 --rounds 4 --local-steps 8
+ygaraty train diloco --recipe recipes/causal_lm_tiny.json --workers 2 --rounds 4 --local-steps 8
 
 # 2. Multi-stage 1F1B Pipeline Transformer across heterogeneous GPUs
-ygaraty train pipeline --stages 2 --stage 0
+ygaraty train pipeline --recipe recipes/causal_lm_100m.json --num-stages 2 --stage 0
 
-# 3. Emit an Alpa-style (TP, 1F1B, DiLoCo) cluster execution plan
-ygaraty train plan
+# 3. Emit an Alpa-style (TP, 1F1B, DiLoCo) cluster execution plan for any recipe
+ygaraty train plan --recipe recipes/causal_lm_100m.json
 
 # 4. Transactional browser WebGPU + native contributor DiLoCo with Muon
-ygaraty train serve --dataset fashion-mnist --num-workers 2 \
-  --optimizer muon --local-steps 8 --batch-size 16 --rounds 10 \
-  --run-dir runs/fashion-muon --open-browser
+ygaraty train serve --recipe recipes/convnet_fashion_mnist.json --num-workers 2 \
+  --local-steps 8 --rounds 10 --run-dir runs/fashion-muon --open-browser
+
+# 5. Bring your own Python Tape recipe file (`.py` or `.py:symbol`)
+ygaraty train --recipe recipes/custom_mlp_tape.py --workers 2 --rounds 2
 ```
 
 See [docs/distributed-training.md](docs/distributed-training.md) and [docs/native-training.md](docs/native-training.md) for full recipes, optimizers, and benchmarks.

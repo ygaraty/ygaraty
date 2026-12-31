@@ -322,6 +322,19 @@ def append_whole_tensor_optimizer(
             )
             gid = f"cg_{pid}"
 
+        if optimizer == "sgd":
+            tasks.append(
+                Task(
+                    f"upd_w_{pid}",
+                    "sgd",
+                    [Input(pid), Input(gid)],
+                    sh,
+                    {"learning_rate": learning_rate, "lr_scale": 1.0},
+                )
+            )
+            updates[pid] = f"upd_w_{pid}"
+            continue
+
         use_muon = (
             optimizer == "muon"
             and len(sh) == 2

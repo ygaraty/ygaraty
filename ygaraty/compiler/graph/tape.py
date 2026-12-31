@@ -49,7 +49,7 @@ class Tape:
         Returns an immutable inference plan. Compilation validates graph
         metadata only; call the plan's run(inputs=...) to evaluate it.
         """
-        from ..inference.forward import ForwardPlan
+        from ygaraty.inference.forward import ForwardPlan
 
         return ForwardPlan.from_tape(self, outputs=outputs)
 
@@ -261,6 +261,38 @@ class Tape:
             [a, weight, bias],
             self.shapes[a],
             {"epsilon": epsilon},
+        )
+
+    def rms_norm(self, a, weight, epsilon=1e-5, name=None):
+        """Root-mean-square layer normalization (Llama / Qwen / Gemma)."""
+        if self.shapes[weight] != (1, self.shapes[a][1]):
+            raise ValueError("RMSNorm weight must be 1 x columns")
+        return self._op(
+            "rms_norm",
+            [a, weight],
+            self.shapes[a],
+            {"epsilon": float(epsilon)},
+            name,
+        )
+
+    def silu(self, a, name=None):
+        """SiLU / Swish activation: x * sigmoid(x)."""
+        return self._op("silu", [a], self.shapes[a], name=name)
+
+    def rope(self, a, *, seq_len, head_dim, theta=10000.0, name=None):
+        """Rotary position embeddings (half-split per head)."""
+        _rows, d = self.shapes[a]
+        hd = int(head_dim)
+        if hd < 2 or hd % 2 != 0 or d % hd != 0:
+            raise ValueError(
+                f"RoPE requires even head_dim dividing width {d}, got {head_dim}"
+            )
+        return self._op(
+            "rope",
+            [a],
+            self.shapes[a],
+            {"seq_len": int(seq_len), "head_dim": hd, "theta": float(theta)},
+            name,
         )
 
     def concat_columns(self, values):
@@ -982,6 +1014,29 @@ class Tape:
                             dict(node.attrs, index=index),
                         ),
                     )
+            elif node.op == "rms_norm":
+                for index, value in enumerate(node.inputs):
+                    acc(
+                        value,
+                        self._op(
+                            "rms_norm_backward",
+                            [a, node.inputs[1], g],
+                            self.shapes[value],
+                            dict(node.attrs, index=index),
+                        ),
+                    )
+            elif node.op == "silu":
+                acc(a, self._op("silu_backward", [a, g], self.shapes[a]))
+            elif node.op == "rope":
+                acc(
+                    a,
+                    self._op(
+                        "rope_backward",
+                        [g],
+                        self.shapes[a],
+                        dict(node.attrs),
+                    ),
+                )
             elif node.op == "concat_columns":
                 start = 0
                 for value in node.inputs:
@@ -1260,6 +1315,7 @@ class Tape:
         for value in list(pieces):
             combine(value)
         self.loss = loss
+        self.all_gradients = dict(gradients)
         self.gradients = {}
         owned = {
             p for layer in self.owned_layers.values() for p in layer["params"]

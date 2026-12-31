@@ -1,0 +1,58 @@
+{
+  "name": "llama-tiny",
+  "inputs": {
+    "tokens": { "dtype": "int32", "shape": [2, 32] },
+    "targets": { "dtype": "int32", "shape": [2, 32] }
+  },
+  "layers": [
+    { "op": "embedding", "input": "tokens", "vocab": 512, "dim": 64, "name": "tok_emb" },
+    {
+      "repeat": 2,
+      "prefix": "l",
+      "layers": [
+        {
+          "op": "residual",
+          "layers": [
+            { "op": "rms_norm", "eps": 1e-5, "name": "norm1" },
+            { "op": "rope", "heads": 4, "theta": 10000.0 },
+            { "op": "mha_causal", "heads": 4, "name": "attn" }
+          ]
+        },
+        {
+          "op": "residual",
+          "layers": [
+            { "op": "rms_norm", "eps": 1e-5, "name": "norm2" },
+            {
+              "op": "parallel",
+              "merge": "mul",
+              "branches": [
+                [
+                  { "op": "linear", "out": 192, "bias": false, "name": "w_gate" },
+                  { "op": "silu" }
+                ],
+                [
+                  { "op": "linear", "out": 192, "bias": false, "name": "w_up" }
+                ]
+              ]
+            },
+            { "op": "linear", "out": 64, "bias": false, "name": "w_down" }
+          ]
+        }
+      ]
+    },
+    { "op": "rms_norm", "eps": 1e-5, "name": "norm_f" },
+    { "op": "linear", "out": 512, "bias": false, "name": "lm_head" }
+  ],
+  "loss": {
+    "op": "cross_entropy",
+    "targets": "targets",
+    "label_smoothing": 0.0
+  },
+  "optimizer": {
+    "kind": "muon",
+    "lr": 0.001,
+    "muon_lr_mult": 10.0,
+    "muon_momentum": 0.95,
+    "muon_ns_steps": 5
+  }
+}

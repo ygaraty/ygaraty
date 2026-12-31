@@ -8,6 +8,25 @@ Open an issue or a pull request with a clear purpose. Small, focused changes and
 early experiments are welcome. For a larger direction, an issue is a useful
 place to compare ideas before investing in an implementation.
 
+## The Ygaraty Way (Architecture Rules)
+
+Ygaraty is a **general distributed computing framework** where inference and
+training are user-level workloads on `Tape` / `ShapeTape`. All new development
+must follow the rules in [AGENTS.md](AGENTS.md):
+
+- **No new servers, per-model runners, or standalone scripts:** reuse the shared
+  `ygaraty-agent` (inference), `NativeTrainingExecutor` (training), and unified
+  CLI (`ygaraty train --recipe <file> --distribution {local,diloco,pipeline}`,
+  plus orthogonal `plan` and `serve`).
+- **New models are recipes only:** express training models with `ModelSpec`
+  (`ygaraty/spec.py`) or declarative `.json`/`.toml` files in `recipes/`, and
+  inference models as pure `ShapeTape` files (`ygaraty/models/*_tape.py`).
+- **Missing ops go in as reusable primitives:** add once to `Tape`, CPU
+  `runtime/kernels.py`, single-source `kernel_codegen.py` (regenerate shaders
+  for Metal/Vulkan/HIP), `declarative.py`, and `ygaraty/spec.py`.
+- **Keep boundaries clean:** `ygaraty/compiler/` must have zero upward imports
+  (checked by `tests/core/test_architecture_boundaries.py`).
+
 ## Keep it easy to verify
 
 Include these basics in your contribution:

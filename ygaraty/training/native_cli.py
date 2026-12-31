@@ -54,10 +54,16 @@ def main_diloco(argv: list[str] | None = None) -> int:
 
     p = argparse.ArgumentParser(
         prog="ygaraty train diloco",
-        description="Run native Metal/Vulkan Transformer DiLoCo over chunked YGT1 TCP.",
+        description="Run native Metal/Vulkan/HIP Transformer DiLoCo over chunked YGT1 TCP.",
+    )
+    p.add_argument(
+        "--recipe",
+        type=str,
+        default=None,
+        help="Path to a recipe file (.json, .toml, or .py[:symbol]) describing the model",
     )
     p.add_argument("--worker", action="store_true", help="Run as a remote worker connecting to a coordinator")
-    p.add_argument("--tier", choices=list(TIERS), default="tiny")
+    p.add_argument("--tier", choices=list(TIERS), default="tiny", help="Built-in size preset when --recipe is omitted")
     p.add_argument("--host", default="127.0.0.1", help="Coordinator host (worker) or bind address (coordinator)")
     p.add_argument("--port", type=int, default=19800, help="Coordinator TCP port (0 for ephemeral)")
     p.add_argument("--workers", type=int, default=1, help="Total workers in the session (coordinator)")
@@ -72,20 +78,32 @@ def main_diloco(argv: list[str] | None = None) -> int:
     p.add_argument("--seed", type=int, default=2026)
     args = p.parse_args(argv)
 
+    step_plan_builder = None
+    if args.recipe:
+        from ygaraty.training.recipe_loader import load_recipe_file
+
+        loaded = load_recipe_file(args.recipe)
+        spec = loaded.to_transformer_tier_spec()
+        if loaded.is_declarative():
+            step_plan_builder = lambda seed: loaded.to_step_plan(seed=seed)  # noqa: E731
+    else:
+        spec = TIERS[args.tier]
+
     if args.worker:
         rep = run_worker_node(
             args.host,
             args.port,
             tier=args.tier,
+            spec=spec,
             local_steps=args.local_steps,
             seed=args.seed,
             mixed_precision=not args.fp32,
             wire_dtype=args.wire_dtype,
+            step_plan_builder=step_plan_builder,
         )
         print(json.dumps(rep, indent=2))
         return 0
 
-    spec = TIERS[args.tier]
     corpus_root = args.corpus or Path.cwd()
     train_tokens, val_tokens = load_repo_corpus_tokens(corpus_root, spec.vocab)
     local_err: list[Exception] = []
@@ -94,7 +112,7 @@ def main_diloco(argv: list[str] | None = None) -> int:
     def on_listen(actual_port: int):
         print(
             f"[ygaraty train diloco] listening on {args.host}:{actual_port} "
-            f"(tier={args.tier}, workers={args.workers}, wire={args.wire_dtype})",
+            f"(model={spec.name}, workers={args.workers}, wire={args.wire_dtype})",
             file=sys.stderr,
             flush=True,
         )
@@ -105,10 +123,12 @@ def main_diloco(argv: list[str] | None = None) -> int:
                         "127.0.0.1",
                         actual_port,
                         tier=args.tier,
+                        spec=spec,
                         local_steps=args.local_steps,
                         seed=args.seed,
                         mixed_precision=not args.fp32,
                         wire_dtype=args.wire_dtype,
+                        step_plan_builder=step_plan_builder,
                     )
                 except Exception as exc:
                     local_err.append(exc)
@@ -119,6 +139,7 @@ def main_diloco(argv: list[str] | None = None) -> int:
 
     summary = run_coordinator(
         tier=args.tier,
+        spec=spec,
         num_workers=args.workers,
         rounds=args.rounds,
         train_tokens=train_tokens,
@@ -130,6 +151,7 @@ def main_diloco(argv: list[str] | None = None) -> int:
         seed=args.seed,
         wire_dtype=args.wire_dtype,
         on_listen=on_listen,
+        step_plan_builder=step_plan_builder,
     )
     for t in local_thread:
         t.join(15.0)
@@ -146,9 +168,15 @@ def main_pipeline(argv: list[str] | None = None) -> int:
 
     p = argparse.ArgumentParser(
         prog="ygaraty train pipeline",
-        description="Run one stage of a native Metal/Vulkan 1F1B Pipeline Transformer over YGT1 TCP.",
+        description="Run one stage of a native Metal/Vulkan/HIP 1F1B Pipeline Transformer over YGT1 TCP.",
     )
-    p.add_argument("--spec", choices=list(PIPELINE_SPECS), default="100m")
+    p.add_argument(
+        "--recipe",
+        type=str,
+        default=None,
+        help="Path to a recipe file (.json, .toml, or .py[:symbol]) describing the model",
+    )
+    p.add_argument("--spec", choices=list(PIPELINE_SPECS), default="100m", help="Built-in preset when --recipe is omitted")
     p.add_argument("--stage", type=int, required=True, help="Zero-based stage index (0 .. num-stages-1)")
     p.add_argument("--num-stages", type=int, default=3)
     p.add_argument("--layer-split", default="", help="Comma-separated uneven layer counts, e.g. 11,6,4")
@@ -164,7 +192,12 @@ def main_pipeline(argv: list[str] | None = None) -> int:
     p.add_argument("--seed", type=int, default=2026)
     args = p.parse_args(argv)
 
-    spec = PIPELINE_SPECS[args.spec]
+    if args.recipe:
+        from ygaraty.training.recipe_loader import load_recipe_file
+
+        spec = load_recipe_file(args.recipe).to_pipeline_spec()
+    else:
+        spec = PIPELINE_SPECS[args.spec]
     if args.synthetic:
         rng = np.random.default_rng(args.seed)
         tokens = np.tile(rng.integers(0, spec.vocab, size=256, dtype=np.uint32), 40)
@@ -228,7 +261,13 @@ def main_plan(argv: list[str] | None = None) -> int:
         prog="ygaraty train plan",
         description="Emit an Alpa-style (TP, 1F1B stages, DiLoCo islands) training plan.",
     )
-    p.add_argument("--spec", choices=list(PIPELINE_SPECS), default="160m")
+    p.add_argument(
+        "--recipe",
+        type=str,
+        default=None,
+        help="Path to a recipe file (.json, .toml, or .py[:symbol]) describing the model",
+    )
+    p.add_argument("--spec", choices=list(PIPELINE_SPECS), default="160m", help="Built-in preset when --recipe is omitted")
     p.add_argument("--num-islands", type=int, default=1)
     p.add_argument("--devices-per-island", type=int, default=3)
     p.add_argument("--device-tflops", type=float, default=1.0)
@@ -243,7 +282,40 @@ def main_plan(argv: list[str] | None = None) -> int:
     )
     args = p.parse_args(argv)
 
-    ps = PIPELINE_SPECS[args.spec]
+    caps = (
+        [float(x) for x in args.stage_capacities.split(",") if x.strip()]
+        if args.stage_capacities
+        else [1.0] * args.devices_per_island
+    )
+
+    if args.recipe:
+        from ygaraty.training.recipe_loader import load_recipe_file
+
+        loaded = load_recipe_file(args.recipe)
+        if loaded.is_declarative():
+            compiled = loaded.to_shape_tape(backward=False)
+            s = compiled.summary
+            is_transformer = bool(s.get("vocab") and s.get("layers") and s.get("heads"))
+            if not is_transformer:
+                from ygaraty.compiler.graph.cost import (
+                    plan_blocks_to_stages,
+                    profile_shape_tape_blocks,
+                )
+
+                blocks = profile_shape_tape_blocks(compiled)
+                plan_dict = plan_blocks_to_stages(
+                    blocks,
+                    device_tflops=[args.device_tflops * c for c in caps],
+                    device_vram_bytes=[int(args.device_vram_gb * (1024**3))] * len(caps),
+                    inter_stage_bw_gb_s=args.lan_gbps / 8.0,
+                    num_microbatches=int(s.get("num_microbatches", 4)),
+                )
+                plan_dict["model"] = compiled.name
+                print(json.dumps(plan_dict, indent=2))
+                return 0
+        ps = loaded.to_pipeline_spec()
+    else:
+        ps = PIPELINE_SPECS[args.spec]
     model = TrainingModelSpec(
         name=ps.name,
         num_layers=ps.layers,
@@ -253,11 +325,6 @@ def main_plan(argv: list[str] | None = None) -> int:
         vocab=ps.vocab,
         seq_len=ps.seq_len,
         global_batch=ps.micro_batch * ps.num_microbatches,
-    )
-    caps = (
-        [float(x) for x in args.stage_capacities.split(",") if x.strip()]
-        if args.stage_capacities
-        else [1.0] * args.devices_per_island
     )
     meshes = [
         DeviceMesh(
