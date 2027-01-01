@@ -354,9 +354,25 @@ reference on loopback:
 Metal and Vulkan with zero materialized score VRAM (`T=1024, Dh=64` parity:
 `fwd_err = 5.17e-8`, `bwd_err = 1.57e-6`).
 
-See [research/training-second-season-local.md](https://github.com/ygaraty/ygaraty/blob/main/research/training-second-season-local.md)
-for the full consolidated Season 2 benchmark tables, nanochat KPI comparison,
-and reproduction commands.
+#### Generic `ShapeTape` 1F1B Pipeline (any recipe + sparse tied-embedding sync)
+
+Passing `--recipe <file>` to `ygaraty train --distribution pipeline` (or `ygaraty train pipeline`) runs the generic `ShapeTape`-driven 1F1B engine (`partition_compiled_tape_for_pipeline()` + single-arena phased GPU execution):
+
+- **Any declarative recipe:** Llama (`RMSNorm` + `RoPE` + `SwiGLU`), Causal LM, Encoder-Decoder seq2seq (automatically threading multi-hop skip tensors like `enc_out` across intermediate stages), ConvNets, MLPs, and multi-loss DAGs.
+- **Full on-GPU training step:** single-arena `1/M` microbatch gradient accumulation, true global L2 gradient clipping across all stages (`clip_norm`), on-GPU `AdamW` / `Muon` / `SGD`, cosine/inv-sqrt LR schedules, sharded per-stage checkpoints (`--checkpoint-dir` / `--resume-from`), and forward-only validation (`--eval-interval`).
+- **Sparse active-row tied-embedding sync + 1-hop shortcut:** for endpoint-only tied weights (e.g. `tok_emb` on Stage 0 and `lm_head` on Stage $S-1$), `--rendezvous` opens a direct Stage 0 ↔ Stage $S-1$ shortcut channel (bypassing intermediate stages completely) and automatically transmits only non-zero embedding gradient rows (`f32le` indices + `wire_dtype` values) whenever `< 50%` of vocabulary rows are active.
+- **Firewall-safe zero-config `--rendezvous`:** Stage 0 hosts a lightweight coordination port (`--rendezvous-port`), gathers per-stage `--capacity` speeds for automatic heterogeneous layer cuts, and wires neighbor links using an **even-listens / odd-connects** topology so firewalled middle stages (e.g., Linux `ufw`) need zero open inbound ports.
+
+Live 3-GPU LAN validation on the **60.46M EN→PT-BR Muon Translator** ([`recipes/translator_en_pt_60m.json`](https://github.com/ygaraty/ygaraty/blob/main/recipes/translator_en_pt_60m.json), `7,3,2` split, `12,288` target tok/step, `--corpus docs`, `M5 Metal → AMD 680M Vulkan → M1 Metal`):
+
+| Configuration | Arena VRAM (M5 / AMD / M1) | Wall (3 steps) | Live tok/s | Stage 0 / AMD Wire | Loss Parity vs. 1× M5 |
+|---|---:|---:|---:|---:|---|
+| 1× Apple M5 (reference) | `2,146 MB` | `39.19 s` | **940.6** | `0 MB` | `10.4263 → 9.2476 → 8.2724` |
+| 3-Stage 1F1B (`f32le` chain) | `1,248 / 441 / 1,059 MB` | `86.78 s` | `424.8` | `259.5 / 519.0 MB` | `8.4e-5` (`--synthetic`) |
+| 3-Stage 1F1B (`f16le` chain) | `1,248 / 441 / 1,059 MB` | `64.85 s` (`1.34×`) | `568.5` | `165.8 / 331.5 MB` | `7.3e-5` (`--synthetic`) |
+| **3-Stage 1F1B (Sparse + 1-hop, real text)** | **`1,248 / 441 / 1,059 MB`** *(4.86×↓ AMD)* | **`48.17 s` (`1.80×`)** | **`765.4`** | **`78.8 / 144.0 MB`** *(`7.21%` rows)* | **`10.4263 → 9.2476 → 8.2725` (`4.1e-5`)** |
+
+See [research/generic-1f1b-local.md](https://github.com/ygaraty/ygaraty/blob/main/research/generic-1f1b-local.md) for the full 1F1B vs. DiLoCo vs. remote MI300X comparison and [research/training-second-season-local.md](https://github.com/ygaraty/ygaraty/blob/main/research/training-second-season-local.md) for the Season 2 benchmark tables.
 
 ### CLI subcommands (`ygaraty train`)
 

@@ -149,9 +149,9 @@ ygaraty train serve --recipe recipes/llama_tiny.py --corpus ./data --num-workers
 # Join from native Metal / Vulkan / HIP / CPU machines alongside browser WebGPU tabs:
 ygaraty train contribute --url http://127.0.0.1:8766 --token <JOIN_TOKEN> --backend auto
 
-# 3. Multi-stage generic ShapeTape 1F1B Pipeline across heterogeneous GPUs (any recipe, auto-wired via rendezvous)
-ygaraty train --recipe recipes/llama_tiny.py --distribution pipeline --num-stages 2 --stage 0 --rendezvous-port 19850 --capacity 2.0
-ygaraty train --recipe recipes/llama_tiny.py --distribution pipeline --num-stages 2 --stage 1 --rendezvous <STAGE0_IP>:19850 --capacity 1.0
+# 3. Multi-stage generic ShapeTape 1F1B Pipeline across heterogeneous GPUs (any recipe, firewall-safe rendezvous & sparse tied sync)
+ygaraty train --recipe recipes/llama_tiny.py --distribution pipeline --num-stages 2 --stage 0 --rendezvous-port 19850 --capacity 2.0 --wire-dtype f16le
+ygaraty train --recipe recipes/llama_tiny.py --distribution pipeline --num-stages 2 --stage 1 --rendezvous <STAGE0_IP>:19850 --capacity 1.0 --wire-dtype f16le
 
 # 4. Emit an Alpa-style (TP, 1F1B, DiLoCo) cluster execution plan for any recipe
 ygaraty train plan --recipe recipes/causal_lm_100m.json

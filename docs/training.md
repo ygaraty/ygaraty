@@ -50,9 +50,10 @@ ygaraty train --recipe recipes/llama_tiny.py --distribution diloco --worker --ho
 # Recipe-agnostic DiLoCo on custom .npz datasets (MSE, multi-loss, ConvNet, MLP, etc.)
 ygaraty train --recipe my_model.json --distribution diloco --workers 2 --rounds 4 --data dataset.npz
 
-# Multi-stage 1F1B Pipeline parallelism (any recipe, auto-wired via rendezvous + checkpoints)
-ygaraty train --recipe recipes/llama_tiny.py --distribution pipeline --num-stages 2 --stage 0 --rendezvous-port 19850 --capacity 2.0 --checkpoint-dir runs/pipe-ckpt
-ygaraty train --recipe recipes/llama_tiny.py --distribution pipeline --num-stages 2 --stage 1 --rendezvous <STAGE0_IP>:19850 --capacity 1.0 --checkpoint-dir runs/pipe-ckpt
+# Multi-stage 1F1B Pipeline parallelism (any recipe, firewall-safe rendezvous, sparse tied sync + checkpoints)
+ygaraty train --recipe recipes/translator_en_pt_60m.json --distribution pipeline --num-stages 3 --stage 0 --rendezvous-port 19850 --capacity 3.1 --wire-dtype f16le --corpus ./docs --checkpoint-dir runs/pipe-ckpt
+ygaraty train --recipe recipes/translator_en_pt_60m.json --distribution pipeline --num-stages 3 --stage 1 --rendezvous <STAGE0_IP>:19850 --capacity 1.6 --wire-dtype f16le --corpus ./docs --checkpoint-dir runs/pipe-ckpt
+ygaraty train --recipe recipes/translator_en_pt_60m.json --distribution pipeline --num-stages 3 --stage 2 --rendezvous <STAGE0_IP>:19850 --capacity 1.0 --wire-dtype f16le --corpus ./docs --checkpoint-dir runs/pipe-ckpt
 
 # Dry-run heterogeneous placement planning (works for Transformers AND non-Transformers like ConvNets)
 ygaraty train plan --recipe recipes/causal_lm_100m.json
