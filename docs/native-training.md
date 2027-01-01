@@ -379,7 +379,12 @@ ygaraty train --recipe recipes/convnet_fashion_mnist.json --distribution diloco 
 # 3. Emit an Alpa or generic ShapeTape placement plan for any recipe
 ygaraty train plan --recipe recipes/causal_lm_100m.json --stage-capacities 3.1,1.6,1.0
 
-# 4. Run a 3-stage heterogeneous 1F1B Pipeline (Metal -> Vulkan -> Metal)
+# 4. Run a 3-stage heterogeneous ShapeTape 1F1B Pipeline (auto-wired via rendezvous, any recipe, on-GPU AdamW/Muon/SGD + checkpoints)
+ygaraty train --recipe recipes/llama_tiny.py --distribution pipeline --stage 0 --num-stages 3 --rendezvous-port 19850 --capacity 3.1 --checkpoint-dir runs/pipe
+ygaraty train --recipe recipes/llama_tiny.py --distribution pipeline --stage 1 --num-stages 3 --rendezvous <S0_IP>:19850 --capacity 1.6 --checkpoint-dir runs/pipe
+ygaraty train --recipe recipes/llama_tiny.py --distribution pipeline --stage 2 --num-stages 3 --rendezvous <S0_IP>:19850 --capacity 1.0 --checkpoint-dir runs/pipe
+
+# Or wire static P2P ports explicitly with manual --layer-split:
 ygaraty train --recipe recipes/causal_lm_100m.json --distribution pipeline --stage 0 --num-stages 3 --layer-split 6,4,2 --next-port 19826
 ygaraty train --recipe recipes/causal_lm_100m.json --distribution pipeline --stage 2 --num-stages 3 --layer-split 6,4,2 --prev-port 19827
 ygaraty train --recipe recipes/causal_lm_100m.json --distribution pipeline --stage 1 --num-stages 3 --layer-split 6,4,2 --prev-host <S0_IP> --prev-port 19826 --next-host <S2_IP> --next-port 19827

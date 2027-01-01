@@ -214,7 +214,7 @@ def build_pipeline_parser() -> argparse.ArgumentParser:
 
     p = argparse.ArgumentParser(
         prog="ygaraty train pipeline",
-        description="Run one stage of a native Metal/Vulkan/HIP 1F1B Pipeline Transformer over YGT1 TCP.",
+        description="Run one stage of a ShapeTape-driven 1F1B Pipeline over YGT1 TCP for any recipe.",
     )
     p.add_argument(
         "--recipe",
@@ -225,64 +225,167 @@ def build_pipeline_parser() -> argparse.ArgumentParser:
     p.add_argument("--spec", choices=list(PIPELINE_SPECS), default="100m", help="Built-in preset when --recipe is omitted")
     p.add_argument("--stage", type=int, required=True, help="Zero-based stage index (0 .. num-stages-1)")
     p.add_argument("--num-stages", type=int, default=3)
+    p.add_argument("--microbatches", type=int, default=0, help="Microbatches per global step (0 = recipe default or max(4, num-stages))")
     p.add_argument("--layer-split", default="", help="Comma-separated uneven layer counts, e.g. 11,6,4")
+    p.add_argument("--stage-capacities", default="", help="Comma-separated relative device speeds for auto-balanced stage cuts, e.g. 3.1,1.6,1.0")
     p.add_argument("--wire-dtype", choices=["f32le", "f16le"], default="f16le")
     p.add_argument("--steps", type=int, default=6)
     p.add_argument("--fp32", action="store_true")
+    p.add_argument(
+        "--backend",
+        choices=["auto", "metal", "vulkan", "hip", "cpu"],
+        default="auto",
+        help="Execution backend for this pipeline stage (default: auto)",
+    )
+    p.add_argument("--no-async-p2p", action="store_true", help="Disable overlapped background P2P send queue")
+    p.add_argument("--rendezvous", default="", help="Auto-wire neighbor P2P channels via Stage 0 rendezvous HOST:PORT (stages 1..S-1)")
+    p.add_argument("--rendezvous-port", type=int, default=0, help="Listen port for Stage 0 rendezvous auto-wiring")
+    p.add_argument("--capacity", type=float, default=1.0, help="Relative compute speed of this stage for auto-balanced rendezvous splitting")
     p.add_argument("--prev-host", default="", help="Connect to stage-1 host (omit to listen on --prev-port)")
     p.add_argument("--prev-port", type=int, default=0)
     p.add_argument("--next-host", default="", help="Connect to stage+1 host (omit to listen on --next-port)")
     p.add_argument("--next-port", type=int, default=0)
     p.add_argument("--corpus", type=Path, default=None, help="Directory of .py/.md text files")
-    p.add_argument("--synthetic", action="store_true", help="Use deterministic synthetic token stream")
+    p.add_argument("--data", type=Path, default=None, help="Path to .npz file with named arrays matching recipe inputs")
+    p.add_argument("--dataset", type=str, default=None, help="Named image dataset override (e.g. fashion-mnist, mnist)")
+    p.add_argument("--synthetic", action="store_true", help="Use deterministic synthetic batches matching recipe inputs")
+    p.add_argument("--checkpoint-dir", type=Path, default=None, help="Optional directory to save stage_<s>.npz checkpoints")
+    p.add_argument("--resume-from", type=Path, default=None, help="Optional stage_<s>.npz checkpoint to resume from")
+    p.add_argument("--eval-interval", type=int, default=0, help="Run forward-only validation pass every N steps")
     p.add_argument("--seed", type=int, default=2026)
     return p
 
 
 def main_pipeline(argv: list[str] | None = None) -> int:
     from ygaraty.training.collectives import P2PChannel
-    from ygaraty.training.lan_1f1b_transformer import PIPELINE_SPECS, run_pipeline_stage
-    from ygaraty.training.lan_diloco_transformer import load_repo_corpus_tokens
+    from ygaraty.training.lan_1f1b_transformer import (
+        PIPELINE_SPECS,
+        open_pipeline_channels_rendezvous,
+        run_pipeline_stage,
+        run_recipe_pipeline_stage,
+    )
+    from ygaraty.training.lan_diloco_transformer import (
+        load_recipe_training_data,
+        load_repo_corpus_tokens,
+    )
 
     args = build_pipeline_parser().parse_args(argv)
 
-    if args.recipe:
-        from ygaraty.training.recipe_loader import load_recipe_file
-
-        spec = load_recipe_file(args.recipe).to_pipeline_spec()
-    else:
-        spec = PIPELINE_SPECS[args.spec]
-    if args.synthetic:
-        rng = np.random.default_rng(args.seed)
-        tokens = np.tile(rng.integers(0, spec.vocab, size=256, dtype=np.uint32), 40)
-    else:
-        tokens, _ = load_repo_corpus_tokens(args.corpus or Path.cwd(), spec.vocab)
-
     chans: dict[str, P2PChannel] = {}
-    errs: list[Exception] = []
+    auto_caps: list[float] | None = None
+    if args.rendezvous or args.rendezvous_port:
+        if args.rendezvous:
+            r_host, _, r_port_s = args.rendezvous.rpartition(":")
+            r_host = r_host or "127.0.0.1"
+            r_port = int(r_port_s)
+        else:
+            r_host = "127.0.0.1"
+            r_port = int(args.rendezvous_port)
+        p_ch, n_ch, auto_caps, t_ch = open_pipeline_channels_rendezvous(
+            stage_id=args.stage,
+            num_stages=args.num_stages,
+            rendezvous_host=r_host,
+            rendezvous_port=r_port,
+            capacity=args.capacity,
+            include_tied_shortcut=True,
+        )
+        if p_ch is not None:
+            chans["prev"] = p_ch
+        if n_ch is not None:
+            chans["next"] = n_ch
+        if t_ch is not None:
+            chans["tied"] = t_ch
+    else:
+        errs: list[Exception] = []
 
-    def _open(side: str, host: str, port: int):
-        try:
-            if port:
-                chans[side] = (
-                    P2PChannel.connect(host, port, timeout=60.0)
-                    if host
-                    else P2PChannel.listen_accept("0.0.0.0", port, timeout=60.0)
-                )
-        except Exception as exc:
-            errs.append(exc)
+        def _open(side: str, host: str, port: int):
+            try:
+                if port:
+                    chans[side] = (
+                        P2PChannel.connect(host, port, timeout=60.0)
+                        if host
+                        else P2PChannel.listen_accept("0.0.0.0", port, timeout=60.0)
+                    )
+            except Exception as exc:
+                errs.append(exc)
 
-    t1 = threading.Thread(target=_open, args=("prev", args.prev_host, args.prev_port))
-    t2 = threading.Thread(target=_open, args=("next", args.next_host, args.next_port))
-    t1.start()
-    t2.start()
-    t1.join()
-    t2.join()
-    if errs:
-        raise errs[0]
+        t1 = threading.Thread(target=_open, args=("prev", args.prev_host, args.prev_port))
+        t2 = threading.Thread(target=_open, args=("next", args.next_host, args.next_port))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        if errs:
+            raise errs[0]
 
     layer_split = [int(x) for x in args.layer_split.split(",") if x.strip()] if args.layer_split else None
+    stage_caps = (
+        [float(x) for x in args.stage_capacities.split(",") if x.strip()]
+        if args.stage_capacities
+        else auto_caps
+    )
     try:
+        if args.recipe:
+            from ygaraty.training.recipe_loader import load_recipe_file
+
+            loaded = load_recipe_file(args.recipe)
+            if loaded.is_declarative():
+                compiled = loaded.to_shape_tape(backward=False)
+                bundle = loaded.to_diloco_bundle()
+                num_mb = (
+                    args.microbatches
+                    if args.microbatches > 0
+                    else int(
+                        compiled.summary.get(
+                            "num_microbatches", max(4, args.num_stages)
+                        )
+                    )
+                )
+                data_bundle = load_recipe_training_data(
+                    bundle,
+                    data_path=args.data,
+                    corpus_root=args.corpus,
+                    dataset_name=args.dataset,
+                    synthetic=args.synthetic,
+                    seed=args.seed,
+                )
+                res = run_recipe_pipeline_stage(
+                    compiled=compiled,
+                    recipe_bundle=bundle,
+                    stage_id=args.stage,
+                    num_stages=args.num_stages,
+                    steps=args.steps,
+                    num_microbatches=num_mb,
+                    data_bundle=data_bundle,
+                    prev_chan=chans.get("prev"),
+                    next_chan=chans.get("next"),
+                    tied_chan=chans.get("tied"),
+                    tied_shortcut_enabled=bool(
+                        (args.rendezvous or args.rendezvous_port)
+                        and args.num_stages >= 3
+                    ),
+                    seed=args.seed,
+                    mixed_precision=not args.fp32,
+                    backend=args.backend,
+                    layer_split=layer_split,
+                    stage_capacities=stage_caps,
+                    wire_dtype=args.wire_dtype,
+                    async_p2p=not args.no_async_p2p,
+                    checkpoint_dir=args.checkpoint_dir,
+                    resume_from=args.resume_from,
+                    eval_interval=args.eval_interval,
+                )
+                print(json.dumps(res, indent=2))
+                return 0
+            spec = loaded.to_pipeline_spec()
+        else:
+            spec = PIPELINE_SPECS[args.spec]
+
+        if args.synthetic:
+            rng = np.random.default_rng(args.seed)
+            tokens = np.tile(rng.integers(0, spec.vocab, size=256, dtype=np.uint32), 40)
+        else:
+            tokens, _ = load_repo_corpus_tokens(args.corpus or Path.cwd(), spec.vocab)
         res = run_pipeline_stage(
             spec=spec,
             stage_id=args.stage,

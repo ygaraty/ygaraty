@@ -1,0 +1,83 @@
+{
+  "name": "translator-en-pt-60m",
+  "num_microbatches": 12,
+  "inputs": {
+    "src_tokens": { "dtype": "int32", "shape": [8, 128] },
+    "tgt_tokens": { "dtype": "int32", "shape": [8, 128] },
+    "targets": { "dtype": "int32", "shape": [8, 128] }
+  },
+  "layers": [
+    { "op": "embedding", "input": "src_tokens", "vocab": 32000, "dim": 512, "name": "tok_emb" },
+    { "op": "rope", "heads": 8, "theta": 10000.0 },
+    {
+      "repeat": 6,
+      "prefix": "e",
+      "layers": [
+        {
+          "op": "residual",
+          "layers": [
+            { "op": "layer_norm", "eps": 1e-5, "name": "ln1", "as": "e_norm1" },
+            { "op": "mha_cross", "in": ["e_norm1", "e_norm1"], "heads": 8, "name": "self_attn" }
+          ]
+        },
+        {
+          "op": "residual",
+          "layers": [
+            { "op": "layer_norm", "eps": 1e-5, "name": "ln2" },
+            { "op": "linear", "out": 2048, "bias": false, "name": "ffn_up" },
+            { "op": "relu" },
+            { "op": "linear", "out": 512, "bias": false, "name": "ffn_down" }
+          ]
+        }
+      ]
+    },
+    { "op": "layer_norm", "eps": 1e-5, "name": "enc_ln_f", "as": "enc_out" },
+    { "op": "embedding", "input": "tgt_tokens", "vocab": 32000, "dim": 512, "tie": "tok_emb" },
+    { "op": "rope", "heads": 8, "theta": 10000.0 },
+    {
+      "repeat": 6,
+      "prefix": "d",
+      "layers": [
+        {
+          "op": "residual",
+          "layers": [
+            { "op": "layer_norm", "eps": 1e-5, "name": "ln1" },
+            { "op": "mha_causal", "heads": 8, "name": "self_attn" }
+          ]
+        },
+        {
+          "op": "residual",
+          "layers": [
+            { "op": "layer_norm", "eps": 1e-5, "name": "ln2" },
+            { "op": "mha_cross", "kv": "enc_out", "heads": 8, "name": "cross_attn" }
+          ]
+        },
+        {
+          "op": "residual",
+          "layers": [
+            { "op": "layer_norm", "eps": 1e-5, "name": "ln3" },
+            { "op": "linear", "out": 2048, "bias": false, "name": "ffn_up" },
+            { "op": "relu" },
+            { "op": "linear", "out": 512, "bias": false, "name": "ffn_down" }
+          ]
+        }
+      ]
+    },
+    { "op": "layer_norm", "eps": 1e-5, "name": "dec_ln_f" },
+    { "op": "linear", "out": 32000, "bias": false, "tie": "tok_emb", "name": "lm_head" }
+  ],
+  "loss": {
+    "op": "cross_entropy",
+    "targets": "targets",
+    "label_smoothing": 0.1
+  },
+  "optimizer": {
+    "kind": "muon",
+    "lr": 0.0003,
+    "weight_decay": 0.01,
+    "clip_norm": 1.0,
+    "muon_lr_mult": 20.0,
+    "muon_momentum": 0.95,
+    "muon_ns_steps": 5
+  }
+}

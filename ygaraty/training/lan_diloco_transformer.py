@@ -207,20 +207,36 @@ TIERS: dict[str, TransformerTierSpec] = {
 def load_repo_corpus_tokens(
     repo_root: Path, vocab_size: int
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Build a deterministic real-text train/val token stream from repo docs+code."""
+    """Build a deterministic real-text train/val token stream from a corpus dir or file."""
+    repo_root = Path(repo_root)
     parts: list[str] = []
-    for sub in ("ygaraty", "docs"):
-        base = repo_root / sub
-        if not base.is_dir():
-            continue
-        for p in sorted(base.rglob("*")):
-            if "_build" in p.parts or "__pycache__" in p.parts:
+    if repo_root.is_file():
+        try:
+            parts.append(repo_root.read_text(encoding="utf-8", errors="ignore"))
+        except OSError:
+            pass
+    else:
+        for sub in ("ygaraty", "docs"):
+            base = repo_root / sub
+            if not base.is_dir():
                 continue
-            if p.suffix in (".py", ".md") and p.is_file():
-                try:
-                    parts.append(p.read_text(encoding="utf-8", errors="ignore"))
-                except OSError:
+            for p in sorted(base.rglob("*")):
+                if "_build" in p.parts or "__pycache__" in p.parts:
                     continue
+                if p.suffix in (".py", ".md") and p.is_file():
+                    try:
+                        parts.append(p.read_text(encoding="utf-8", errors="ignore"))
+                    except OSError:
+                        continue
+        if not parts and repo_root.is_dir():
+            for p in sorted(repo_root.rglob("*")):
+                if "_build" in p.parts or "__pycache__" in p.parts:
+                    continue
+                if p.suffix in (".py", ".md", ".txt", ".rst") and p.is_file():
+                    try:
+                        parts.append(p.read_text(encoding="utf-8", errors="ignore"))
+                    except OSError:
+                        continue
     text = "\n\n".join(parts)
     if len(text) < 50_000:
         text = (text + "\n") * (50_000 // max(1, len(text)) + 1)

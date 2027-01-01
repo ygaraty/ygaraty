@@ -29,7 +29,7 @@ Model definition, parallelism strategy, dry-run planning, and worker session hos
 | `--recipe <file>` | **Model, loss & optimizer** (`.json`, `.toml`, or `.py[:symbol]`) |
 | `--distribution local` | **In-process execution** of the compiled `StepPlan` (Metal/Vulkan/HIP or CPU) |
 | `--distribution diloco` | **Raw-TCP DiLoCo** (any recipe; local GPU/CPU steps $H$ + outer Nesterov momentum over chunked `YGT1` TCP with zero HTTP overhead; `--corpus`, `--data *.npz`, `--dataset`, or `--synthetic`) |
-| `--distribution pipeline` | **1F1B Pipeline parallelism** across heterogeneous stages over YGT1 TCP |
+| `--distribution pipeline` | **Generic `ShapeTape` 1F1B Pipeline** (any recipe; on-GPU AdamW/Muon/SGD, true global L2 clipping, sparse active-row tied-weight sync + 1-hop Stage 0↔$S-1$ shortcut, multi-hop skip tensors, async P2P, sharded checkpoints/resume, and firewall-safe `--rendezvous` auto-wiring over `YGT1` TCP) |
 | `ygaraty train plan` | **Orthogonal dry-run planner** — emits Alpa or generic `ShapeTape` block stage splits, VRAM, and throughput estimates |
 | `ygaraty train serve` / `contribute` | **HTTP + Browser WebGPU DiLoCo** (any recipe; mixes browser WebGPU tabs running GPU-resident 37-op + 8-conv `f32` WGSL with native Metal/Vulkan/HIP/CPU workers over chunked `YGT1` HTTP streams up to 512 MiB, with transactional checkpoints & lease recovery) |
 
@@ -50,8 +50,9 @@ ygaraty train --recipe recipes/llama_tiny.py --distribution diloco --worker --ho
 # Recipe-agnostic DiLoCo on custom .npz datasets (MSE, multi-loss, ConvNet, MLP, etc.)
 ygaraty train --recipe my_model.json --distribution diloco --workers 2 --rounds 4 --data dataset.npz
 
-# Multi-stage 1F1B Pipeline parallelism
-ygaraty train --recipe recipes/causal_lm_100m.json --distribution pipeline --num-stages 2 --stage 0
+# Multi-stage 1F1B Pipeline parallelism (any recipe, auto-wired via rendezvous + checkpoints)
+ygaraty train --recipe recipes/llama_tiny.py --distribution pipeline --num-stages 2 --stage 0 --rendezvous-port 19850 --capacity 2.0 --checkpoint-dir runs/pipe-ckpt
+ygaraty train --recipe recipes/llama_tiny.py --distribution pipeline --num-stages 2 --stage 1 --rendezvous <STAGE0_IP>:19850 --capacity 1.0 --checkpoint-dir runs/pipe-ckpt
 
 # Dry-run heterogeneous placement planning (works for Transformers AND non-Transformers like ConvNets)
 ygaraty train plan --recipe recipes/causal_lm_100m.json
