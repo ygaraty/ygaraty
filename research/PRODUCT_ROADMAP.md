@@ -1,6 +1,6 @@
 # Ygaraty Distributed Training — Research & Product Roadmap
 
-**Date:** 2026-12-31  
+**Date:** 2027-01-02 (reprioritized after PR #50 generic DiLoCo and PR #51 generic 1F1B + live 60.46M LAN vs. MI300X benchmarks)  
 **Scope:** Distributed training architecture, low-communication & asynchronous algorithms, multi-dimensional parallelism, full hardware utilization, and user ergonomics across heterogeneous GPUs, CPUs, and browsers.
 
 This document consolidates a full codebase audit of Ygaraty's training stack (`ygaraty/training/`, `ygaraty/compiler/`, `ygaraty/backends/native/`, and `research/`) and defines the research and engineering roadmap needed to make Ygaraty the most ergonomic, capable distributed training framework for heterogeneous compute.
@@ -143,26 +143,32 @@ Bring Ygaraty inference's zero-config workflow (`ygaraty launch` + `ygaraty join
 
 ## 5. Prioritized Research & Engineering Roadmap
 
-Ordered by dependency chain and impact-per-effort for Ygaraty's heterogeneous compute thesis:
+Ordered by dependency chain, measured hardware bottlenecks ([generic-1f1b-local.md](generic-1f1b-local.md)), and impact-per-effort for Ygaraty's heterogeneous compute thesis:
 
-### Tier 1 — Foundations & Closing the Planner-to-Runtime Gap (Immediate 3–10× Unlocks)
-- [ ] **Multi-GPU enumeration & device selection** (`yg_gpu_open(int device_index)`) across Metal, Vulkan, HIP, and CUDA.
-- [ ] **Native NVIDIA CUDA backend** (`gpu_runtime_cuda.cu` + cuBLASLt Tensor Cores + BF16/FP16).
-- [ ] **Reduced-precision training arena** (BF16/FP16 activations & grads + FP32 master weights) + **GQA (`kv_heads`)** + **arbitrary-$T$ FlashAttention** (lift `T <= 2048` cap).
-- [ ] **Zero-copy native `YGT1` transport** (remove `np.float64` staging) + **blockwise INT8/FP8 quantized deltas** with error feedback.
+### Completed Foundations
 - [x] **Generic `ShapeTape`-driven 1F1B pipeline** wired to [`partition.py`](../ygaraty/compiler/planners/partition.py): on-GPU AdamW/Muon/SGD, true global L2 gradient clipping, async overlapped P2P send queues, checkpointing/resume, validation eval, **sparse active-row tied-embedding sync + 1-hop Stage 0↔$S-1$ shortcut**, and firewall-safe zero-config `--rendezvous` auto-wiring ([generic-1f1b-local.md](generic-1f1b-local.md)).
-- [ ] **Unified `ygaraty train launch` / `ygaraty train join` CLI** with auto-probing, SSH fleet support, and live execution of `training_planner.py` plans.
+- [x] **Unified Native + Browser WebGPU Transformer DiLoCo** (single-source 37-op + 8-conv WGSL `f32` resident engine + recipe-agnostic HTTP `train serve` + chunked `YGT1` HTTP streaming up to 512 MiB + raw-TCP `YGT1` DiLoCo for any recipe).
 
-### Tier 2 — Modern WAN & Asynchronous Training (Core Differentiator)
-- [ ] **Streaming DiLoCo** (fragmented staggered sync + overlapped outer updates + low-bit deltas) + **Eager Outer Updates** ([DO-13](DO-13.md)).
-- [ ] **Auto-calibrated wall-clock $H_k$** (EMA step-time balancing across heterogeneous GPUs) + **elastic join/leave** with resumable streaming data-shard leases.
-- [ ] **True Async DiLoCo** (staleness-aware outer LR / DC-ASGD / Delayed Nesterov) + **Sharded Outer Optimizer** (eliminating coordinator star bottleneck).
+### Tier 1 — Highest-Leverage Next Branches (Modern Models, Wi-Fi/WAN Bottlenecks & Killer Fine-Tuning Workflow)
+1. **Modern Model Foundations (GQA + Long Context + Reduced-Precision Arena):**
+   - [ ] **Grouped-Query Attention (`kv_heads`)** and **arbitrary-$T$ tiled FlashAttention** (lift the `T <= 2048` cap) across Metal, Vulkan, HIP, and WGSL — unblocking real Llama-3 / Qwen / Gemma architectures.
+   - [ ] **Reduced-precision training arena** (FP16/BF16 activations & gradients + FP32 master weights) in [`executor.py`](../ygaraty/backends/native/training/executor.py) — ~2× larger models on identical consumer GPUs (2.3 GB AMD / 16–24 GB Macs).
+2. **Low-Overhead & Overlapped DiLoCo (Attacking the Measured 44% Wi-Fi Sync Bottleneck):**
+   - [ ] **Zero-copy native `YGT1` transport** (remove `np.float64` staging in `tensor_transport.py`) + **blockwise INT8/FP8 quantized deltas** with error feedback.
+   - [ ] **Streaming / Eager DiLoCo** (fragmented staggered sync + overlapped outer updates, [DO-13](DO-13.md)) + **auto-calibrated wall-clock $H_k$** (EMA step-time balancing replacing manual `--local-steps` across asymmetric GPUs).
+3. **Distributed QLoRA / LoRA Fine-Tuning & Zero-Config Orchestration:**
+   - [ ] **Distributed QLoRA / LoRA / DoRA ([DO-27](DO-27.md))** over generic 1F1B pipelines, reusing Ygaraty's quantized inference weights so pooled consumer laptops can fine-tune 7B–35B models with tiny optimizer VRAM and wire traffic.
+   - [ ] **Unified `ygaraty train launch` / `ygaraty train join` CLI** with auto-probing, SSH fleet support, auto-$H_k$ / auto-split, and live execution of [`training_planner.py`](../ygaraty/compiler/planners/training_planner.py) plans.
+
+### Tier 2 — Elastic WAN Training, Hybrid Islands & Broad Hardware Adoption
+- [ ] **Multi-GPU enumeration & device selection** (`yg_gpu_open(int device_index)`) across Metal, Vulkan, and HIP *(small prerequisite before multi-GPU cloud/workstation runs)*.
+- [ ] **Elastic join/leave & True Async DiLoCo** (resumable streaming data-shard leases, staleness-aware outer LR / DC-ASGD / Delayed Nesterov) + **Sharded Outer Optimizer** (eliminating coordinator star bottleneck).
 - [ ] **SPARTA & DiLoCo + SPARTA** (sparse asynchronous peer parameter averaging) + **WebRTC DataChannels / QUIC** WAN transport.
-- [ ] **Hybrid Islands ([DO-12](DO-12.md)):** Live `1F1B` / `ZeRO-1` inside LAN islands bridged by Streaming/Async DiLoCo across WAN islands.
+- [ ] **Hybrid Islands ([DO-12](DO-12.md)):** Live `1F1B` inside LAN islands bridged by Streaming/Async DiLoCo across WAN islands.
+- [ ] **Native NVIDIA CUDA backend** (`gpu_runtime_cuda.cu` + cuBLASLt Tensor Cores + BF16/FP16) as an adoption multiplier once heterogeneous training primitives are proven on Metal/Vulkan/HIP.
 - [ ] **Controlled benchmark suite:** Head-to-head time-to-loss comparison of **Streaming DiLoCo + Muon**, **DeMo (DCT momentum)**, **SPARTA**, and **Dion / GaLore** on the 3-GPU local LAN + emulated WAN setup.
 
-### Tier 3 — Larger-Model Parallelism & Ergonomic Killer Workloads
-- [ ] **Distributed QLoRA / LoRA / DoRA ([DO-27](DO-27.md))** over heterogeneous pipelines, reusing Ygaraty's quantized inference weights.
+### Tier 3 — Advanced Parallelism & Memory-Hierarchy Offloading
 - [ ] **Automatic Zero-Bubble Pipeline (`ZB-H1` / `ZB-H2` / `ZB-V` & `DualPipe`)** compiled directly from `ShapeTape`'s separated `dX` (`B`) and `dW` (`W`) nodes, plus **PipeDream-2BW** weight stashing.
 - [ ] **In-GPU collective ops** in `gpu_runtime.h` (NCCL / RCCL / Thunderbolt RDMA / native TCP ring) enabling:
   - **ZeRO-1 / ZeRO-2 / ZeRO-3 (FSDP) & HSDP** with bucketed backward comm overlap.
@@ -174,5 +180,4 @@ Ordered by dependency chain and impact-per-effort for Ygaraty's heterogeneous co
 - [ ] **Heterogeneous Async RL Post-Training (`GRPO` / `DPO` / `PPO`):** Unify Ygaraty's inference fleet (rollout generators on Macs, consumer GPUs, and browsers) with its training fleet (async policy updates + periodic weight-diff sync).
 - [ ] **MoE Training & Heterogeneous Expert Parallelism:** Top-$k$ router + grouped GEMM + `All-to-All` EP + hot-GPU / cold-CPU expert placement.
 - [ ] **Zeroth-Order / Evolution Strategies (`MeZO` / [WS-7](WS-7.md))** for ultra-low-bandwidth fine-tuning and meta-learning.
-- [x] **Unified Native + Browser WebGPU Transformer DiLoCo** (single-source 37-op + 8-conv WGSL `f32` resident engine + recipe-agnostic HTTP `train serve` + chunked `YGT1` HTTP streaming up to 512 MiB).
 - [ ] **Byzantine-resilient / verifiable volunteer training** (Trimmed Mean / Krum / norm clipping + canary spot-checks) and extending browser WebGPU participation to QLoRA & RL rollout pools.
