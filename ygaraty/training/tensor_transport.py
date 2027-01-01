@@ -11,8 +11,10 @@ import struct
 import numpy as np
 
 MAX_FRAME = 64 * 1024 * 1024
+MAX_STREAM = 512 * 1024 * 1024
 MAX_HEADER = 4 * 1024 * 1024
 CONTENT_TYPE = "application/vnd.ygaraty.tensor"
+CONTENT_TYPE_STREAM = "application/vnd.ygaraty.tensor-stream"
 
 
 _DTYPES = {"f64le": ("<f8", 8), "f32le": ("<f4", 4), "f16le": ("<f2", 2)}
@@ -140,6 +142,82 @@ def decode_chunked(frames):
             meta_out = {k: v for k, v in meta.items() if k not in ("_chunk", "_chunks")}
         merged.update(tensors)
     return meta_out or {}, merged
+
+
+def encode_stream(
+    metadata,
+    tensors=None,
+    *,
+    dtypes=None,
+    max_chunk_bytes=MAX_FRAME - 1024 * 1024,
+) -> bytes:
+    """Encode arbitrarily large (>64 MiB) tensor payloads as a length-prefixed YGT1 stream."""
+    frames = encode_chunked(
+        metadata, tensors or {}, dtypes=dtypes, max_chunk_bytes=max_chunk_bytes
+    )
+    parts = [struct.pack("!I", len(frames))]
+    total = 4
+    for fr in frames:
+        parts.append(struct.pack("!I", len(fr)))
+        parts.append(fr)
+        total += 4 + len(fr)
+    if total > MAX_STREAM:
+        raise ValueError("Tensor stream exceeds maximum size")
+    return b"".join(parts)
+
+
+def decode_stream(data: bytes):
+    """Decode a length-prefixed YGT1 chunk stream produced by ``encode_stream``."""
+    if not 4 <= len(data) <= MAX_STREAM:
+        raise ValueError("Invalid tensor stream size")
+    (n_frames,) = struct.unpack_from("!I", data, 0)
+    if n_frames < 1 or n_frames > 1024:
+        raise ValueError("Invalid tensor stream frame count")
+    offset = 4
+    frames = []
+    for _ in range(n_frames):
+        if offset + 4 > len(data):
+            raise ValueError("Truncated tensor stream frame length")
+        (flen,) = struct.unpack_from("!I", data, offset)
+        offset += 4
+        if flen < 8 or offset + flen > len(data):
+            raise ValueError("Truncated tensor stream frame payload")
+        frames.append(data[offset : offset + flen])
+        offset += flen
+    if offset != len(data):
+        raise ValueError("Trailing bytes in tensor stream")
+    return decode_chunked(frames)
+
+
+def encode_http(
+    metadata,
+    tensors=None,
+    *,
+    dtypes=None,
+    max_chunk_bytes=MAX_FRAME - 1024 * 1024,
+) -> tuple[str, bytes]:
+    """Encode as single YGT1 frame when <= MAX_FRAME, else chunked YGT1 stream."""
+    tensors = tensors or {}
+    dtypes = dtypes or {}
+    est = sum(
+        np.asarray(v).size * _DTYPES.get(dtypes.get(k, "f64le"), ("<f8", 8))[1]
+        for k, v in tensors.items()
+    )
+    if est <= max_chunk_bytes:
+        try:
+            return CONTENT_TYPE, encode(metadata, tensors, dtypes=dtypes)
+        except ValueError:
+            pass
+    return CONTENT_TYPE_STREAM, encode_stream(
+        metadata, tensors, dtypes=dtypes, max_chunk_bytes=max_chunk_bytes
+    )
+
+
+def decode_http(content_type: str, data: bytes):
+    """Decode either single-frame YGT1 or chunked YGT1 HTTP stream."""
+    if content_type.startswith(CONTENT_TYPE_STREAM):
+        return decode_stream(data)
+    return decode(data)
 
 
 def recv_exact(sock, n: int) -> bytes:

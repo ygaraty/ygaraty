@@ -14,6 +14,8 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+import numpy as np
+
 from . import recovery, tensor_transport
 from .convnet_webgpu import ConvNetRecipe
 from .coordinator import (
@@ -23,6 +25,384 @@ from .coordinator import (
     describe_tensors,
 )
 from .trainer import optimizer_state
+
+
+class RecipeSessionAdapter:
+    """Adapt any ``DiLoCoRecipeBundle`` to the HTTP ``TrainingSession`` contract."""
+
+    def __init__(self, bundle, *, seed: int = 2026):
+        from ygaraty.compiler.tasks import Task
+
+        self.bundle = bundle
+        self._Task = Task
+        plan, weights, moments = bundle.step_plan_builder(seed)
+        self._base_seed = seed
+        self._init_weights = {
+            k: np.asarray(v, dtype=np.float64) for k, v in weights.items()
+        }
+        self._parameters = dict(plan.parameters)
+        self._updates = dict(plan.updates)
+        self._loss = plan.loss
+        self._state_parameters = (
+            {
+                "m": dict(plan.state_parameters.get("m", {})),
+                "v": dict(plan.state_parameters.get("v", {})),
+            }
+            if getattr(plan, "state_parameters", None) is not None
+            else {
+                "m": {n: f"adam_m_{p}" for n, p in plan.parameters.items()},
+                "v": {n: f"adam_v_{p}" for n, p in plan.parameters.items()},
+            }
+        )
+        self._tasks = list(plan.tasks)
+        self._input_const_keys = tuple(
+            k for k in bundle.input_schema if k in plan.constants
+        )
+        self._static_constants = {
+            k: np.asarray(v, dtype=np.float64)
+            for k, v in plan.constants.items()
+            if k not in self._input_const_keys
+        }
+        self._ce_indices = tuple(
+            i
+            for i, t in enumerate(self._tasks)
+            if t.op in ("cross_entropy", "ce_backward")
+        )
+        self._id_indices = tuple(
+            i
+            for i, t in enumerate(self._tasks)
+            if "ids" in t.attrs or "src_ids" in t.attrs
+        )
+        self._step_indices = tuple(
+            i
+            for i, t in enumerate(self._tasks)
+            if t.op in ("adam_update", "adam_step")
+        )
+        self._loss_task_count = next(
+            (i + 1 for i, t in enumerate(self._tasks) if t.id == self._loss),
+            len(self._tasks),
+        )
+        template_desc = dict(
+            tasks=[t.describe() for t in self._tasks],
+            constants={
+                k: dict(shape=list(a.shape), data=a.ravel().tolist())
+                for k, a in self._static_constants.items()
+            },
+            parameters=self._parameters,
+            updates=self._updates,
+            loss=self._loss,
+            state_parameters=self._state_parameters,
+        )
+        self._template_bytes = json.dumps(
+            template_desc, sort_keys=True, allow_nan=False, separators=(",", ":")
+        ).encode()
+        self._template_id = hashlib.sha256(self._template_bytes).hexdigest()
+
+    def initial_weights(self, seed=2026):
+        if seed == self._base_seed:
+            return {k: v.copy() for k, v in self._init_weights.items()}
+        _, weights, _ = self.bundle.step_plan_builder(seed)
+        return {k: np.asarray(v, dtype=np.float64) for k, v in weights.items()}
+
+    def moment_names(self):
+        return {
+            "m": list(self._state_parameters["m"]),
+            "v": list(self._state_parameters["v"]),
+        }
+
+    def plan_template_bytes(self, plan_id):
+        if plan_id != self._template_id:
+            raise KeyError(f"Unknown plan template: {plan_id}")
+        return self._template_bytes
+
+    def _extract_step_bindings(self, batch: dict[str, np.ndarray]):
+        named_targets: dict[str, list[int]] = {}
+        default_targets: list[int] = []
+        for idx in self._ce_indices:
+            t = self._tasks[idx]
+            tname = t.attrs.get("target_name")
+            key = tname if (tname and tname in batch) else "targets"
+            if key in batch:
+                vals = [int(x) for x in np.asarray(batch[key], dtype=np.int64).ravel()]
+                if tname:
+                    named_targets[str(tname)] = vals
+                if not default_targets:
+                    default_targets = vals
+        named_ids: dict[str, list[int]] = {}
+        for idx in self._id_indices:
+            t = self._tasks[idx]
+            iname = t.attrs.get("input_name")
+            if iname and iname in batch:
+                named_ids[str(iname)] = [
+                    int(x) for x in np.asarray(batch[iname], dtype=np.int64).ravel()
+                ]
+        step_constants = {
+            k: np.asarray(batch[k], dtype=np.float64)
+            for k in self._input_const_keys
+            if k in batch
+        }
+        return default_targets, named_targets, named_ids, step_constants
+
+    def compile(self, batch: dict[str, np.ndarray], step: int):
+        from ygaraty.training.transformer import StepPlan
+
+        default_targets, named_targets, named_ids, step_constants = (
+            self._extract_step_bindings(batch)
+        )
+        Task = self._Task
+        tasks = list(self._tasks)
+        for idx in self._ce_indices:
+            t = tasks[idx]
+            tname = t.attrs.get("target_name")
+            tvals = (
+                named_targets[tname]
+                if (tname and tname in named_targets)
+                else default_targets
+            )
+            attrs = dict(t.attrs, targets=tvals)
+            if "count" in attrs:
+                ignore = attrs.get("ignore_index")
+                attrs["count"] = max(1, sum(1 for x in tvals if x != ignore))
+            tasks[idx] = Task(t.id, t.op, t.inputs, t.shape, attrs)
+        for idx in self._id_indices:
+            t = tasks[idx]
+            iname = t.attrs.get("input_name")
+            if iname and iname in named_ids:
+                attrs = dict(t.attrs)
+                if "ids" in attrs:
+                    attrs["ids"] = named_ids[iname]
+                if "src_ids" in attrs:
+                    attrs["src_ids"] = named_ids[iname]
+                tasks[idx] = Task(t.id, t.op, t.inputs, t.shape, attrs)
+        for idx in self._step_indices:
+            t = tasks[idx]
+            tasks[idx] = Task(t.id, t.op, t.inputs, t.shape, dict(t.attrs, step=step))
+        constants = dict(self._static_constants)
+        constants.update(step_constants)
+        return StepPlan(
+            tasks,
+            constants,
+            self._parameters,
+            self._updates,
+            self._loss,
+            step,
+            self._state_parameters,
+        )
+
+    def round_bundle(self, assignment, batches, *, start_step=0):
+        plans = [
+            self.compile(batch, start_step + i + 1).describe()
+            for i, batch in enumerate(batches)
+        ]
+        if len(plans) != assignment.steps:
+            raise ValueError("Expected one batch per local step")
+        return dict(
+            format="ygaraty-diloco-round-v1",
+            assignment=dict(
+                round_id=assignment.round_id,
+                version=assignment.version,
+                worker=assignment.worker,
+                steps=assignment.steps,
+                weights={
+                    n: dict(shape=list(a.shape), data=a.ravel().tolist())
+                    for n, a in assignment.weights.items()
+                },
+            ),
+            plans=plans,
+        )
+
+    def round_binary(self, assignment, batches, *, start_step=0):
+        steps_meta = []
+        tensors = {}
+        for i, batch in enumerate(batches):
+            step = start_step + i + 1
+            default_targets, named_targets, named_ids, step_constants = (
+                self._extract_step_bindings(batch)
+            )
+            s_meta: dict = dict(
+                step=step,
+                plan_id=self._template_id,
+                targets=default_targets,
+                constants=list(step_constants),
+            )
+            if named_targets:
+                s_meta["named_targets"] = named_targets
+            if named_ids:
+                s_meta["named_ids"] = named_ids
+            steps_meta.append(s_meta)
+            for ckey, arr in step_constants.items():
+                tensors[f"s/{i}/{ckey}"] = arr
+        if len(steps_meta) != assignment.steps:
+            raise ValueError("Expected one batch per local step")
+        return dict(
+            format="ygaraty-diloco-round-v2",
+            assignment=dict(
+                round_id=assignment.round_id,
+                version=assignment.version,
+                worker=assignment.worker,
+                steps=assignment.steps,
+            ),
+            steps=steps_meta,
+        ), tensors
+
+    def evaluate_batches(self, weights, val_batches):
+        from ygaraty.runtime.local import execute_plan
+
+        losses = []
+        for batch in val_batches:
+            plan = self.compile(batch, 1)
+            env = {k: np.asarray(v, dtype=np.float64) for k, v in plan.constants.items()}
+            for name, pid in plan.parameters.items():
+                env[pid] = np.asarray(weights[name], dtype=np.float64)
+            # Disable dropout during evaluation
+            fwd_tasks = []
+            for t in plan.tasks[: self._loss_task_count]:
+                if t.op == "dropout":
+                    fwd_tasks.append(
+                        self._Task(
+                            t.id,
+                            t.op,
+                            t.inputs,
+                            t.shape,
+                            dict(t.attrs, prob=0.0, seed=0),
+                        )
+                    )
+                else:
+                    fwd_tasks.append(t)
+            out = execute_plan(fwd_tasks, env, [plan.loss])
+            losses.append(float(out[plan.loss].item()))
+        return dict(
+            loss=float(np.mean(losses)) if losses else 0.0,
+            examples=len(val_batches) * int(self.bundle.batch_size),
+        )
+
+
+class GenericDatasetAdapter:
+    """Deterministic, replayable dataset wrapper for any ``DiLoCoRecipeBundle``."""
+
+    def __init__(self, bundle, resolved_data: dict, *, seed: int = 2026):
+        self.bundle = bundle
+        self.train_tokens = resolved_data.get("train_tokens")
+        self.val_tokens = resolved_data.get("val_tokens")
+        self.train_arrays = resolved_data.get("train_arrays")
+        self.val_arrays = resolved_data.get("val_arrays")
+        self.source = str(resolved_data.get("source", "synthetic"))
+        self.name = f"{bundle.name}:{self.source}"
+        self._seed = seed
+
+        digest = hashlib.sha256(self.name.encode())
+        digest.update(
+            json.dumps(bundle.input_schema, sort_keys=True, separators=(",", ":")).encode()
+        )
+        if self.train_tokens is not None:
+            digest.update(str(self.train_tokens.shape).encode())
+            digest.update(np.asarray(self.train_tokens[:4096]).tobytes())
+        if self.train_arrays:
+            for k in sorted(self.train_arrays):
+                arr = np.asarray(self.train_arrays[k])
+                digest.update(k.encode())
+                digest.update(str(arr.shape).encode())
+                digest.update(arr[:64].tobytes())
+        self.sha256 = digest.hexdigest()
+
+    def batches(self, worker, workers, step, steps, batch_size, seed):
+        from .lan_diloco_transformer import (
+            sample_batch_from_arrays,
+            sample_schema_batch,
+            sample_token_schema_batch,
+        )
+
+        # Slice deterministic per-worker shard if backed by arrays or tokens
+        worker_arrays = None
+        if self.train_arrays:
+            n_total = int(next(iter(self.train_arrays.values())).shape[0])
+            if n_total >= workers:
+                shard_len = n_total // workers
+                lo = worker * shard_len
+                hi = n_total if worker == workers - 1 else (worker + 1) * shard_len
+                worker_arrays = {k: v[lo:hi] for k, v in self.train_arrays.items()}
+            else:
+                worker_arrays = self.train_arrays
+        worker_tokens = None
+        if self.train_tokens is not None and len(self.train_tokens) > 0:
+            shard_len = len(self.train_tokens) // max(1, workers)
+            if shard_len > 0:
+                worker_tokens = self.train_tokens[
+                    worker * shard_len : (worker + 1) * shard_len
+                ]
+            else:
+                worker_tokens = self.train_tokens
+
+        for offset in range(steps):
+            rng = np.random.default_rng(
+                np.random.SeedSequence([int(seed), int(worker), int(step + offset)])
+            )
+            if worker_arrays is not None:
+                yield sample_batch_from_arrays(
+                    worker_arrays,
+                    self.bundle.input_schema,
+                    rng,
+                    input_vocabs=self.bundle.input_vocabs,
+                    target_classes=self.bundle.target_classes,
+                )
+            elif worker_tokens is not None:
+                yield sample_token_schema_batch(
+                    worker_tokens,
+                    self.bundle.input_schema,
+                    self.bundle.input_vocabs,
+                    self.bundle.target_classes,
+                    rng,
+                )
+            else:
+                yield sample_schema_batch(
+                    self.bundle.input_schema,
+                    self.bundle.input_vocabs,
+                    self.bundle.target_classes,
+                    rng,
+                )
+
+    def evaluate(self, recipe, weights, eval_examples):
+        from .lan_diloco_transformer import (
+            sample_batch_from_arrays,
+            sample_schema_batch,
+            sample_token_schema_batch,
+        )
+
+        bs = max(1, int(self.bundle.batch_size))
+        n_batches = max(1, min(8, (int(eval_examples) + bs - 1) // bs))
+        rng = np.random.default_rng(self._seed + 999)
+        val_batches = []
+        for _ in range(n_batches):
+            if self.val_arrays:
+                val_batches.append(
+                    sample_batch_from_arrays(
+                        self.val_arrays,
+                        self.bundle.input_schema,
+                        rng,
+                        input_vocabs=self.bundle.input_vocabs,
+                        target_classes=self.bundle.target_classes,
+                    )
+                )
+            elif self.val_tokens is not None and len(self.val_tokens) > 0:
+                val_batches.append(
+                    sample_token_schema_batch(
+                        self.val_tokens,
+                        self.bundle.input_schema,
+                        self.bundle.input_vocabs,
+                        self.bundle.target_classes,
+                        rng,
+                    )
+                )
+            else:
+                val_batches.append(
+                    sample_schema_batch(
+                        self.bundle.input_schema,
+                        self.bundle.input_vocabs,
+                        self.bundle.target_classes,
+                        rng,
+                    )
+                )
+        return recipe.evaluate_batches(weights, val_batches)
 
 
 @dataclass(frozen=True)
@@ -46,13 +426,17 @@ class TrainingConfig:
     lease_seconds: float = 45
     max_retries: int = 3
     precision: str = "webgpu"
+    recipe_path: str | None = None
 
     def __post_init__(self):
+        max_workers = 64 if self.recipe_path is not None else 4
+        max_local = 10000 if self.recipe_path is not None else 100
+        max_batch = 1024 if self.recipe_path is not None else 32
         for name, low, high in (
-            ("num_workers", 1, 4),
+            ("num_workers", 1, max_workers),
             ("rounds", 1, 100000),
-            ("local_steps", 1, 100),
-            ("batch_size", 1, 32),
+            ("local_steps", 1, max_local),
+            ("batch_size", 1, max_batch),
             ("seed", 0, 2**32 - 1),
             ("eval_examples", 1, 10000),
             ("eval_interval", 1, 100000),
@@ -71,22 +455,28 @@ class TrainingConfig:
                 raise ValueError(f"{name} must be positive and finite")
         if self.precision not in ("webgpu", "float64"):
             raise ValueError("Unknown training precision")
-        if (
-            not isinstance(self.channels, (tuple, list))
-            or len(self.channels) != 3
-            or any(
-                type(n) is not int or not 1 <= n <= 32 for n in self.channels
-            )
-        ):
-            raise ValueError(
-                "Browser training supports three channel counts in 1..32"
-            )
-        if self.batch_size * self.local_steps > 256:
-            raise ValueError("Use at most 256 samples per worker per round")
-        self.recipe()  # Validate model/inner optimizer without allocating weights.
+        if self.recipe_path is None:
+            if (
+                not isinstance(self.channels, (tuple, list))
+                or len(self.channels) != 3
+                or any(
+                    type(n) is not int or not 1 <= n <= 32 for n in self.channels
+                )
+            ):
+                raise ValueError(
+                    "Browser training supports three channel counts in 1..32"
+                )
+            if self.batch_size * self.local_steps > 256:
+                raise ValueError("Use at most 256 samples per worker per round")
+            self.recipe()  # Validate model/inner optimizer without allocating weights.
         self.outer()
 
     def recipe(self):
+        if self.recipe_path is not None:
+            from .recipe_loader import load_recipe_file
+
+            bundle = load_recipe_file(self.recipe_path).to_diloco_bundle()
+            return RecipeSessionAdapter(bundle, seed=self.seed)
         return ConvNetRecipe(
             dict(
                 in_channels=1,
@@ -133,22 +523,35 @@ def implementation_hash():
 
 class TrainingSession:
     def __init__(
-        self, config, dataset, directory, *, resume=False, clock=time.monotonic
+        self,
+        config,
+        dataset,
+        directory,
+        *,
+        resume=False,
+        clock=time.monotonic,
+        recipe_bundle=None,
     ):
         self.config, self.dataset = config, dataset
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.path = self.directory / "checkpoint.json"
-        self.recipe = config.recipe()
+        if recipe_bundle is not None:
+            self.recipe = RecipeSessionAdapter(recipe_bundle, seed=config.seed)
+        else:
+            self.recipe = config.recipe()
         self.coordinator = Coordinator(
             self.recipe.initial_weights(config.seed), config.outer()
         )
         self.members = tuple(f"worker-{i}" for i in range(config.num_workers))
-        if len(dataset.train_images) < config.num_workers:
+        if hasattr(dataset, "train_images") and len(dataset.train_images) < config.num_workers:
             raise ValueError("Not enough training samples for membership")
+        cfg_dict = asdict(config)
+        if cfg_dict.get("recipe_path") is None:
+            cfg_dict.pop("recipe_path", None)
         self.identity = dict(
             format="ygaraty-network-diloco/v1",
-            config=asdict(config),
+            config=cfg_dict,
             dataset=dict(name=dataset.name, sha256=dataset.sha256),
             implementation_sha256=implementation_hash(),
         )
@@ -440,8 +843,8 @@ class TrainingSession:
             self.started = self.clock()
         if worker in self.staged:
             return dict(state="submitted", version=self.coordinator.version), None
-        encoded = self.encoded_binary_bundles.get(worker)
-        if encoded is None:
+        encoded_entry = self.encoded_binary_bundles.get(worker)
+        if encoded_entry is None:
             step = self.states_np[worker]["step"]
             batches = self.dataset.batches(
                 self.members.index(worker),
@@ -472,13 +875,25 @@ class TrainingSession:
                 ),
                 **meta,
             )
-            encoded = tensor_transport.encode(metadata, tensors)
+            total_f64_bytes = sum(np.asarray(arr).size * 8 for arr in tensors.values())
+            dtypes = (
+                {k: "f32le" for k in tensors}
+                if (
+                    isinstance(self.recipe, RecipeSessionAdapter)
+                    and total_f64_bytes > 16 * 1024 * 1024
+                )
+                else None
+            )
+            media_type, encoded = tensor_transport.encode_http(
+                metadata, tensors, dtypes=dtypes
+            )
+            encoded_entry = (media_type, encoded)
             if len(encoded) <= recovery.LIMIT:
-                self.encoded_binary_bundles[worker] = encoded
-        return dict(state="assignment"), encoded
+                self.encoded_binary_bundles[worker] = encoded_entry
+        return dict(state="assignment"), encoded_entry
 
     def assignment_frame(self, worker, token, *, wait_seconds=20):
-        """Bounded long poll returning YGT1 binary frame for active assignments."""
+        """Bounded long poll returning YGT1 binary frame or stream for active assignments."""
         if (
             type(wait_seconds) not in (int, float)
             or not math.isfinite(wait_seconds)
@@ -490,9 +905,9 @@ class TrainingSession:
         deadline = time.monotonic() + wait_seconds
         with self.changed:
             while True:
-                status, encoded = self._binary_assignment(worker, token)
-                if encoded is not None:
-                    return tensor_transport.CONTENT_TYPE, encoded
+                status, encoded_entry = self._binary_assignment(worker, token)
+                if encoded_entry is not None:
+                    return encoded_entry
                 remaining = deadline - time.monotonic()
                 if status["state"] in ("complete", "failed") or remaining <= 0:
                     return (
@@ -501,8 +916,17 @@ class TrainingSession:
                     )
                 self.changed.wait(remaining)
 
-    def submit_frame(self, worker, token, frame_bytes):
-        metadata, tensors = tensor_transport.decode(frame_bytes)
+    def submit_frame(
+        self,
+        worker,
+        token,
+        frame_bytes,
+        *,
+        content_type: str = tensor_transport.CONTENT_TYPE,
+    ):
+        metadata, tensors = tensor_transport.decode_http(
+            content_type, frame_bytes
+        )
         with self.lock:
             self.authenticate(worker, token)
             res_meta = metadata.get("result")

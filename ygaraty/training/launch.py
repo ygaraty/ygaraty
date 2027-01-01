@@ -87,10 +87,27 @@ def build_parser():
         help="Path to a recipe file (.json, .toml, or .py[:symbol]) describing the model & optimizer",
     )
     parser.add_argument(
-        "--dataset", choices=tuple(SOURCES), default="fashion-mnist"
+        "--dataset", choices=tuple(SOURCES), default=None
     )
     parser.add_argument(
-        "--num-workers", type=int, required=True, choices=(1, 2, 3, 4)
+        "--data",
+        type=Path,
+        default=None,
+        help="Path to .npz file with named arrays matching recipe inputs (when --recipe is set)",
+    )
+    parser.add_argument(
+        "--corpus",
+        type=Path,
+        default=None,
+        help="Directory of .py/.md text files for token-stream recipes",
+    )
+    parser.add_argument(
+        "--synthetic",
+        action="store_true",
+        help="Use deterministic synthetic batches matching recipe inputs",
+    )
+    parser.add_argument(
+        "--num-workers", type=int, required=True
     )
     parser.add_argument("--rounds", type=int, default=10)
     parser.add_argument("--local-steps", type=int, default=5)
@@ -142,16 +159,29 @@ def main(argv=None):
         cfg_kwargs = {
             name: getattr(args, name)
             for name in TrainingConfig.__dataclass_fields__
+            if hasattr(args, name)
         }
+        recipe_bundle = None
         if args.recipe:
+            from ygaraty.training.lan_diloco_transformer import (
+                load_recipe_training_data,
+            )
             from ygaraty.training.recipe_loader import load_recipe_file
+            from ygaraty.training.session import GenericDatasetAdapter
 
-            overrides = load_recipe_file(args.recipe).serve_overrides()
-            for key, val in overrides.items():
-                if key == "dataset":
-                    args.dataset = val
-                elif key in cfg_kwargs:
-                    cfg_kwargs[key] = val
+            loaded = load_recipe_file(args.recipe)
+            recipe_bundle = loaded.to_diloco_bundle()
+            cfg_kwargs["recipe_path"] = str(loaded.source)
+            cfg_kwargs["batch_size"] = int(recipe_bundle.batch_size)
+            opt = recipe_bundle.optimizer_spec or {}
+            if "lr" in opt or "learning_rate" in opt:
+                cfg_kwargs["learning_rate"] = float(
+                    opt.get("lr", opt.get("learning_rate"))
+                )
+            if "kind" in opt or "optimizer" in opt:
+                cfg_kwargs["optimizer"] = str(
+                    opt.get("kind", opt.get("optimizer"))
+                )
         config = TrainingConfig(**cfg_kwargs)
         if args.share:
             from ygaraty.backends.webgpu.sharing import PublicTunnel
@@ -161,11 +191,34 @@ def main(argv=None):
         import fastapi  # noqa: F401
         import uvicorn  # noqa: F401
 
-        print(f"Loading verified {args.dataset} data…", flush=True)
-        dataset = load_dataset(args.dataset, args.data_dir)
+        if recipe_bundle is not None:
+            resolved = load_recipe_training_data(
+                recipe_bundle,
+                data_path=args.data,
+                dataset_name=args.dataset,
+                data_dir=args.data_dir,
+                corpus_root=args.corpus,
+                synthetic=args.synthetic,
+                seed=config.seed,
+            )
+            print(
+                f"Loaded recipe {recipe_bundle.name!r} (data={resolved['source']})…",
+                flush=True,
+            )
+            dataset = GenericDatasetAdapter(
+                recipe_bundle, resolved, seed=config.seed
+            )
+        else:
+            dataset_name = args.dataset or "fashion-mnist"
+            print(f"Loading verified {dataset_name} data…", flush=True)
+            dataset = load_dataset(dataset_name, args.data_dir)
         with exclusive_run(args.run_dir):
             session = TrainingSession(
-                config, dataset, args.run_dir, resume=args.resume
+                config,
+                dataset,
+                args.run_dir,
+                resume=args.resume,
+                recipe_bundle=recipe_bundle,
             )
             asyncio.run(
                 serve(

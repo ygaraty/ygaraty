@@ -1432,6 +1432,59 @@ class CpuStepScheduleExecutor:
                     compiled["moments"][kind][name] = out[plan.updates[sid]].astype(np.float32)
         return float(out[plan.loss].item()), dt
 
+    def run_round(self, plans, weights, moments):
+        """Execute a sequence of StepPlans on CPU, matching NativeTrainingExecutor.run_round."""
+        from ygaraty.runtime.local import execute_plan
+
+        t_start = time.perf_counter()
+        cur_w = {k: np.asarray(v, dtype=np.float64).copy() for k, v in weights.items()}
+        cur_m = {
+            kind: {k: np.asarray(v, dtype=np.float64).copy() for k, v in moments[kind].items()}
+            for kind in ("m", "v")
+        }
+        losses: list[float] = []
+        total_tasks = 0
+        matmul_tasks = 0
+        t_exec0 = time.perf_counter()
+        for plan in plans:
+            refs = _state_refs(plan)
+            env = {k: np.asarray(v, dtype=np.float64) for k, v in plan.constants.items()}
+            for name, pid in plan.parameters.items():
+                env[pid] = cur_w[name]
+            for kind in ("m", "v"):
+                for name, sid in refs[kind].items():
+                    env[sid] = cur_m[kind][name]
+            targets = [plan.loss, *plan.updates.values()]
+            out = execute_plan(plan.tasks, env, targets)
+            losses.append(float(out[plan.loss].item()))
+            total_tasks += len(plan.tasks)
+            matmul_tasks += sum(1 for t in plan.tasks if t.op == "matmul")
+            cur_w = {
+                name: out[plan.updates[pid]].astype(np.float64, copy=True)
+                for name, pid in plan.parameters.items()
+            }
+            cur_m = {
+                kind: {
+                    name: out[plan.updates[sid]].astype(np.float64, copy=True)
+                    for name, sid in refs[kind].items()
+                    if sid in plan.updates
+                }
+                for kind in ("m", "v")
+            }
+        exec_s = time.perf_counter() - t_exec0
+        stats = dict(
+            device=self.device_name,
+            backend=self.backend,
+            mixed_precision=False,
+            gpu_tasks=0,
+            cpu_tasks=total_tasks,
+            matmul_tasks=matmul_tasks,
+            arena_bytes=0,
+            gpu_seconds=exec_s,
+            total_seconds=time.perf_counter() - t_start,
+        )
+        return cur_w, cur_m, losses, stats
+
 
 def open_training_executor(
     *, backend: str = "auto", mixed_precision: bool = False

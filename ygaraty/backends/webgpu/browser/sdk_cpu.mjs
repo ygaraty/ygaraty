@@ -115,8 +115,9 @@ export function executeCPU(op, inputs, attrs = {}, shape) {
   } else if(op==='gather_rows') {
     let offset=0; for(const x of inputs){out.set(x.data,offset);offset+=x.data.length;}
   } else if(op==='embedding'||op==='embedding_backward'||op==='scatter_rows') {
-    for(let i=0;i<attrs.ids.length;i++) {
-      const row=attrs.ids[i]; if(op==='embedding_backward'&&row===attrs.padding_idx)continue; if(row<0||row>=(op==='embedding'?a.shape[0]:m)) continue;
+    const ids = attrs.ids ?? attrs.src_ids;
+    for(let i=0;i<ids.length;i++) {
+      const row=ids[i]; if(op==='embedding_backward'&&row===attrs.padding_idx)continue; if(row<0||row>=(op==='embedding'?a.shape[0]:m)) continue;
       for(let j=0;j<n;j++) if(op==='embedding') out[i*n+j]=a.data[row*n+j]; else out[row*n+j]+=a.data[i*n+j];
     }
   } else if(op==='slice_columns') {
@@ -166,10 +167,191 @@ export function executeCPU(op, inputs, attrs = {}, shape) {
       if(op==='ce_backward') for(let j=0;j<cols;j++) out[i*cols+j]=(Math.exp(a.data[i*cols+j]-max)/total-smoothing/cols-(j===attrs.targets[i]?1-smoothing:0))*b.data[0]/count;
     }
     if(op==='cross_entropy') out[0]=loss/count;
+  } else if(op==='rms_norm'||op==='rms_norm_backward') {
+    const [rows,cols]=a.shape, eps=attrs.epsilon??1e-5;
+    for(let i=0;i<rows;i++){
+      let ms=0; for(let j=0;j<cols;j++){const v=a.data[i*cols+j]; ms+=v*v;}
+      const inv=1/Math.sqrt(ms/cols+eps);
+      if(op==='rms_norm'){
+        for(let j=0;j<cols;j++) out[i*cols+j]=a.data[i*cols+j]*inv*b.data[j];
+      }else if(attrs.index===1){
+        for(let j=0;j<cols;j++) out[j]+=inputs[2].data[i*cols+j]*a.data[i*cols+j]*inv;
+      }else{
+        let dot=0; for(let j=0;j<cols;j++) dot+=inputs[2].data[i*cols+j]*b.data[j]*a.data[i*cols+j];
+        const meanDot=dot/cols;
+        for(let j=0;j<cols;j++){
+          const x=a.data[i*cols+j], dyw=inputs[2].data[i*cols+j]*b.data[j];
+          out[i*cols+j]=(dyw-x*meanDot*inv*inv)*inv;
+        }
+      }
+    }
+  } else if(op==='rope'||op==='rope_backward') {
+    const T=attrs.seq_len, Dh=attrs.head_dim, theta=attrs.theta??10000, half=Dh>>1, heads=n/Dh;
+    const freqs=new Float64Array(half);
+    for(let p=0;p<half;p++) freqs[p]=Math.exp((-2*p/Dh)*Math.log(theta));
+    for(let r=0;r<m;r++){
+      const pos=r%T;
+      for(let h=0;h<heads;h++){
+        const hOff=h*Dh;
+        for(let p=0;p<half;p++){
+          const ang=pos*freqs[p], ca=Math.cos(ang), sa=Math.sin(ang);
+          const x0=a.data[r*n+hOff+p], x1=a.data[r*n+hOff+p+half];
+          if(op==='rope'){ out[r*n+hOff+p]=x0*ca-x1*sa; out[r*n+hOff+p+half]=x0*sa+x1*ca; }
+          else{ out[r*n+hOff+p]=x0*ca+x1*sa; out[r*n+hOff+p+half]=-x0*sa+x1*ca; }
+        }
+      }
+    }
+  } else if(op==='dropout') {
+    const prob=attrs.prob||0;
+    if(prob<=0){ out.set(a.data); }
+    else{
+      const seed=(attrs.seed||0)>>>0, tag=(attrs.tag||0)>>>0, scale=1/(1-prob);
+      for(let gid=0;gid<out.length;gid++){
+        let h=(gid^Math.imul(seed,2654435761)^Math.imul(tag,2246822519))>>>0;
+        h=(h^(h>>>16))>>>0; h=Math.imul(h,0x7feb352d)>>>0;
+        h=(h^(h>>>15))>>>0; h=Math.imul(h,0x846ca68b)>>>0;
+        h=(h^(h>>>16))>>>0;
+        const u=(h&0x00ffffff)/16777216;
+        out[gid]=u>=prob?a.data[gid]*scale:0;
+      }
+    }
+  } else if(op==='mha_causal_fwd'||op==='mha_causal_bwd') {
+    const T=attrs.seq_len, Dh=attrs.head_dim, scale=attrs.scale??(1/Math.sqrt(Dh));
+    const D=a.shape[1]/3, heads=D/Dh, B=m/T;
+    const probs=new Float64Array(T*T), ds=new Float64Array(T*T);
+    for(let bi=0;bi<B;bi++){
+      const bBase=bi*T;
+      for(let h=0;h<heads;h++){
+        const hOff=h*Dh;
+        for(let qp=0;qp<T;qp++){
+          const qr=bBase+qp;
+          let maxS=-Infinity;
+          for(let kp=0;kp<=qp;kp++){
+            const kr=bBase+kp; let dot=0;
+            for(let j=0;j<Dh;j++) dot+=a.data[qr*3*D+hOff+j]*a.data[kr*3*D+D+hOff+j];
+            const s=dot*scale; probs[qp*T+kp]=s; if(s>maxS)maxS=s;
+          }
+          let sumE=0;
+          for(let kp=0;kp<=qp;kp++){const e=Math.exp(probs[qp*T+kp]-maxS); probs[qp*T+kp]=e; sumE+=e;}
+          for(let kp=0;kp<=qp;kp++) probs[qp*T+kp]/=sumE;
+          if(op==='mha_causal_fwd'){
+            for(let j=0;j<Dh;j++){
+              let acc=0; for(let kp=0;kp<=qp;kp++) acc+=probs[qp*T+kp]*a.data[(bBase+kp)*3*D+2*D+hOff+j];
+              out[qr*D+hOff+j]=acc;
+            }
+          }
+        }
+        if(op==='mha_causal_bwd'){
+          for(let qp=0;qp<T;qp++){
+            const qr=bBase+qp; let dMean=0;
+            const dpRow=new Float64Array(qp+1);
+            for(let kp=0;kp<=qp;kp++){
+              const kr=bBase+kp; let dp=0;
+              for(let j=0;j<Dh;j++) dp+=b.data[qr*D+hOff+j]*a.data[kr*3*D+2*D+hOff+j];
+              dpRow[kp]=dp; dMean+=probs[qp*T+kp]*dp;
+            }
+            for(let kp=0;kp<=qp;kp++) ds[qp*T+kp]=probs[qp*T+kp]*(dpRow[kp]-dMean)*scale;
+          }
+          for(let qp=0;qp<T;qp++){
+            const qr=bBase+qp;
+            for(let j=0;j<Dh;j++){
+              let dq=0; for(let kp=0;kp<=qp;kp++) dq+=ds[qp*T+kp]*a.data[(bBase+kp)*3*D+D+hOff+j];
+              out[qr*3*D+hOff+j]=dq;
+            }
+          }
+          for(let kp=0;kp<T;kp++){
+            const kr=bBase+kp;
+            for(let j=0;j<Dh;j++){
+              let dk=0, dv=0;
+              for(let qp=kp;qp<T;qp++){
+                const qr=bBase+qp;
+                dk+=ds[qp*T+kp]*a.data[qr*3*D+hOff+j];
+                dv+=probs[qp*T+kp]*b.data[qr*D+hOff+j];
+              }
+              out[kr*3*D+D+hOff+j]=dk;
+              out[kr*3*D+2*D+hOff+j]=dv;
+            }
+          }
+        }
+      }
+    }
+  } else if(op==='mha_cross_fwd'||op==='mha_cross_bwd_q'||op==='mha_cross_bwd_kv') {
+    const T=attrs.seq_len, S=attrs.kv_seq_len??attrs.src_seq_len??T, Dh=attrs.head_dim;
+    const scale=attrs.scale??(1/Math.sqrt(Dh)), D=a.shape[1], heads=D/Dh, B=a.shape[0]/T;
+    const srcIds=attrs.src_ids;
+    const probs=new Float64Array(T*S), ds=new Float64Array(T*S);
+    for(let bi=0;bi<B;bi++){
+      const qBase=bi*T, kvBase=bi*S;
+      let anyValid=false;
+      if(srcIds) for(let kp=0;kp<S;kp++) if(srcIds[kvBase+kp]!==0){anyValid=true;break;}
+      const isPad=kp=>Boolean(srcIds&&anyValid&&srcIds[kvBase+kp]===0);
+      for(let h=0;h<heads;h++){
+        const hOff=h*Dh;
+        for(let qp=0;qp<T;qp++){
+          const qr=qBase+qp; let maxS=-Infinity;
+          for(let kp=0;kp<S;kp++){
+            if(isPad(kp))continue;
+            const kr=kvBase+kp; let dot=0;
+            for(let j=0;j<Dh;j++) dot+=a.data[qr*D+hOff+j]*b.data[kr*2*D+hOff+j];
+            const s=dot*scale; probs[qp*S+kp]=s; if(s>maxS)maxS=s;
+          }
+          let sumE=0;
+          for(let kp=0;kp<S;kp++){
+            if(isPad(kp)){probs[qp*S+kp]=0;continue;}
+            const e=Math.exp(probs[qp*S+kp]-maxS); probs[qp*S+kp]=e; sumE+=e;
+          }
+          sumE=Math.max(sumE,1e-30);
+          for(let kp=0;kp<S;kp++) probs[qp*S+kp]/=sumE;
+          if(op==='mha_cross_fwd'){
+            for(let j=0;j<Dh;j++){
+              let acc=0; for(let kp=0;kp<S;kp++) acc+=probs[qp*S+kp]*b.data[(kvBase+kp)*2*D+D+hOff+j];
+              out[qr*D+hOff+j]=acc;
+            }
+          }
+        }
+        if(op!=='mha_cross_fwd'){
+          const dCtx=inputs[2];
+          for(let qp=0;qp<T;qp++){
+            const qr=qBase+qp; let dMean=0;
+            const dpRow=new Float64Array(S);
+            for(let kp=0;kp<S;kp++){
+              if(isPad(kp))continue;
+              const kr=kvBase+kp; let dp=0;
+              for(let j=0;j<Dh;j++) dp+=dCtx.data[qr*D+hOff+j]*b.data[kr*2*D+D+hOff+j];
+              dpRow[kp]=dp; dMean+=probs[qp*S+kp]*dp;
+            }
+            for(let kp=0;kp<S;kp++) ds[qp*S+kp]=isPad(kp)?0:probs[qp*S+kp]*(dpRow[kp]-dMean)*scale;
+          }
+          if(op==='mha_cross_bwd_q'){
+            for(let qp=0;qp<T;qp++){
+              const qr=qBase+qp;
+              for(let j=0;j<Dh;j++){
+                let dq=0; for(let kp=0;kp<S;kp++) dq+=ds[qp*S+kp]*b.data[(kvBase+kp)*2*D+hOff+j];
+                out[qr*D+hOff+j]=dq;
+              }
+            }
+          }else{
+            for(let kp=0;kp<S;kp++){
+              const kr=kvBase+kp;
+              for(let j=0;j<Dh;j++){
+                let dk=0, dv=0;
+                for(let qp=0;qp<T;qp++){
+                  const qr=qBase+qp;
+                  dk+=ds[qp*S+kp]*a.data[qr*D+hOff+j];
+                  dv+=probs[qp*S+kp]*dCtx.data[qr*D+hOff+j];
+                }
+                out[kr*2*D+hOff+j]=dk;
+                out[kr*2*D+D+hOff+j]=dv;
+              }
+            }
+          }
+        }
+      }
+    }
   } else if(op==='assemble') {
     inputs.forEach((x,k)=>{const [r,,c]=attrs.blocks[k];for(let i=0;i<x.shape[0];i++)for(let j=0;j<x.shape[1];j++)out[(r+i)*n+c+j]=x.data[i*x.shape[1]+j];});
   } else {
-    const known=new Set(['inverse_norm','add','add_bias','mul','relu','relu_backward','sigmoid','tanh','sigmoid_backward','tanh_backward','scale','broadcast','clip_gradient','sgd','adam_m','adam_v','adam_update']);
+    const known=new Set(['inverse_norm','add','add_bias','mul','relu','relu_backward','silu','silu_backward','sigmoid','tanh','sigmoid_backward','tanh_backward','scale','broadcast','clip_gradient','sgd','adam_m','adam_v','adam_update']);
     if(!known.has(op)) throw Error(`Unsupported operation: ${op}`);
     for(let i=0;i<m;i++) for(let j=0;j<n;j++) {
       const x=at(a,i,j), y=b?at(b,i,j):0; let v;
@@ -178,6 +360,8 @@ export function executeCPU(op, inputs, attrs = {}, shape) {
         case 'mul':v=x*y;break;
         case 'relu':v=Math.max(0,x);break;
         case 'relu_backward':v=x>0?y:0;break;
+        case 'silu':{const s=sigmoid(x);v=x*s;break;}
+        case 'silu_backward':{const s=sigmoid(x);v=y*s*(1+x*(1-s));break;}
         case 'sigmoid':{const z=Math.exp(-Math.abs(x));v=x>=0?1/(1+z):z/(1+z);break;}
         case 'tanh':v=Math.tanh(x);break;
         case 'sigmoid_backward':v=y*x*(1-x);break;
@@ -189,7 +373,7 @@ export function executeCPU(op, inputs, attrs = {}, shape) {
         case 'sgd':v=x-attrs.learning_rate*y;break;
         case 'adam_m':v=attrs.beta1*x+(1-attrs.beta1)*y;break;
         case 'adam_v':v=attrs.beta2*x+(1-attrs.beta2)*y*y;break;
-        case 'adam_update':v=x-attrs.learning_rate*(y/(1-attrs.beta1**attrs.step))/(Math.sqrt(at(inputs[2],i,j)/(1-attrs.beta2**attrs.step))+attrs.epsilon);break;
+        case 'adam_update':{const wd=attrs.weight_decay||0, lr=attrs.learning_rate; v=(wd?x*(1-lr*wd):x)-lr*(y/(1-attrs.beta1**attrs.step))/(Math.sqrt(at(inputs[2],i,j)/(1-attrs.beta2**attrs.step))+attrs.epsilon);break;}
       }
       out[i*n+j]=v;
     }

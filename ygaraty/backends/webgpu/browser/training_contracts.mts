@@ -157,6 +157,8 @@ export interface PlanTemplate {
 }
 export interface BinaryStepMeta {
   step: number; plan_id: string; targets: number[]; constants: string[];
+  named_targets?: Named<number[]>;
+  named_ids?: Named<number[]>;
 }
 export interface BinaryRoundBundle {
   state: 'assignment'; format: 'ygaraty-diloco-round-v2';
@@ -201,7 +203,9 @@ export function decodeBinaryAssignment(metadata: Record<string, unknown>, tensor
   const rawSteps = array(metadata.steps, item => {
     const s = object(item);
     return {step: integer(s.step, 1), plan_id: text(s.plan_id),
-      targets: array(s.targets, n => integer(n, 0)), constants: array(s.constants, text)};
+      targets: array(s.targets, n => integer(n, 0)), constants: array(s.constants, text),
+      ...(s.named_targets === undefined ? {} : {named_targets: named(s.named_targets, v => array(v, n => integer(n, 0)))}),
+      ...(s.named_ids === undefined ? {} : {named_ids: named(s.named_ids, v => array(v, n => integer(n, 0)))})};
   });
   const stepTensors = rawSteps.map((s, i) => {
     const out: Named<Tensor> = {};
@@ -222,12 +226,24 @@ export function decodeBinaryAssignment(metadata: Record<string, unknown>, tensor
 export function materializeStepPlan(template: PlanTemplate, meta: BinaryStepMeta, stepTensors: Named<Tensor>): StepPlan {
   const tasks = template.tasks.map(t => {
     if (t.op === 'cross_entropy' || t.op === 'ce_backward') {
-      const attrs: Record<string, unknown> = {...t.attrs, targets: meta.targets};
+      const tname = typeof t.attrs.target_name === 'string' ? t.attrs.target_name : null;
+      const targets = (tname && meta.named_targets?.[tname]) ? meta.named_targets[tname] : meta.targets;
+      const attrs: Record<string, unknown> = {...t.attrs, targets};
       if ('count' in attrs) {
         const ignore = attrs.ignore_index;
-        attrs.count = meta.targets.filter(x => x !== ignore).length;
+        attrs.count = Math.max(1, targets.filter(x => x !== ignore).length);
       }
       return {...t, attrs};
+    }
+    if (meta.named_ids && ('ids' in t.attrs || 'src_ids' in t.attrs)) {
+      const iname = typeof t.attrs.input_name === 'string' ? t.attrs.input_name : null;
+      const ids = iname ? meta.named_ids[iname] : undefined;
+      if (ids) {
+        const attrs: Record<string, unknown> = {...t.attrs};
+        if ('ids' in attrs) attrs.ids = ids;
+        if ('src_ids' in attrs) attrs.src_ids = ids;
+        return {...t, attrs};
+      }
     }
     if (t.op === 'adam_update' || t.op === 'adam_step') {
       return {...t, attrs: {...t.attrs, step: meta.step}};

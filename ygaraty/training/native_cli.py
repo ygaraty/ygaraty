@@ -30,7 +30,7 @@ def main_contribute(argv: list[str] | None = None) -> int:
     p.add_argument("--client-id", default=None, help="Optional stable worker client ID")
     p.add_argument("--mixed-precision", action="store_true", help="Enable FP16-compute / FP32-accum GEMMs")
     p.add_argument(
-        "--backend", choices=["auto", "metal", "vulkan", "hip"], default="auto"
+        "--backend", choices=["auto", "metal", "vulkan", "hip", "cpu"], default="auto"
     )
     args = p.parse_args(argv)
     report = contribute_native(

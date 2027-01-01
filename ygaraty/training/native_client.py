@@ -15,24 +15,35 @@ import urllib.parse
 
 import numpy as np
 
-from ygaraty.backends.native.metal_training import NativeTrainingExecutor
+from ygaraty.backends.native.training.executor import open_training_executor
 from ygaraty.compiler.tasks import Input, Task
 from ygaraty.training import tensor_transport
 from ygaraty.training.transformer import StepPlan
 
 
 def _materialize_step_plan(template: dict, meta: dict, step_tensors: dict[str, np.ndarray]) -> StepPlan:
-    targets = meta["targets"]
+    targets = meta.get("targets", [])
+    named_targets = meta.get("named_targets") or {}
+    named_ids = meta.get("named_ids") or {}
     step = meta["step"]
     tasks: list[Task] = []
     for raw in template["tasks"]:
         op = raw["op"]
         attrs = dict(raw.get("attrs", {}))
         if op in ("cross_entropy", "ce_backward"):
-            attrs["targets"] = targets
+            tname = attrs.get("target_name")
+            tvals = named_targets[tname] if (tname and tname in named_targets) else targets
+            attrs["targets"] = tvals
             if "count" in attrs:
                 ignore = attrs.get("ignore_index")
-                attrs["count"] = sum(1 for x in targets if x != ignore)
+                attrs["count"] = max(1, sum(1 for x in tvals if x != ignore))
+        elif named_ids and ("ids" in attrs or "src_ids" in attrs):
+            iname = attrs.get("input_name")
+            if iname and iname in named_ids:
+                if "ids" in attrs:
+                    attrs["ids"] = named_ids[iname]
+                if "src_ids" in attrs:
+                    attrs["src_ids"] = named_ids[iname]
         elif op in ("adam_update", "adam_step"):
             attrs["step"] = step
         inputs = [Input(inp["value"], inp.get("region")) for inp in raw["inputs"]]
@@ -134,12 +145,12 @@ def contribute_native(
 ) -> dict:
     """Join a TrainingSession over HTTP and train until completion on Metal/Vulkan."""
     cid = client_id or f"native-{secrets.token_hex(12)}"
-    ex = NativeTrainingExecutor(mixed_precision=mixed_precision, backend=backend)
+    ex = open_training_executor(backend=backend, mixed_precision=mixed_precision)
     http_client = _RetryingHttpClient(base_url, timeout=5.0)
     plan_cache: dict[str, dict] = {}
     worker = None
     worker_token = None
-    pending_frame: bytes | None = None
+    pending_frame: tuple[str, bytes] | None = None
     rounds_completed = 0
     total_gpu_s = 0.0
     total_http_bytes = 0
@@ -169,12 +180,13 @@ def contribute_native(
                 worker_token = joined["token"]
 
             if pending_frame is not None:
-                total_http_bytes += len(pending_frame)
+                pending_ctype, pending_bytes = pending_frame
+                total_http_bytes += len(pending_bytes)
                 status_code, _, raw = http_client.request(
                     f"/api/workers/{worker}/result",
                     token=worker_token,
-                    body=pending_frame,
-                    content_type=tensor_transport.CONTENT_TYPE,
+                    body=pending_bytes,
+                    content_type=pending_ctype,
                 )
                 total_http_bytes += len(raw)
                 if status_code == 401:
@@ -198,7 +210,10 @@ def contribute_native(
                 f"/api/workers/{worker}/assignment?wait=2",
                 token=worker_token,
                 body=b"{}",
-                accept=f"{tensor_transport.CONTENT_TYPE}, application/json",
+                accept=(
+                    f"{tensor_transport.CONTENT_TYPE}, "
+                    f"{tensor_transport.CONTENT_TYPE_STREAM}, application/json"
+                ),
             )
             total_http_bytes += len(raw)
             if status_code == 401:
@@ -210,7 +225,10 @@ def contribute_native(
                 print(f"[native_client {worker}] {status_code} on assignment: {raw.decode(errors='replace')}", file=sys.stderr, flush=True)
                 time.sleep(0.2)
                 continue
-            if not ctype.startswith(tensor_transport.CONTENT_TYPE):
+            if not (
+                ctype.startswith(tensor_transport.CONTENT_TYPE)
+                or ctype.startswith(tensor_transport.CONTENT_TYPE_STREAM)
+            ):
                 status = json.loads(raw)
                 if status.get("state") in ("complete", "failed"):
                     return dict(
@@ -224,7 +242,7 @@ def contribute_native(
                 time.sleep(0.05)
                 continue
 
-            meta, tensors = tensor_transport.decode(raw)
+            meta, tensors = tensor_transport.decode_http(ctype, raw)
             a_meta = meta["assignment"]
             opt_meta = meta["optimizer"]
             weights = {k[2:]: v for k, v in tensors.items() if k.startswith("w/")}
@@ -279,7 +297,7 @@ def contribute_native(
                 for name, arr in m_after[kind].items():
                     out_tensors[f"{kind}/{name}"] = arr
 
-            pending_frame = tensor_transport.encode(
+            pending_frame = tensor_transport.encode_http(
                 dict(
                     result=dict(
                         round_id=a_meta["round_id"],
@@ -290,10 +308,10 @@ def contribute_native(
                     ),
                     optimizer=dict(step=opt_meta["step"] + a_meta["steps"]),
                     stats=dict(
-                        cpu_tasks=0,
+                        cpu_tasks=stats.get("cpu_tasks", 0),
                         gpu_tasks=stats["gpu_tasks"],
                         matmul_tasks=stats["matmul_tasks"],
-                        resident_rounds=1,
+                        resident_rounds=1 if ex.backend != "cpu" else 0,
                         gpu_seconds=round(stats["gpu_seconds"], 6),
                         seconds=round(round_s, 6),
                         backend=ex.backend,
@@ -316,7 +334,7 @@ def main():
     p.add_argument("--token", required=True)
     p.add_argument("--client-id", default=None)
     p.add_argument(
-        "--backend", choices=("auto", "metal", "vulkan", "hip"), default="auto"
+        "--backend", choices=("auto", "metal", "vulkan", "hip", "cpu"), default="auto"
     )
     p.add_argument("--mixed-precision", action="store_true")
     args = p.parse_args()
