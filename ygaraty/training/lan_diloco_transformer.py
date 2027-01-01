@@ -19,10 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ygaraty.backends.native.training.executor import (
-    MetalTrainingExecutor,
-    open_training_executor,
-)
+from ygaraty.backends.native.training.executor import open_training_executor
 from ygaraty.compiler.tasks import Input, Task
 from ygaraty.training import tensor_transport
 from ygaraty.training.transformer import StepPlan
