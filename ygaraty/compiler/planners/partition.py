@@ -367,3 +367,260 @@ def slice_shape_tape_stage(
 
     return stage_tape, boundary_inputs, boundary_outputs
 
+
+def _compute_pipeline_node_ranges(
+    compiled,
+    num_stages: int,
+    *,
+    layer_split: Sequence[int] | None = None,
+    stage_capacities: Sequence[float] | None = None,
+) -> list[tuple[int, int]]:
+    """Compute S contiguous ``(node_start, node_end)`` slices for a forward ``ShapeTape``."""
+    nodes = compiled.tape.nodes
+    total = len(nodes)
+    if num_stages < 1:
+        raise ValueError(f"num_stages must be >= 1, got {num_stages}")
+    if total == 0:
+        raise ValueError("Cannot partition an empty ShapeTape")
+    if num_stages == 1:
+        return [(0, total)]
+
+    # Extract strictly interior, sorted, deduplicated stage boundary indices.
+    raw_bounds = sorted(
+        {
+            int(b["node_index"])
+            for b in getattr(compiled, "stage_boundaries", ())
+            if 0 < int(b["node_index"]) < total
+        }
+    )
+
+    if raw_bounds and len(raw_bounds) >= num_stages - 1:
+        num_bounds = len(raw_bounds)
+        if layer_split is not None:
+            counts = [int(c) for c in layer_split]
+            if len(counts) != num_stages or any(c < 1 for c in counts):
+                raise ValueError(
+                    f"Invalid layer_split {counts} for {num_stages} stages"
+                )
+            if sum(counts) == num_bounds:
+                # e.g. 12 transformer layers => 12 boundaries; trailing head/loss joins last stage.
+                cuts = []
+                acc = 0
+                for c in counts[:-1]:
+                    acc += c
+                    cuts.append(raw_bounds[acc - 1])
+            elif sum(counts) == num_bounds + 1:
+                cuts = []
+                acc = 0
+                for c in counts[:-1]:
+                    acc += c
+                    cuts.append(raw_bounds[acc - 1])
+            else:
+                raise ValueError(
+                    f"sum(layer_split)={sum(counts)} does not match "
+                    f"{num_bounds} stage boundaries (or {num_bounds + 1} blocks)"
+                )
+        elif stage_capacities is not None:
+            caps = [float(c) for c in stage_capacities]
+            if len(caps) != num_stages or any(c <= 0 for c in caps):
+                raise ValueError("stage_capacities must be positive floats matching num_stages")
+            try:
+                from ..graph.cost import (
+                    plan_blocks_to_stages,
+                    profile_shape_tape_blocks,
+                )
+
+                blocks = profile_shape_tape_blocks(compiled)
+                if len(blocks) >= num_stages:
+                    plan = plan_blocks_to_stages(blocks, caps)
+                    ranges = [
+                        (int(st["node_start"]), int(st["node_end"]))
+                        for st in plan["stages"]
+                    ]
+                    if (
+                        len(ranges) == num_stages
+                        and ranges[0][0] == 0
+                        and ranges[-1][1] == total
+                        and all(a < b for a, b in ranges)
+                    ):
+                        return ranges
+            except Exception:
+                pass
+            # Proportional fallback across K = num_bounds + 1 blocks (each stage gets >= 1 block).
+            num_blocks = num_bounds + 1
+            if num_blocks == num_stages:
+                cuts = list(raw_bounds)
+            else:
+                total_cap = sum(caps)
+                raw = [max(1.0, num_blocks * (c / total_cap)) for c in caps]
+                counts = [max(1, int(round(x))) for x in raw]
+                while sum(counts) > num_blocks:
+                    idx = max(
+                        range(num_stages),
+                        key=lambda i: counts[i] - raw[i] if counts[i] > 1 else -1e9,
+                    )
+                    counts[idx] -= 1
+                while sum(counts) < num_blocks:
+                    idx = max(range(num_stages), key=lambda i: raw[i] - counts[i])
+                    counts[idx] += 1
+                cuts = []
+                acc = 0
+                for c in counts[:-1]:
+                    acc += c
+                    cuts.append(raw_bounds[acc - 1])
+        else:
+            # Evenly distribute boundaries across stages
+            base, rem = divmod(num_bounds, num_stages)
+            if base == 0:
+                # num_bounds == num_stages - 1 => every boundary is a cut
+                cuts = list(raw_bounds)
+            else:
+                counts = [base + (1 if s < rem else 0) for s in range(num_stages)]
+                cuts = []
+                acc = 0
+                for c in counts[:-1]:
+                    acc += c
+                    cuts.append(raw_bounds[acc - 1])
+
+        edges = [0, *cuts, total]
+        return [(edges[s], edges[s + 1]) for s in range(num_stages)]
+
+    # Arbitrary DAG with fewer than S-1 explicit boundaries: split forward nodes evenly,
+    # keeping the final loss node on the last stage.
+    if total < num_stages:
+        raise ValueError(
+            f"Cannot split {total} tape nodes across {num_stages} pipeline stages"
+        )
+    base, rem = divmod(total, num_stages)
+    counts = [base + (1 if s < rem else 0) for s in range(num_stages)]
+    ranges: list[tuple[int, int]] = []
+    cur = 0
+    for c in counts:
+        ranges.append((cur, cur + c))
+        cur += c
+    return ranges
+
+
+def partition_compiled_tape_for_pipeline(
+    compiled,
+    num_stages: int,
+    *,
+    layer_split: Sequence[int] | None = None,
+    stage_capacities: Sequence[float] | None = None,
+) -> dict[str, Any]:
+    """Partition any forward ``CompiledDeclarativeTape`` into S 1F1B pipeline stages.
+
+    Handles arbitrary DAGs, multi-tensor boundaries, multi-hop skip connections
+    (e.g. encoder outputs in Encoder-Decoder models), and tied parameters shared
+    across stages. Returns stage sub-tapes, ordered boundary lists, and tied
+    parameter ownership metadata.
+    """
+    src_tape = compiled.tape
+    if src_tape.loss is not None:
+        raise ValueError(
+            "partition_compiled_tape_for_pipeline expects a forward-only tape (backward=False)"
+        )
+    ranges = _compute_pipeline_node_ranges(
+        compiled,
+        num_stages,
+        layer_split=layer_split,
+        stage_capacities=stage_capacities,
+    )
+    nodes = src_tape.nodes
+    param_set = set(compiled.parameters)
+
+    # Map every forward node ID to its producing stage and ordinal.
+    producer_stage: dict[str, int] = {}
+    node_order: dict[str, int] = {}
+    for s, (lo, hi) in enumerate(ranges):
+        for idx in range(lo, hi):
+            nid = nodes[idx].id
+            producer_stage[nid] = s
+            node_order[nid] = idx
+
+    # For each cut s -> s+1, find every tensor produced in stage <= s and consumed in stage > s.
+    live_after: list[list[str]] = [[] for _ in range(max(0, num_stages - 1))]
+    for s in range(num_stages - 1):
+        downstream_needed: set[str] = set()
+        for ds in range(s + 1, num_stages):
+            lo, hi = ranges[ds]
+            for idx in range(lo, hi):
+                for inp in nodes[idx].inputs:
+                    if inp in producer_stage and producer_stage[inp] <= s:
+                        downstream_needed.add(inp)
+        live_after[s] = sorted(downstream_needed, key=lambda tid: node_order[tid])
+
+    stages: list[dict[str, Any]] = []
+    param_owners: dict[str, list[int]] = {}
+
+    for s, (lo, hi) in enumerate(ranges):
+        stage_nodes = nodes[lo:hi]
+        stage_node_ids = {n.id for n in stage_nodes}
+        b_inputs = list(live_after[s - 1]) if s > 0 else []
+        b_outputs = list(live_after[s]) if s < num_stages - 1 else []
+
+        sub = ShapeTape()
+        # Declare boundary inputs first (including pass-through skips).
+        for tid in b_inputs:
+            sub.declare(tid, src_tape.shapes[tid], dict(kind="zeros"), parameter=False)
+
+        # Declare stage-local parameters and leaf constants/inputs.
+        stage_params: list[str] = []
+        for node in stage_nodes:
+            for inp in node.inputs:
+                if inp in stage_node_ids or inp in sub.shapes:
+                    continue
+                if inp in param_set:
+                    meta = dict(src_tape.values[inp])
+                    meta.pop("shape", None)
+                    sub.declare(inp, src_tape.shapes[inp], meta, parameter=True)
+                    stage_params.append(inp)
+                    param_owners.setdefault(inp, []).append(s)
+                elif inp in src_tape.values:
+                    meta = dict(src_tape.values[inp])
+                    meta.pop("shape", None)
+                    sub.declare(inp, src_tape.shapes[inp], meta, parameter=False)
+                else:
+                    raise ValueError(
+                        f"Stage {s} node {node.id!r} references missing tensor {inp!r}"
+                    )
+
+        for node in stage_nodes:
+            sub.op(
+                node.op,
+                list(node.inputs),
+                tuple(node.shape),
+                attrs=dict(node.attrs),
+                name=node.id,
+            )
+
+        stages.append(
+            {
+                "stage_id": s,
+                "num_stages": num_stages,
+                "node_range": (lo, hi),
+                "tape": sub,
+                "boundary_inputs": b_inputs,
+                "boundary_outputs": b_outputs,
+                "parameters": tuple(stage_params),
+                "has_loss": bool(compiled.loss in stage_node_ids),
+            }
+        )
+
+    tied_parameters = {
+        p: tuple(owners) for p, owners in param_owners.items() if len(owners) > 1
+    }
+    for st in stages:
+        s = st["stage_id"]
+        st["unique_parameters"] = tuple(
+            p for p in st["parameters"] if param_owners[p][0] == s
+        )
+        st["tied_parameters"] = tied_parameters
+
+    return {
+        "num_stages": num_stages,
+        "node_ranges": ranges,
+        "stages": stages,
+        "tied_parameters": tied_parameters,
+    }
+

@@ -688,7 +688,18 @@ class NativeTrainingExecutor:
         )
         return final_weights, final_moments, losses, stats
 
-    def compile_step_schedule(self, plan, weights, moments, *, keep_ids=None, copy_weights_back=True):
+    def compile_step_schedule(
+        self,
+        plan,
+        weights,
+        moments,
+        *,
+        keep_ids=None,
+        copy_weights_back=True,
+        phase_markers=None,
+        phase_copy_backs=None,
+        zero_constants_at_end=None,
+    ):
         """Compile a single StepPlan once into a reusable YGTrainOp C array + arena layout."""
         arena = _ArenaAllocator()
         zero = arena.take((1, 1))
@@ -826,8 +837,17 @@ class NativeTrainingExecutor:
             for name, sid in refs[kind].items():
                 values[sid] = arena.retain(moment_in_views[kind][name])
 
-        keep = {plan.loss, *plan.updates.values(), *(keep_ids or ())}
+        phase_cb_sources = {
+            src_id
+            for pairs in (phase_copy_backs or {}).values()
+            for src_id, _dst in pairs
+        }
+        keep = {plan.loss, *plan.updates.values(), *(keep_ids or ()), *phase_cb_sources}
         op_marks: dict[str, int] = {}
+        phase_ops: dict[str, int] = {}
+        marker_by_task: dict[str, list[str]] = {}
+        for mname, tid in (phase_markers or {}).items():
+            marker_by_task.setdefault(tid, []).append(mname)
         remaining: dict[str, int] = {}
         for t in plan.tasks:
             for dep in {inp.value for inp in t.inputs}:
@@ -933,9 +953,15 @@ class NativeTrainingExecutor:
 
             if t.id == plan.loss:
                 loss_op_count = len(ops)
+            values[t.id] = out
+            if phase_copy_backs and t.id in phase_copy_backs:
+                for src_id, dst_const in phase_copy_backs[t.id]:
+                    emit_point(0, [values[src_id]], const_in_views[dst_const])
             if keep_ids and t.id in keep_ids:
                 op_marks[t.id] = len(ops)
-            values[t.id] = out
+            if t.id in marker_by_task:
+                for mname in marker_by_task[t.id]:
+                    phase_ops[mname] = len(ops)
             for dep in {inp.value for inp in t.inputs}:
                 remaining[dep] -= 1
                 if remaining[dep] == 0 and dep not in keep:
@@ -948,12 +974,16 @@ class NativeTrainingExecutor:
         loss_view = values[plan.loss]
         if copy_weights_back:
             for name, pid in plan.parameters.items():
-                emit_point(0, [values[plan.updates[pid]]], weight_in_views[name])
+                if pid in plan.updates:
+                    emit_point(0, [values[plan.updates[pid]]], weight_in_views[name])
         for kind in ("m", "v"):
             for name, sid in refs[kind].items():
                 if sid not in plan.updates:
                     continue
                 emit_point(0, [values[plan.updates[sid]]], moment_in_views[kind][name])
+        for cname in zero_constants_at_end or ():
+            if cname in const_in_views:
+                emit_point(0, [zero], const_in_views[cname])
 
         c_ops = (YGTrainOp * len(ops))(*ops)
         arena_ptr = self._lib.yg_train_ensure_arena(self._ctx, arena.cursor)
@@ -982,6 +1012,7 @@ class NativeTrainingExecutor:
             num_ops=len(ops),
             loss_op_count=loss_op_count,
             op_marks=op_marks,
+            phase_ops=phase_ops,
             matmul_count=matmul_count,
             arena_bytes=arena.cursor * 4,
             arena_np=arena_np,
@@ -1059,14 +1090,56 @@ class NativeTrainingExecutor:
             out[name] = arena_np[v.offset : v.offset + size].reshape(v.shape).copy()
         return out
 
-    def run_compiled_prefix(self, compiled: dict, num_ops: int) -> float:
+    def read_compiled_constant(self, compiled: dict, name: str) -> np.ndarray:
+        v = compiled["const_views"][name]
+        size = v.shape[0] * v.shape[1]
+        self._download_arena(v.offset, size)
+        return compiled["arena_np"][v.offset : v.offset + size].reshape(v.shape).copy()
+
+    def load_compiled_moments(
+        self, compiled: dict, moments: dict[str, dict[str, np.ndarray]]
+    ) -> None:
+        arena_np = compiled["arena_np"]
+        for kind in ("m", "v"):
+            for name, v in compiled["moment_views"][kind].items():
+                if name in moments.get(kind, {}):
+                    flat = np.asarray(moments[kind][name], dtype=np.float32).ravel()
+                    arena_np[v.offset : v.offset + flat.size] = flat
+                    self._upload_arena(v.offset, flat.size)
+
+    def set_compiled_step(self, compiled: dict, step_num: int) -> None:
+        c_ops = compiled["c_ops"]
+        for idx, b1, b2 in compiled["adam_op_indices"]:
+            c_ops[idx].u.point.p4 = float(1.0 - b1**step_num) if b1 else 1.0
+            c_ops[idx].u.point.p5 = float(1.0 - b2**step_num) if b2 else 1.0
+
+    def run_compiled_range(
+        self,
+        compiled: dict,
+        start_op: int,
+        num_ops: int,
+        *,
+        download_loss: bool = False,
+    ) -> float:
+        if num_ops <= 0:
+            return 0.0
         t0 = time.perf_counter()
-        rc = self._lib.yg_train_execute_ops(self._ctx, compiled["c_ops"], num_ops)
+        rc = self._lib.yg_train_execute_ops(
+            self._ctx, ctypes.byref(compiled["c_ops"][start_op]), num_ops
+        )
         dt = time.perf_counter() - t0
         if rc != 0:
-            raise RuntimeError(f"Compiled GPU prefix ({num_ops} ops) failed with code {rc}")
-        self._download_arena(compiled["loss_offset"], 1)
+            raise RuntimeError(
+                f"Compiled GPU range ({start_op}..{start_op + num_ops}) failed with code {rc}"
+            )
+        if download_loss:
+            self._download_arena(compiled["loss_offset"], 1)
         return dt
+
+    def run_compiled_prefix(self, compiled: dict, num_ops: int) -> float:
+        return self.run_compiled_range(
+            compiled, 0, num_ops, download_loss=True
+        )
 
     def set_compiled_tokens(
         self,
@@ -1242,7 +1315,16 @@ class CpuStepScheduleExecutor:
         pass
 
     def compile_step_schedule(
-        self, plan, weights, moments, *, keep_ids=None, copy_weights_back=True
+        self,
+        plan,
+        weights,
+        moments,
+        *,
+        keep_ids=None,
+        copy_weights_back=True,
+        phase_markers=None,
+        phase_copy_backs=None,
+        zero_constants_at_end=None,
     ) -> dict:
         from ygaraty.compiler.tasks import Task
 
@@ -1253,10 +1335,29 @@ class CpuStepScheduleExecutor:
         loss_idx = next(
             (i + 1 for i, t in enumerate(tasks) if t.id == plan.loss), len(tasks)
         )
+        op_marks = {
+            t.id: i + 1
+            for i, t in enumerate(tasks)
+            if keep_ids and t.id in keep_ids
+        }
+        phase_ops: dict[str, int] = {}
+        for mname, tid in (phase_markers or {}).items():
+            for i, t in enumerate(tasks):
+                if t.id == tid:
+                    phase_ops[mname] = i + 1
         return dict(
             plan=plan,
             tasks=tasks,
+            num_ops=len(tasks),
             loss_task_count=loss_idx,
+            op_marks=op_marks,
+            phase_ops=phase_ops,
+            phase_copy_backs=dict(phase_copy_backs or {}),
+            zero_constants_at_end=tuple(zero_constants_at_end or ()),
+            arena_bytes=0,
+            arena_np=np.zeros(1, dtype=np.float32),
+            loss_offset=0,
+            last_env={},
             weights={k: np.asarray(v, dtype=np.float32).copy() for k, v in weights.items()},
             moments={
                 kind: {k: np.asarray(v, dtype=np.float32).copy() for k, v in moments[kind].items()}
@@ -1284,8 +1385,94 @@ class CpuStepScheduleExecutor:
                 for k in compiled["moments"][kind]:
                     compiled["moments"][kind][k].fill(0.0)
 
+    def load_compiled_moments(
+        self, compiled: dict, moments: dict[str, dict[str, np.ndarray]]
+    ) -> None:
+        for kind in ("m", "v"):
+            for k in compiled["moments"][kind]:
+                if k in moments.get(kind, {}):
+                    compiled["moments"][kind][k] = np.asarray(
+                        moments[kind][k], dtype=np.float32
+                    ).copy()
+
     def read_compiled_weights(self, compiled: dict) -> dict[str, np.ndarray]:
         return {k: v.copy() for k, v in compiled["weights"].items()}
+
+    def read_compiled_moments(
+        self, compiled: dict, kind: str = "m"
+    ) -> dict[str, np.ndarray]:
+        return {k: v.copy() for k, v in compiled["moments"][kind].items()}
+
+    def read_compiled_constant(self, compiled: dict, name: str) -> np.ndarray:
+        return compiled["constants"][name].astype(np.float32).copy()
+
+    def read_compiled_view(self, compiled: dict, name: str) -> np.ndarray:
+        arr = compiled["last_env"][name]
+        return np.asarray(arr, dtype=np.float32).copy()
+
+    def set_compiled_step(self, compiled: dict, step_num: int) -> None:
+        for t in compiled["tasks"]:
+            if t.op in ("adam_update", "adam_step"):
+                t.attrs["step"] = int(step_num)
+
+    def run_compiled_range(
+        self,
+        compiled: dict,
+        start_op: int,
+        num_ops: int,
+        *,
+        download_loss: bool = False,
+    ) -> float:
+        from ygaraty.runtime.local import execute_plan
+
+        if num_ops <= 0:
+            return 0.0
+        tasks = compiled["tasks"]
+        sub_tasks = tasks[start_op : start_op + num_ops]
+        plan = compiled["plan"]
+        refs = _state_refs(plan)
+        if start_op == 0:
+            env = self._build_env(compiled)
+        else:
+            env = dict(compiled["last_env"])
+            env.update(self._build_env(compiled))
+        needed = {t.id for t in sub_tasks}
+        t0 = time.perf_counter()
+        out = execute_plan(sub_tasks, env, list(needed))
+        dt = time.perf_counter() - t0
+        env.update(out)
+        compiled["last_env"] = env
+        if plan.loss in env:
+            compiled["arena_np"][0] = float(np.asarray(env[plan.loss]).item())
+        phase_cb = compiled.get("phase_copy_backs") or {}
+        for t in sub_tasks:
+            if t.id in phase_cb:
+                for src_id, dst_const in phase_cb[t.id]:
+                    compiled["constants"][dst_const] = np.asarray(
+                        env[src_id], dtype=np.float64
+                    ).copy()
+        if start_op + num_ops == len(tasks):
+            if compiled["copy_weights_back"]:
+                for name, pid in plan.parameters.items():
+                    if pid in plan.updates and plan.updates[pid] in env:
+                        compiled["weights"][name] = np.asarray(
+                            env[plan.updates[pid]], dtype=np.float32
+                        ).copy()
+            for kind in ("m", "v"):
+                for name, sid in refs[kind].items():
+                    if sid in plan.updates and plan.updates[sid] in env:
+                        compiled["moments"][kind][name] = np.asarray(
+                            env[plan.updates[sid]], dtype=np.float32
+                        ).copy()
+            for cname in compiled.get("zero_constants_at_end", ()):
+                if cname in compiled["constants"]:
+                    compiled["constants"][cname].fill(0.0)
+        return dt
+
+    def run_compiled_prefix(self, compiled: dict, num_ops: int) -> float:
+        return self.run_compiled_range(
+            compiled, 0, num_ops, download_loss=True
+        )
 
     def set_compiled_constant(self, compiled: dict, name: str, arr: np.ndarray) -> None:
         shape = compiled["constants"][name].shape

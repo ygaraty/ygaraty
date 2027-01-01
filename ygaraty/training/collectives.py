@@ -7,6 +7,7 @@ verified against single-device training and plugged into distributed runners.
 
 from __future__ import annotations
 
+import queue
 import socket
 import struct
 import threading
@@ -441,6 +442,46 @@ class P2PChannel:
         self.bytes_sent = 0
         self.bytes_recv = 0
         self.comm_seconds = 0.0
+        self._send_lock = threading.Lock()
+        self._send_queue: queue.Queue | None = None
+        self._send_thread: threading.Thread | None = None
+        self._send_err: Exception | None = None
+
+    def _ensure_async_sender(self) -> queue.Queue:
+        if self._send_queue is None:
+            q: queue.Queue = queue.Queue()
+            self._send_queue = q
+
+            def _worker() -> None:
+                while True:
+                    item = q.get()
+                    if item is None:
+                        q.task_done()
+                        break
+                    tensors, metadata, tag, dtype = item
+                    try:
+                        if self._send_err is None:
+                            self._send_bundle_sync(
+                                tensors, metadata, tag=tag, dtype=dtype
+                            )
+                    except Exception as exc:
+                        self._send_err = exc
+                    finally:
+                        q.task_done()
+
+            t = threading.Thread(target=_worker, daemon=True)
+            t.start()
+            self._send_thread = t
+        return self._send_queue
+
+    def flush_sends(self) -> None:
+        """Wait for all queued async sends to hit the wire and raise any error."""
+        if self._send_queue is not None:
+            self._send_queue.join()
+        if self._send_err is not None:
+            err = self._send_err
+            self._send_err = None
+            raise err
 
     @classmethod
     def listen_accept(cls, host: str, port: int, *, timeout: float = 30.0) -> P2PChannel:
@@ -472,7 +513,84 @@ class P2PChannel:
                 time.sleep(0.1)
         raise ConnectionError(f"Failed to connect to {host}:{port}: {last_err}")
 
+    def _send_bundle_sync(
+        self,
+        tensors: dict[str, np.ndarray],
+        metadata: dict | None = None,
+        *,
+        tag: int = 0,
+        dtype: str = "f32le",
+    ) -> None:
+        t0 = time.perf_counter()
+        orig_shapes: dict[str, list[int]] = {}
+        payload: dict[str, np.ndarray] = {}
+        dtypes: dict[str, str] = {}
+        for k, arr_in in tensors.items():
+            orig_shapes[k] = list(np.asarray(arr_in).shape)
+            arr = np.asarray(arr_in, dtype=np.float64)
+            if arr.ndim == 0:
+                arr = arr.reshape(1, 1)
+            elif arr.ndim == 1:
+                arr = arr.reshape(1, -1)
+            payload[k] = arr
+            dtypes[k] = dtype
+        meta = dict(metadata or {})
+        meta["tag"] = int(tag)
+        meta["orig_shapes"] = orig_shapes
+        media_type, frame = tensor_transport.encode_http(
+            meta, payload, dtypes=dtypes
+        )
+        is_stream = 1 if media_type == tensor_transport.CONTENT_TYPE_STREAM else 0
+        with self._send_lock:
+            self.sock.sendall(struct.pack("<BI", is_stream, len(frame)) + frame)
+            self.bytes_sent += 5 + len(frame)
+            self.comm_seconds += time.perf_counter() - t0
+
+    def send_bundle(
+        self,
+        tensors: dict[str, np.ndarray],
+        metadata: dict | None = None,
+        *,
+        tag: int = 0,
+        dtype: str = "f32le",
+        async_send: bool = False,
+    ) -> None:
+        """Send a named tensor dict + metadata in a single YGT1 frame (or chunked stream)."""
+        if async_send:
+            copied = {k: np.array(v, copy=True) for k, v in tensors.items()}
+            self._ensure_async_sender().put(
+                (copied, dict(metadata or {}), int(tag), str(dtype))
+            )
+            return
+        self.flush_sends()
+        self._send_bundle_sync(tensors, metadata, tag=tag, dtype=dtype)
+
+    def recv_bundle(
+        self, *, expected_tag: int | None = None
+    ) -> tuple[dict, dict[str, np.ndarray]]:
+        """Receive a named tensor dict + metadata sent by ``send_bundle``."""
+        t0 = time.perf_counter()
+        is_stream, length = struct.unpack("<BI", _recv_exact(self.sock, 5))
+        frame = _recv_exact(self.sock, length)
+        media_type = (
+            tensor_transport.CONTENT_TYPE_STREAM
+            if is_stream
+            else tensor_transport.CONTENT_TYPE
+        )
+        meta, tensors = tensor_transport.decode_http(media_type, frame)
+        if expected_tag is not None and meta.get("tag") != int(expected_tag):
+            raise ValueError(f"Expected tag {expected_tag}, got {meta.get('tag')}")
+        self.bytes_recv += 5 + length
+        self.comm_seconds += time.perf_counter() - t0
+        orig_shapes = meta.get("orig_shapes") or {}
+        out: dict[str, np.ndarray] = {}
+        for k, arr in tensors.items():
+            sh = orig_shapes.get(k)
+            out[k] = arr.reshape(sh) if sh is not None else arr
+        return meta, out
+
     def send(self, tensor: np.ndarray, *, tag: int = 0, dtype: str = "f64le") -> None:
+        self.flush_sends()
         t0 = time.perf_counter()
         arr = np.asarray(tensor, dtype=np.float64)
         if arr.ndim == 1:
@@ -482,9 +600,10 @@ class P2PChannel:
             {"t": arr},
             dtypes={"t": dtype},
         )
-        self.sock.sendall(struct.pack("<I", len(frame)) + frame)
-        self.bytes_sent += 4 + len(frame)
-        self.comm_seconds += time.perf_counter() - t0
+        with self._send_lock:
+            self.sock.sendall(struct.pack("<I", len(frame)) + frame)
+            self.bytes_sent += 4 + len(frame)
+            self.comm_seconds += time.perf_counter() - t0
 
     def recv(self, *, expected_tag: int | None = None) -> np.ndarray:
         t0 = time.perf_counter()
@@ -500,6 +619,13 @@ class P2PChannel:
         return arr.reshape(orig_shape) if orig_shape else arr
 
     def close(self) -> None:
+        if self._send_queue is not None:
+            try:
+                self._send_queue.put(None)
+                if self._send_thread is not None:
+                    self._send_thread.join(timeout=5.0)
+            except Exception:
+                pass
         try:
             self.sock.close()
         except OSError:

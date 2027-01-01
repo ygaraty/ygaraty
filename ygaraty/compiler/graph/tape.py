@@ -828,7 +828,7 @@ class Tape:
             name,
         )
 
-    def backward(self, loss, input_gradients=True):
+    def backward(self, loss=None, input_gradients=True, *, seed_gradients=None):
         """Append derivative operations once. Shared paths become explicit
         adds.
 
@@ -838,15 +838,37 @@ class Tape:
         often a full matrix product per tile, would be computed and
         dropped. The default keeps the complete graph, which pinned plan
         hashes depend on.
+
+        ``seed_gradients`` optionally maps forward tensor IDs to upstream
+        gradient tensor IDs (for pipeline stages whose reverse pass begins
+        from boundary gradients received from downstream stages).
         """
         if self.loss is not None:
             raise ValueError("Call backward only once per tape")
-        if self.shapes[loss] != (1, 1):
-            raise ValueError("backward requires a scalar loss")
+        if loss is None and not seed_gradients:
+            raise ValueError("backward requires a scalar loss or seed_gradients")
         forward = list(self.nodes)
         nodes = {n.id: n for n in forward}
-        seed = self.input(None, [[1.0]])
-        gradients = {loss: seed}
+        gradients = {}
+        if seed_gradients:
+            for target_id, grad_id in seed_gradients.items():
+                if target_id not in self.shapes:
+                    raise ValueError(f"Unknown seed target tensor: {target_id!r}")
+                if grad_id not in self.shapes:
+                    raise ValueError(f"Unknown seed gradient tensor: {grad_id!r}")
+                if self.shapes[target_id] != self.shapes[grad_id]:
+                    raise ValueError(
+                        f"Seed gradient shape mismatch for {target_id!r}: "
+                        f"{self.shapes[grad_id]} != {self.shapes[target_id]}"
+                    )
+                gradients[target_id] = grad_id
+        if loss is not None:
+            if self.shapes[loss] != (1, 1):
+                raise ValueError("backward requires a scalar loss")
+            seed = self.input(None, [[1.0]])
+            gradients[loss] = (
+                self.add(gradients[loss], seed) if loss in gradients else seed
+            )
         # Gradients reaching a value through views, as (gradient, [row,
         # column]) pieces.
         # They are combined when the reverse pass reaches the value itself,
@@ -1323,7 +1345,7 @@ class Tape:
             )
         for value in list(pieces):
             combine(value)
-        self.loss = loss
+        self.loss = loss if loss is not None else "__seeded__"
         self.all_gradients = dict(gradients)
         self.gradients = {}
         owned = {
@@ -1333,11 +1355,12 @@ class Tape:
         for p in self.parameters:
             if p in owned:
                 continue
-            g = (
-                gradients[p]
-                if p in gradients
-                else self.input(None, np.zeros(self.shapes[p]))
-            )
+            if p in gradients:
+                g = gradients[p]
+            elif hasattr(self, "declare"):
+                g = self.declare(None, self.shapes[p], dict(kind="zeros"))
+            else:
+                g = self.input(None, np.zeros(self.shapes[p]))
             # The optimizer reads gradients as stored values, never as views.
             self.gradients[p] = (
                 self.scale(g, 1.0)
