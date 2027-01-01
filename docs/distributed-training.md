@@ -1,14 +1,20 @@
 # DiLoCo training: implementation and results
 
-Start an experimental DiLoCo session from the command line. Each contributor
-trains a full replica of a small residual ConvNet using Ygaraty's Tape,
-compiler and WebGPU engine. Choose Adam (default) or Muon with auxiliary Adam;
-the coordinator combines model deltas using outer Nesterov momentum. No PyTorch
-is needed for Ygaraty training; PyTorch is used only for independent comparisons.
+Start a DiLoCo session from the command line for **any declarative model recipe**
+(Llama/GQA Transformers, Encoder-Decoder seq2seq, ConvNets, MLPs, or multi-loss
+DAGs) — or use the built-in Fashion-MNIST/MNIST ConvNet preset. Each contributor
+trains a full replica using Ygaraty's `ShapeTape` compiler and GPU-resident
+engine across **browser WebGPU** and **native Metal / Vulkan / ROCm HIP / CPU**
+workers. Choose Adam/AdamW, Muon, or SGD; the coordinator combines model deltas
+using outer Nesterov momentum. No PyTorch is needed for Ygaraty training; PyTorch
+is used only for independent comparisons.
 
-This guide describes experimental training on `main`, including the GPU-resident
-executor and coordinator optimizations. Install from a current source checkout;
-historical benchmark results identify their own tested snapshots. See [measured results](#measured-results) and
+Ygaraty supports two `YGT1` transports for recipe-agnostic DiLoCo:
+- **HTTP / HTTPS DiLoCo (`ygaraty train serve` + `ygaraty train contribute` / browser WebGPU):** mixes browser WebGPU tabs and native GPUs in the same session, with chunked `YGT1` HTTP streams (`application/vnd.ygaraty.tensor-stream`, up to 512 MiB), transactional checkpoints, and lease-based worker replacement.
+- **Raw TCP `YGT1` DiLoCo (`ygaraty train --recipe <file> --distribution diloco`):** zero-HTTP native LAN/cluster path with compile-once resident GPU schedules and per-worker `--local-steps`.
+
+This guide covers both the HTTP/browser session workflow and historical benchmark
+results (which identify their own tested snapshots). See [measured results](#measured-results) and
 [implementation reference](https://github.com/ygaraty/ygaraty/blob/main/ygaraty/training/README.md) for scope and code locations.
 
 [Start a session](#start-a-browser-session) · [How rounds work](#how-a-diloco-round-works) ·
@@ -19,7 +25,19 @@ historical benchmark results identify their own tested snapshots. See [measured 
 ## Start a browser session
 
 From this source checkout, install `python -m pip install -e '.[server]'`.
-Then run:
+Then run with **any recipe** (`.json`, `.toml`, or `.py[:symbol]`):
+
+```sh
+# Train a Llama-style Transformer across browser WebGPU tabs and/or native GPUs
+ygaraty train serve --recipe recipes/llama_tiny.py --corpus ./data --num-workers 2 \
+  --rounds 10 --local-steps 8 --run-dir runs/llama-demo --share --open-browser
+
+# Join from any native GPU or CPU machine in the same session:
+ygaraty train contribute --url <SESSION_URL> --token <JOIN_TOKEN> --backend auto
+```
+
+Or use `--data my_dataset.npz` (named arrays matching recipe inputs), `--synthetic`
+for smoke tests, or the legacy built-in ConvNet image preset:
 
 ```sh
 ygaraty train serve --dataset fashion-mnist --num-workers 2 \
@@ -27,44 +45,49 @@ ygaraty train serve --dataset fashion-mnist --num-workers 2 \
   --run-dir runs/fashion-demo --share --open-browser
 ```
 
-The command downloads and verifies the public dataset, prints a contributor
-link, and waits for both contributors. Open the link in Chrome/Chromium and
-click **Start contributing**. Share it with another contributor, or open it
-in another tab yourself. Keep the tabs open. A shared link grants access to
-join this training session; share it with people you trust.
+The command prints a contributor link and waits for all workers. Open the link
+in Chrome/Chromium and click **Start contributing**, share it with another
+contributor, or join from native machines via `ygaraty train contribute`. Keep
+browser tabs open. A shared link grants access to join this training session;
+share it with people you trust.
 
 `--share` generates HTTPS through the same Cloudflare quick tunnel used by
 inference launch. It needs `cloudflared` installed; no HTTPS proxy configuration
 is required. Omit `--share` for a local `http://127.0.0.1:8766` session.
 WebGPU requires HTTPS or localhost. Plain HTTP on a remote LAN address will
-not provide WebGPU.
+not provide WebGPU (native `ygaraty train contribute` works over plain HTTP LAN).
 
-Use `--dataset mnist` for handwritten digits, and choose `--num-workers 1`,
-`2`, `3` or `4`. Worker count is mandatory and stays fixed throughout a run.
-Every worker holds a **complete replica**, including optimizer state; adding
-workers does not divide the model's memory footprint. This experiment uses
-HTTP for whole local rounds, not the inference worker's WebRTC transport.
+When `--recipe` is passed, `--num-workers` is unrestricted (the legacy
+`--dataset` ConvNet preset keeps its 1–4 worker bound). Worker count is
+mandatory and stays fixed throughout a run. Every worker holds a **complete
+replica**, including optimizer state; adding workers does not divide the
+model's memory footprint. This session uses single-frame or chunked `YGT1` HTTP
+streams (`application/vnd.ygaraty.tensor-stream`, up to 512 MiB) for whole local
+rounds, not the inference worker's WebRTC transport.
 
 ## What runs
 
-The default model has 3×3 convolutions with 8/16/16 channels, ReLU, two max
-pools, a residual connection around the final convolution, global average
-pooling and a ten-class head. It is a compact residual ConvNet research recipe,
-not a reproduction of ConvNeXt or a state-of-the-art benchmark.
+With `--recipe <file>`, `RecipeSessionAdapter` compiles the declarative
+`ShapeTape` model (Llama/Causal LM, Encoder-Decoder seq2seq, ConvNet, MLP, or
+multi-loss DAG), differentiates it, and emits cached step templates with
+`named_ids` / `named_targets` and optimizer states (`Adam`, `AdamW`, `Muon`, or
+stateless `SGD`). Without `--recipe`, the default preset builds a compact
+residual ConvNet (3×3 convolutions with 8/16/16 channels, ReLU, two max pools,
+residual connection, global average pooling, and a 10-class head).
 
-Tape differentiates the model and the compiler lowers forward, backward and
-optimizer updates into portable tasks. Supported rounds execute these tasks on
-WebGPU, retaining weights, activations, gradients and optimizer moments across
-local steps. A missing GPU fails explicitly. `--precision float64` selects the
-JavaScript CPU reference path for debugging and CI.
+Supported rounds execute fully GPU-resident on WebGPU (retaining weights,
+activations, gradients, and optimizer moments across all local steps in 1 GPU
+submission and 1 readback):
+- **Single-source `f32` WGSL resident path** (`training_wgsl_generated.mjs`): covers all **37 point/norm/RoPE/MHA/dropout/optimizer ops + 8 conv/pool ops + 16×16 tiled `matmul`**, enabling Llama, Causal LM, Encoder-Decoder, ConvNet, and MLP training directly inside browser WebGPU tabs.
+- **Compensated `vec2<f32>` path:** retained for high-precision ConvNet arithmetic parity tests.
+- **`--precision float64`:** selects the JavaScript CPU reference path (`sdk_cpu.mjs`, including full Transformer op parity) for debugging and CI.
 
 The dataset has disjoint, deterministic worker shards. Each local step draws
-a fresh batch; each shard reshuffles at epoch boundaries. There is no stochastic
-augmentation or dropout. Held-out test loss and accuracy are measured before
-training and after every committed round by default. Use `--eval-interval N`
-to evaluate every N rounds; the final round is always evaluated. Evaluation uses the first
-256 test examples; choose `--eval-examples 10000` for the complete test split.
-Small subsets and short runs are functional checks, not convergence evidence.
+a fresh batch; each shard reshuffles at epoch boundaries. Held-out evaluation
+loss is measured before training and after every committed round by default
+(plus accuracy on classification presets). Use `--eval-interval N` to evaluate
+every N rounds; the final round is always evaluated. Small subsets and short
+runs are functional checks, not convergence evidence.
 
 (how-a-diloco-round-works)=
 ## How a DiLoCo round works
@@ -370,20 +393,19 @@ This synchronous shared-Adam experiment is separate from DiLoCo rounds.
 On `training_second_season`, the DiLoCo transport, single-GPU runtime, and
 parallelism compiler have been upgraded for Transformer-scale training:
 
-- **Compile-once plan caching & binary `YGT1` transport:** `ConvNetRecipe`
-  caches compiled task templates per batch size and serves each template once
-  via `GET /api/workers/{worker}/plan/{plan_id}`. Contributors negotiate binary
+- **Compile-once plan caching & chunked binary `YGT1` transport:** Both
+  `RecipeSessionAdapter` (any declarative recipe) and `ConvNetRecipe` cache
+  compiled task templates and serve each template once via
+  `GET /api/workers/{worker}/plan/{plan_id}`. Contributors negotiate binary
   `YGT1` (`application/vnd.ygaraty.tensor`, supporting `f64le`, `f32le`, and
-  `f16le` plus `encode_chunked` / `decode_chunked` for >64 MiB models) on
-  `/assignment` and `/result`, cutting coordinator prep time by **85.4×** and
-  wire bytes by **3.2–5.3×** while staying backwards compatible with JSON
-  clients. Measure with
+  `f16le`) and automatically upgrade to **chunked `YGT1` HTTP streams**
+  (`application/vnd.ygaraty.tensor-stream`, up to 512 MiB) for >64 MiB models
+  across both Python and JS/TS clients, cutting coordinator prep time by
+  **85.4×** and wire bytes by **3.2–5.3×** while staying backwards compatible
+  with JSON clients. Measure with
   `PYTHONPATH=. python tools/benchmark_diloco_transport.py`.
-- **Native Metal & Vulkan single-command-buffer execution:**
-  `ygaraty/backends/native/metal_training.{metal,m,py}` and
-  `vulkan_training.{comp,c}` execute compiled GPU schedules with FP16-compute /
-  FP32-accum GEMMs, coalesced zero-score-VRAM causal MHA (`T <= 2048`), and
-  threadgroup-parallel `row_fast_f32` reductions. On a 3-GPU local LAN (Apple
+- **Single-source 4-backend kernel codegen (Metal, Vulkan, ROCm/HIP, WebGPU WGSL):**
+  `ygaraty/backends/native/training/kernel_codegen.py` generates all 37 point/norm/RoPE/MHA/dropout/optimizer ops and 8 conv/pool ops across Metal, Vulkan, ROCm/HIP, and browser WebGPU (`training_wgsl_generated.mjs`). Native GPUs add FP16-compute / FP32-accum GEMMs and threadgroup-parallel `row_fast_f32` reductions. On a 3-GPU local LAN (Apple
   M1 + Apple M5 + AMD Radeon 680M), live `f16le` 30M DiLoCo reaches
   **1.226 TFLOP/s** (`7.8%` sync overhead) and 3-stage Alpa-balanced 1F1B
   trains **318.8M** parameters in `< 2.1 GB` per GPU. See

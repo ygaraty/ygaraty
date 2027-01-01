@@ -135,27 +135,31 @@ Estimates from [ygaraty/serving/models.toml](ygaraty/serving/models.toml) (1 wor
 
 ## Distributed Training
 
-Training uses the same `Tape` / `ShapeTape` graph compiler, differentiable collectives (`all_reduce`, `reduce_scatter`, `all_gather`, `p2p_send/recv`), unified AdamW/Muon optimizer passes, and Alpa-style hierarchical planner (`training_planner.py`) across **Metal**, **Vulkan**, **AMD ROCm/HIP**, and **WebGPU**:
+Training uses the same `Tape` / `ShapeTape` graph compiler, differentiable collectives (`all_reduce`, `reduce_scatter`, `all_gather`, `p2p_send/recv`), unified AdamW/Muon/SGD optimizer passes, single-source kernel codegen (**Metal**, **Vulkan**, **AMD ROCm/HIP**, and **WebGPU WGSL**), and Alpa-style hierarchical planner (`training_planner.py`):
 
 ```sh
-# 1. Native Metal / Vulkan / ROCm HIP Transformer DiLoCo over chunked YGT1 TCP
-ygaraty train diloco --recipe recipes/causal_lm_tiny.json --workers 2 --rounds 4 --local-steps 8
+# 1. Recipe-agnostic DiLoCo over raw chunked YGT1 TCP (zero HTTP; works with any recipe & --corpus / --data / --synthetic)
+ygaraty train --recipe recipes/llama_tiny.py --distribution diloco --workers 2 --rounds 4 --local-steps 8 --wire-dtype f16le
+# On remote worker(s):
+ygaraty train --recipe recipes/llama_tiny.py --distribution diloco --worker --host <COORDINATOR_IP> --port 19800 --local-steps 8
 
-# 2. Multi-stage 1F1B Pipeline Transformer across heterogeneous GPUs
-ygaraty train pipeline --recipe recipes/causal_lm_100m.json --num-stages 2 --stage 0
+# 2. Recipe-agnostic HTTP DiLoCo mixing browser WebGPU tabs & native GPUs (chunked YGT1 HTTP up to 512 MiB)
+ygaraty train serve --recipe recipes/llama_tiny.py --corpus ./data --num-workers 2 \
+  --local-steps 8 --rounds 10 --run-dir runs/llama-http --open-browser
+# Join from native Metal / Vulkan / HIP / CPU machines alongside browser WebGPU tabs:
+ygaraty train contribute --url http://127.0.0.1:8766 --token <JOIN_TOKEN> --backend auto
 
-# 3. Emit an Alpa-style (TP, 1F1B, DiLoCo) cluster execution plan for any recipe
+# 3. Multi-stage 1F1B Pipeline Transformer across heterogeneous GPUs
+ygaraty train --recipe recipes/causal_lm_100m.json --distribution pipeline --num-stages 2 --stage 0
+
+# 4. Emit an Alpa-style (TP, 1F1B, DiLoCo) cluster execution plan for any recipe
 ygaraty train plan --recipe recipes/causal_lm_100m.json
 
-# 4. Transactional browser WebGPU + native contributor DiLoCo with Muon
-ygaraty train serve --recipe recipes/convnet_fashion_mnist.json --num-workers 2 \
-  --local-steps 8 --rounds 10 --run-dir runs/fashion-muon --open-browser
-
 # 5. Bring your own Python Tape recipe file (`.py` or `.py:symbol`)
-ygaraty train --recipe recipes/custom_mlp_tape.py --workers 2 --rounds 2
+ygaraty train --recipe recipes/custom_mlp_tape.py --distribution diloco --workers 2 --rounds 2 --synthetic
 ```
 
-See [docs/distributed-training.md](docs/distributed-training.md) and [docs/native-training.md](docs/native-training.md) for full recipes, optimizers, and benchmarks.
+See [docs/training.md](docs/training.md), [docs/distributed-training.md](docs/distributed-training.md), and [docs/native-training.md](docs/native-training.md) for full recipes, optimizers, and benchmarks.
 
 ---
 
