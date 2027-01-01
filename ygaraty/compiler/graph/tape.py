@@ -167,7 +167,9 @@ class Tape:
             name,
         )
 
-    def embedding(self, table, ids, name=None, padding_idx=None):
+    def embedding(
+        self, table, ids, name=None, padding_idx=None, input_name=None
+    ):
         ids = np.asarray(ids)
         if (
             ids.ndim != 1
@@ -179,11 +181,14 @@ class Tape:
             raise ValueError(
                 "Embedding IDs must be a nonempty vector of valid integer rows"
             )
+        attrs = {"ids": ids.tolist(), "padding_idx": padding_idx}
+        if input_name is not None:
+            attrs["input_name"] = str(input_name)
         return self._op(
             "embedding",
             [table],
             (len(ids), self.shapes[table][1]),
-            {"ids": ids.tolist(), "padding_idx": padding_idx},
+            attrs,
             name,
         )
 
@@ -793,6 +798,7 @@ class Tape:
         name=None,
         ignore_index=None,
         label_smoothing=0.0,
+        target_name=None,
     ):
         rows, cols = self.shapes[scores]
         labels = np.asarray(targets)
@@ -807,15 +813,18 @@ class Tape:
             )
         if not 0 <= label_smoothing <= 1 or not np.any(labels != ignore_index):
             raise ValueError("Invalid smoothing or no unmasked targets")
+        attrs = {
+            "targets": labels.tolist(),
+            "ignore_index": ignore_index,
+            "label_smoothing": label_smoothing,
+        }
+        if target_name is not None:
+            attrs["target_name"] = str(target_name)
         return self._op(
             "cross_entropy",
             [scores],
             (1, 1),
-            {
-                "targets": labels.tolist(),
-                "ignore_index": ignore_index,
-                "label_smoothing": label_smoothing,
-            },
+            attrs,
             name,
         )
 

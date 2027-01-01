@@ -45,7 +45,6 @@ do not create more capacity. A worker exiting stops the rest of its group.
 | `native` (Apple Silicon) | Standalone C on direct Metal | Local native build tools and automatic stage-image cache | Coordinator relay |
 | `native` (Linux) | Standalone C with direct Vulkan | Hardware Vulkan GPU, Vulkan headers and loader, C/C++ build tools and native libraries | Coordinator relay |
 | `deno-native` | Ygaraty Metal, Linux Rusticl OpenCL, NumPy CPU or CuPy CUDA | Deno 2 with a WebGPU adapter for admission, Python/NumPy, Apple toolchain on Mac | Coordinator relay or opt-in WebRTC |
-| `kyse` (reference) | Kyse Metal | Apple Silicon, local Kyse checkpoint and helper, Deno 2 | Coordinator relay |
 | `headless` | Chromium WebGPU | Chromium; `CHROMIUM` can select its executable | WebRTC, TURN and relay fallback |
 | `deno` or `wgpu` | Deno's built-in wgpu | Deno 2 with WebGPU | Coordinator relay |
 | `node` | Dawn | Node and `webgpu@0.6.2` | Coordinator relay |
@@ -118,18 +117,18 @@ On the coordinator, choose the model and the number of contributors. For a one-G
 
 ```sh
 ygaraty launch --model qwen3.5-9b --num-workers 1 --lan
-ygaraty launch --model s5-nano --num-workers 1 --lan
+ygaraty launch --model qwen3.5-0.8b --num-workers 1 --lan
 ```
 
 ### Standalone C contributor on Linux
 
-The default Linux contributor runs pruned Qwen3.5-9B and S5-nano directly through the Vulkan loader. Install a hardware Vulkan driver, Vulkan development headers and loader, C and C++ compilers, pkg-config and development headers for libcurl, json-c and OpenSSL. The initial implementation uses host-visible coherent Vulkan memory for resident model buffers. Hardware acceptance covers the integrated Radeon 680M.
+The default Linux contributor runs `StageImageV2` models directly through the Vulkan loader. Install a hardware Vulkan driver, Vulkan development headers and loader, C and C++ compilers, pkg-config and development headers for libcurl, json-c and OpenSSL. The initial implementation uses host-visible coherent Vulkan memory for resident model buffers. Hardware acceptance covers the integrated Radeon 680M.
 
 ```sh
 ygaraty contribute --runtime native 'CONTRIBUTOR_LINK'
 ```
 
-On a cold join, Ygaraty’s low-level compiler builds the stage image directly from the assigned manifest for S5-nano and pruned Qwen3.5-9B, including split assignments. The compiler allocates the stage’s buffers, selects portable SPIR-V modules from the package, and emits its dispatch programs and admission tests. The standalone C agent executes the image on Vulkan. Contributors need no Rust, Cargo, QuickJS, Node, or shader compiler for this path.
+On a cold join, Ygaraty’s compiler lowers the assigned `ShapeTape` stage directly into a portable `StageImageV2` image. The compiler allocates the stage’s arena buffers, selects portable SPIR-V modules from the kernel registry, and emits its dispatch programs and admission tests. The standalone C agent executes the image on Vulkan. Contributors need no Rust, Cargo, QuickJS, Node, or shader compiler for this path.
 
 For a split assignment the first worker embeds token IDs, each intermediate boundary carries FP32 activations, and the final worker executes the vocabulary head. A reconnect verifies the cached C agent and image and reloads the weights through GPU admission. The cache root is `${XDG_CACHE_HOME:-~/.cache}/ygaraty/native`.
 
@@ -147,7 +146,7 @@ Join on an Apple Silicon Mac with the normal contributor link:
 ygaraty contribute --runtime native 'CONTRIBUTOR_LINK'
 ```
 
-Install Ygaraty, the Xcode command-line tools, pkg-config, json-c, libcurl and libcrypto. The launcher resolves an available stage, verifies its recipe, and builds the C executable and stage image locally on the first join. The universal Python wheel includes the Metal Shading Language kernels for pruned 9B and S5-nano. On a cold join, the compiler uses the assigned manifest to build buffer bindings and dispatch programs. The C agent passes the selected MSL sources to Apple’s Metal compiler when it creates GPU pipelines. This path requires no Rust, Cargo, JavaScriptCore, QuickJS or Node. Dense 0.8B uses its own stage builder. On reconnect the launcher verifies the cached executable and image. The agent fetches and checks model weights on each join.
+Install Ygaraty, the Xcode command-line tools, pkg-config, json-c, libcurl and libcrypto. The launcher resolves an available stage, verifies its recipe, and builds the C executable and stage image locally on the first join. The universal Python wheel includes the Metal Shading Language kernels in `compiler/stage_ir/metal_kernels/`. On a cold join, the compiler builds buffer bindings and dispatch programs from the assigned `ShapeTape` stage. The C agent passes the selected MSL sources to Apple’s Metal compiler when it creates GPU pipelines. This path requires no Rust, Cargo, JavaScriptCore, QuickJS or Node. On reconnect the launcher verifies the cached executable and image. The agent fetches and checks model weights on each join.
 
 [Tested hardware, models and timings](../TESTED.md#native-contributors-2026-11-30)
 
@@ -185,7 +184,7 @@ sh ygaraty/backends/native/agent/build_packed_metal.sh "$PWD/ygaraty-agent"
 ./ygaraty-agent --image metal-9b.json 'CONTRIBUTOR_LINK'
 ```
 
-**S5-nano on direct Metal.** Use the packed Metal build above. Prepare the full model image, or select the stage assigned to this worker in a partitioned bundle. The head flag applies to a stage that owns the vocabulary projection.
+**Direct Metal stage image.** Use the packed Metal build above. Prepare the full model image, or select the stage assigned to this worker in a partitioned manifest. The head flag applies to a stage that owns the vocabulary projection.
 
 ```sh
 python -m ygaraty.backends.native.prepare_agent bundle.json s5-metal.json --target metal --metal-s5-decode-head --metal-s5-decode-down
@@ -231,7 +230,7 @@ sh ygaraty/backends/native/agent/build.sh /path/to/wgpu-native "$PWD/ygaraty-age
 ./ygaraty-agent --image model.json 'CONTRIBUTOR_LINK'
 ```
 
-The executable runs independently of Python, Deno, Node, Kyse and a browser. If Ygaraty is installed, its CLI can also launch the executable. It prompts for the session link when run in a terminal. Both forms honor `YGARATY_LAN_CERT` for a private LAN certificate.
+The executable runs independently of Python, Deno, Node, and a browser. If Ygaraty is installed, its CLI can also launch the executable. It prompts for the session link when run in a terminal. Both forms honor `YGARATY_LAN_CERT` for a private LAN certificate.
 
 ```sh
 export PATH="$PWD:$PATH" YGARATY_AGENT_IMAGE="$PWD/model.json"
@@ -277,7 +276,7 @@ The probe dispatches a kernel on the C device and reads back 42. The join comman
 
 On Apple Silicon, a native worker with eligible pruned Qwen3.5-9B weights prints `fused Q4_0 gate/up`. For one-token decode the kernel compiler combines both packed projections and SwiGLU on the worker's Metal device through wgpu. The same worker uses a compiled Q4_0 down projection for eligible one-token residual updates. To compare down kernels with gate/up fusion enabled, set `YGARATY_Q4_GATE_UP=on` and launch once with `YGARATY_Q4_DOWN=off` and once with `YGARATY_Q4_DOWN=on`. For the DeltaNet comparison, keep both MLP switches on and set `YGARATY_Q4_DELTA=off` to disable the shared-input kernel. The default enables eligible QKV, gate, alpha and beta projections together on Apple Silicon. The DeltaNet output projection has a separate `YGARATY_Q4_DELTA_OUT` switch. Set it to `off` to compare the generic output projection while keeping the MLP and shared-input kernels active. Set all four switches to `off` to reproduce the original generic baseline.
 
-The terminal reports the selected execution path and layer range. For private LAN HTTPS, set `YGARATY_LAN_CERT` to the session’s CA PEM file. A private checkpoint stays on the coordinator; workers receive their assigned tensors. Both native execution paths run independently of Kyse.
+The terminal reports the selected execution path and layer range. For private LAN HTTPS, set `YGARATY_LAN_CERT` to the session’s CA PEM file. A private checkpoint stays on the coordinator; workers receive their assigned tensors.
 
 (qwen35-08b-native-inference-beta)=
 ### Qwen3.5-0.8B native inference beta
@@ -342,45 +341,3 @@ and prints the platform, device and layer interval after initialization.
 Selecting `radeon` makes an unavailable GPU or shader build failure a worker
 error. BF16 matrix weights, FP16 KV cache and FP32 recurrent state remain
 in device buffers throughout a request.
-
-## Legacy Kyse reference contributor
-
-For this optional comparison, the host and each contributor need the same Kyse QW35 checkpoint directory
-containing model.bin and tokenizer.bin. Prepare a fresh workspace so the
-bundle includes the original files' SHA-256 hashes. Generic public GGUF
-bundles lack these hashes. The host can invite one or two contributors.
-Use a single chat slot, f16 KV cache and context up to 4096. For example:
-
-```sh
-ygaraty launch --model qwen3.5-0.8b --checkpoint "$CHECKPOINT" \
-  --workspace ./runs/qwen-native-beta --num-workers 2 --slots 1 \
-  --route relay --context 256 --generate 32 --memory-gb 4
-```
-
-On each Apple Silicon Mac install Deno 2 and the Apple command line tools.
-Build the helper using a local checkout of [Kyse](https://github.com/ygaraty/kyse)
-at revision 8388be375f7d04321262cb1c62db1aba1a0412c1. The build script applies
-the layer-range extension to a temporary copy. In the Ygaraty environment:
-
-```sh
-native_dir=$(python -c 'from pathlib import Path; import ygaraty.backends.native as n; print(Path(n.__file__).parent)')
-sh "$native_dir/build.sh" "$KYSE_DIR" "$PWD/ygaraty-kyse-stage"
-export YGARATY_NATIVE_WORKER="$PWD/ygaraty-kyse-stage"
-export YGARATY_NATIVE_CHECKPOINT="$CHECKPOINT"
-ygaraty contribute --runtime kyse --check
-ygaraty contribute --runtime kyse 'CONTRIBUTOR_LINK'
-```
-
-The check runs a real Kyse Metal forward pass. On join, Deno runs the normal
-admission self-test; the checkpoint-bound helper runs inference. Each
-process maps the full checkpoint and allocates its own Kyse state, even when
-only half the layers are assigned. Ctrl-C stops the group. To test both
-contributors on the same Mac, add `--num-workers 2` to the join command.
-The beta was exercised on one M1 with the original BF16 export, two relay
-stages and two sequential API chat completions. Multi-host operation and
-mixed native/browser stages have not yet been verified for this CLI.
-
-Rebuild the native helper to enable batched prompt submission. On a multi-token
-stage call, the helper queues up to 64 positions before waiting for the
-result. Intermediate stages return one hidden row per position. The client
-also accepts older helpers and uses their single-token protocol.

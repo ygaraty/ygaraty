@@ -100,13 +100,14 @@ def execute(op, inputs, attrs, *, collective=None):
     elif op == "mul":
         result = a * inputs[1]
     elif op == "embedding":
-        result = a[attrs["ids"]]
+        ids = attrs.get("ids", attrs.get("src_ids"))
+        result = a[ids]
     elif op == "embedding_backward":
         a = (
             np.concatenate(inputs, axis=0) if len(inputs) > 1 else a
         )  # row parts, in order
         result = np.zeros(attrs["shape"])
-        ids = np.asarray(attrs["ids"])
+        ids = np.asarray(attrs.get("ids", attrs.get("src_ids")))
         valid = ids != attrs.get("padding_idx")
         rows = (
             a[valid] * attrs["factor"]
@@ -169,9 +170,10 @@ def execute(op, inputs, attrs, *, collective=None):
     elif op == "adam_update":
         m = inputs[1] / (1 - attrs["beta1"] ** attrs["step"])
         v = inputs[2] / (1 - attrs["beta2"] ** attrs["step"])
-        result = a - attrs["learning_rate"] * m / (
-            np.sqrt(v) + attrs["epsilon"]
-        )
+        wd = float(attrs.get("weight_decay", 0.0))
+        lr = attrs["learning_rate"]
+        decayed = a * (1.0 - lr * wd) if wd else a
+        result = decayed - lr * m / (np.sqrt(v) + attrs["epsilon"])
     elif op == "sigmoid":
         result = np.exp(-np.logaddexp(0, -a))
     elif op == "tanh":
@@ -268,6 +270,110 @@ def execute(op, inputs, attrs, *, collective=None):
             y0 = x0 * c + x1 * s
             y1 = -x0 * s + x1 * c
         result = np.concatenate([y0, y1], axis=2).reshape(rows, cols)
+    elif op == "dropout":
+        prob = float(attrs.get("prob", 0.0))
+        if prob <= 0.0:
+            result = a.copy()
+        else:
+            gid = np.arange(a.size, dtype=np.uint32)
+            seed = np.uint32(int(attrs.get("seed", 0)) & 0xFFFFFFFF)
+            tag = np.uint32(int(attrs.get("tag", 0)) & 0xFFFFFFFF)
+            h = (
+                gid
+                ^ np.uint32(np.uint64(seed) * np.uint64(2654435761))
+                ^ np.uint32(np.uint64(tag) * np.uint64(2246822519))
+            )
+            h ^= h >> np.uint32(16)
+            h = np.uint32((h.astype(np.uint64) * np.uint64(0x7FEB352D)) & 0xFFFFFFFF)
+            h ^= h >> np.uint32(15)
+            h = np.uint32((h.astype(np.uint64) * np.uint64(0x846CA68B)) & 0xFFFFFFFF)
+            h ^= h >> np.uint32(16)
+            u = (h & np.uint32(0x00FFFFFF)).astype(np.float64) / 16777216.0
+            mask = (u >= prob).reshape(a.shape)
+            result = np.where(mask, a / (1.0 - prob), 0.0)
+    elif op in ("mha_causal_fwd", "mha_causal_bwd"):
+        seq_len = int(attrs["seq_len"])
+        head_dim = int(attrs["head_dim"])
+        scale = float(attrs.get("scale", 1.0 / np.sqrt(head_dim)))
+        bt, d3 = a.shape
+        d = d3 // 3
+        heads = d // head_dim
+        batch = bt // seq_len
+        qkv = a.reshape(batch, seq_len, 3, heads, head_dim)
+        q = qkv[:, :, 0].transpose(0, 2, 1, 3)  # (B, H, T, Dh)
+        k = qkv[:, :, 1].transpose(0, 2, 1, 3)
+        v = qkv[:, :, 2].transpose(0, 2, 1, 3)
+        scores = np.matmul(q, k.transpose(0, 1, 3, 2)) * scale
+        causal = np.triu(np.ones((seq_len, seq_len), dtype=bool), k=1)
+        scores = np.where(causal[None, None, :, :], -1e30, scores)
+        scores -= scores.max(axis=-1, keepdims=True)
+        ex = np.exp(scores)
+        probs = ex / ex.sum(axis=-1, keepdims=True)
+        if op == "mha_causal_fwd":
+            ctx = np.matmul(probs, v).transpose(0, 2, 1, 3).reshape(bt, d)
+            result = ctx
+        else:
+            d_ctx = inputs[1].reshape(batch, seq_len, heads, head_dim).transpose(0, 2, 1, 3)
+            dv = np.matmul(probs.transpose(0, 1, 3, 2), d_ctx)
+            dp = np.matmul(d_ctx, v.transpose(0, 1, 3, 2))
+            ds = probs * (dp - (probs * dp).sum(axis=-1, keepdims=True)) * scale
+            ds = np.where(causal[None, None, :, :], 0.0, ds)
+            dq = np.matmul(ds, k)
+            dk = np.matmul(ds.transpose(0, 1, 3, 2), q)
+            dqkv = np.stack(
+                [
+                    dq.transpose(0, 2, 1, 3),
+                    dk.transpose(0, 2, 1, 3),
+                    dv.transpose(0, 2, 1, 3),
+                ],
+                axis=2,
+            ).reshape(bt, d3)
+            result = dqkv
+    elif op in ("mha_cross_fwd", "mha_cross_bwd_q", "mha_cross_bwd_kv"):
+        seq_len = int(attrs["seq_len"])
+        kv_seq_len = int(attrs.get("kv_seq_len", attrs.get("src_seq_len", seq_len)))
+        head_dim = int(attrs["head_dim"])
+        scale = float(attrs.get("scale", 1.0 / np.sqrt(head_dim)))
+        bt, d = a.shape
+        kv_in = inputs[1]
+        bs = kv_in.shape[0]
+        heads = d // head_dim
+        batch = bt // seq_len
+        q = a.reshape(batch, seq_len, heads, head_dim).transpose(0, 2, 1, 3)
+        kv = kv_in.reshape(batch, kv_seq_len, 2, heads, head_dim)
+        k = kv[:, :, 0].transpose(0, 2, 1, 3)
+        v = kv[:, :, 1].transpose(0, 2, 1, 3)
+        scores = np.matmul(q, k.transpose(0, 1, 3, 2)) * scale
+        src_ids = attrs.get("src_ids")
+        pad_mask = None
+        if src_ids is not None:
+            pad_mask = (np.asarray(src_ids, dtype=np.int64).reshape(batch, kv_seq_len) == 0)
+            all_pad = pad_mask.all(axis=1, keepdims=True)
+            pad_mask = np.where(all_pad, False, pad_mask)
+            scores = np.where(pad_mask[:, None, None, :], -1e30, scores)
+        scores -= scores.max(axis=-1, keepdims=True)
+        ex = np.exp(scores)
+        if pad_mask is not None:
+            ex = np.where(pad_mask[:, None, None, :], 0.0, ex)
+        probs = ex / np.maximum(ex.sum(axis=-1, keepdims=True), 1e-30)
+        if op == "mha_cross_fwd":
+            result = np.matmul(probs, v).transpose(0, 2, 1, 3).reshape(bt, d)
+        else:
+            d_ctx = inputs[2].reshape(batch, seq_len, heads, head_dim).transpose(0, 2, 1, 3)
+            dp = np.matmul(d_ctx, v.transpose(0, 1, 3, 2))
+            ds = probs * (dp - (probs * dp).sum(axis=-1, keepdims=True)) * scale
+            if pad_mask is not None:
+                ds = np.where(pad_mask[:, None, None, :], 0.0, ds)
+            if op == "mha_cross_bwd_q":
+                dq = np.matmul(ds, k).transpose(0, 2, 1, 3).reshape(bt, d)
+                result = dq
+            else:
+                dk = np.matmul(ds.transpose(0, 1, 3, 2), q)
+                dv = np.matmul(probs.transpose(0, 1, 3, 2), d_ctx)
+                result = np.stack(
+                    [dk.transpose(0, 2, 1, 3), dv.transpose(0, 2, 1, 3)],
+                    axis=2,
+                ).reshape(bs, 2 * d)
     elif op == "transpose":
         result = a.T
     elif op == "reduce_rows":

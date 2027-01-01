@@ -1,41 +1,42 @@
 version: 1
 project:
   id: ygaraty-public-docs
-  title: Ygaraty — User Guide
-  description: Run models across contributed GPUs with Ygaraty.
+  title: Ygaraty — Distributed Computing Framework
+  description: General distributed computing framework for heterogeneous GPUs (Metal, Vulkan, ROCm/HIP, WebGPU).
   github: https://github.com/ygaraty/ygaraty
   toc:
     - file: index.md
-    - title: First run
+    - title: Getting Started
       children:
         - file: quickstart.md
-        - file: public-bundles.md
-    - title: Daily use
+    - title: Framework
       children:
-        - file: daily-use.md
-        - file: qwen4.md
-        - file: troubleshooting.md
-    - title: Clients
-      children:
-        - file: api.md
+        - file: architecture.md
         - file: python-api.md
-    - title: Multiple computers
+        - file: recipes.md
+    - title: Inference
+      children:
+        - file: inference.md
+        - file: daily-use.md
+        - file: api.md
+    - title: Training
+      children:
+        - file: training.md
+        - file: distributed-training.md
+        - file: native-training.md
+    - title: CLI
+      children:
+        - file: commands.md
+    - title: Networking & Clusters
       children:
         - file: contributing-gpu.md
         - file: ssh.md
         - file: turn.md
-    - title: Reference
-      children:
-        - file: commands.md
-        - file: advanced.md
-        - file: model-bundles.md
-    - title: Internals and training
-      children:
-        - file: architecture.md
         - file: relay-wire-protocol.md
-        - file: kyse.md
-        - file: distributed-training.md
-        - file: native-training.md
+    - title: Extending Ygaraty
+      children:
+        - file: extending.md
+        - file: troubleshooting.md
 site:
   template: book-theme
   title: Ygaraty

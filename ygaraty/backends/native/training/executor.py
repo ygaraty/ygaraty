@@ -468,7 +468,11 @@ class NativeTrainingExecutor:
             eps = float(attrs.get("epsilon", 0.0))
             step_num = int(attrs.get("step", 1))
             t_arr = attrs.get("targets")
-            ignore = attrs.get("kv_seq_len") if op_code in (28, 29, 30) else attrs.get("ignore_index")
+            ignore = (
+                attrs.get("kv_seq_len", attrs.get("src_seq_len"))
+                if op_code in (28, 29, 30)
+                else attrs.get("ignore_index")
+            )
             ignore_u32 = 0xFFFFFFFF if ignore is None else int(ignore)
             count = int(
                 attrs.get(
@@ -701,9 +705,12 @@ class NativeTrainingExecutor:
         id_slices: list[tuple[int, int]] = []
         src_id_slices: list[tuple[int, int]] = []
         target_slices: list[tuple[int, int]] = []
+        named_id_slices: dict[str, list[tuple[int, int]]] = {}
+        named_target_slices: dict[str, list[tuple[int, int]]] = {}
         adam_op_indices: list[tuple[int, float, float]] = []
         sgd_op_indices: list[tuple[int, float]] = []
         ce_op_indices: list[tuple[int, int]] = []
+        named_ce_op_indices: dict[str, list[tuple[int, int]]] = {}
         dropout_op_indices: list[tuple[int, float]] = []
         causal_mha_op_indices: list[int] = []
         enc_mha_op_indices: list[int] = []
@@ -711,6 +718,13 @@ class NativeTrainingExecutor:
         loss_op_count = 0
         matmul_kind = 2 if self.mixed_precision else 1
         matmul_count = 0
+
+        def compact(v: _View) -> _View:
+            if v.offset == v.slot.offset and v.stride == v.shape[1]:
+                return arena.retain(v)
+            out = arena.take(v.shape)
+            emit_point(0, [v], out)
+            return out
 
         def emit_point(op_code, args, dest: _View, attrs=None, targets_offset=0):
             attrs = attrs or {}
@@ -738,7 +752,11 @@ class NativeTrainingExecutor:
             eps = float(attrs.get("epsilon", 0.0))
             step_num = int(attrs.get("step", 1))
             t_arr = attrs.get("targets")
-            ignore = attrs.get("kv_seq_len") if op_code in (28, 29, 30) else attrs.get("ignore_index")
+            ignore = (
+                attrs.get("kv_seq_len", attrs.get("src_seq_len"))
+                if op_code in (28, 29, 30)
+                else attrs.get("ignore_index")
+            )
             ignore_u32 = 0xFFFFFFFF if ignore is None else int(ignore)
             count = int(
                 attrs.get(
@@ -781,6 +799,11 @@ class NativeTrainingExecutor:
                 sgd_op_indices.append((len(ops), float(attrs.get("lr_scale", 1.0))))
             elif op_code in (14, 15):
                 ce_op_indices.append((len(ops), ignore_u32))
+                tname = attrs.get("target_name")
+                if tname:
+                    named_ce_op_indices.setdefault(str(tname), []).append(
+                        (len(ops), ignore_u32)
+                    )
             elif op_code == 27:
                 dropout_op_indices.append((len(ops), p0))
             elif op_code in (25, 26):
@@ -815,6 +838,10 @@ class NativeTrainingExecutor:
             shape = (int(t.shape[0]), int(t.shape[1]))
             if t.op in ("assemble", "add_many") and len(args) == 1 and args[0].shape == shape:
                 out = arena.retain(args[0])
+            elif t.op == "assemble":
+                out = arena.take(shape)
+                for arg, blk in zip(args, t.attrs["blocks"]):
+                    emit_point(0, [arg], out.portion(blk))
             elif t.op == "add_many":
                 out = arena.retain(args[0])
                 for arg in args[1:]:
@@ -839,6 +866,37 @@ class NativeTrainingExecutor:
                 op.u.point = dims
                 ops.append(op)
                 matmul_count += 1
+            elif t.op in CONV_OPS:
+                out = arena.take(shape)
+                packed = [compact(v) for v in args]
+                a = t.attrs
+                n, ci, h, w = (
+                    int(a["batch"]),
+                    int(a["in_channels"]),
+                    int(a["height"]),
+                    int(a["width"]),
+                )
+                co = int(a.get("out_channels", ci))
+                k = int(a.get("kernel", 3))
+                cdims = YGConvDims(
+                    n=n,
+                    ci=ci,
+                    h=h,
+                    w=w,
+                    co=co,
+                    k=k,
+                    op=CONV_OPS[t.op],
+                    total=shape[0] * shape[1],
+                    a_offset=packed[0].offset,
+                    b_offset=packed[1].offset if len(packed) > 1 else zero.offset,
+                    bias_offset=packed[2].offset if len(packed) > 2 else zero.offset,
+                    out_offset=out.offset,
+                )
+                op = YGTrainOp(kind=3)
+                op.u.conv = cdims
+                ops.append(op)
+                for v in packed:
+                    arena.release(v)
             elif t.op in POINT_OPS:
                 out = arena.take(shape)
                 t_offset = 0xFFFFFFFF if POINT_OPS[t.op] in (28, 29, 30) else 0
@@ -846,17 +904,29 @@ class NativeTrainingExecutor:
                     t_offset = len(targets_list)
                     vals = [int(x) for x in t.attrs["targets"]]
                     targets_list.extend(vals)
-                    target_slices.append((t_offset, t_offset + len(vals)))
+                    sl = (t_offset, t_offset + len(vals))
+                    target_slices.append(sl)
+                    tname = t.attrs.get("target_name")
+                    if tname:
+                        named_target_slices.setdefault(str(tname), []).append(sl)
                 elif "ids" in t.attrs:
                     t_offset = len(targets_list)
                     vals = [int(x) for x in t.attrs["ids"]]
                     targets_list.extend(vals)
-                    id_slices.append((t_offset, t_offset + len(vals)))
+                    sl = (t_offset, t_offset + len(vals))
+                    id_slices.append(sl)
+                    iname = t.attrs.get("input_name")
+                    if iname:
+                        named_id_slices.setdefault(str(iname), []).append(sl)
                 elif "src_ids" in t.attrs:
                     t_offset = len(targets_list)
                     vals = [int(x) for x in t.attrs["src_ids"]]
                     targets_list.extend(vals)
-                    src_id_slices.append((t_offset, t_offset + len(vals)))
+                    sl = (t_offset, t_offset + len(vals))
+                    src_id_slices.append(sl)
+                    iname = t.attrs.get("input_name")
+                    if iname:
+                        named_id_slices.setdefault(str(iname), []).append(sl)
                 emit_point(POINT_OPS[t.op], args, out, t.attrs, t_offset)
             else:
                 raise NotImplementedError(f"Unsupported op in compiled schedule: {t.op}")
@@ -919,6 +989,8 @@ class NativeTrainingExecutor:
             id_slices=id_slices,
             src_id_slices=src_id_slices,
             target_slices=target_slices,
+            named_id_slices=named_id_slices,
+            named_target_slices=named_target_slices,
             loss_offset=loss_view.offset,
             weight_views=weight_in_views,
             moment_views=moment_in_views,
@@ -927,6 +999,7 @@ class NativeTrainingExecutor:
             adam_op_indices=adam_op_indices,
             sgd_op_indices=sgd_op_indices,
             ce_op_indices=ce_op_indices,
+            named_ce_op_indices=named_ce_op_indices,
             dropout_op_indices=dropout_op_indices,
             causal_mha_op_indices=causal_mha_op_indices,
             enc_mha_op_indices=enc_mha_op_indices,
@@ -1068,6 +1141,62 @@ class NativeTrainingExecutor:
             out[name] = arena_np[v.offset : v.offset + size].reshape(v.shape).copy()
         return out
 
+    def set_compiled_batch(
+        self, compiled: dict, batch: dict[str, np.ndarray]
+    ) -> None:
+        """Bind any named float inputs, integer embedding IDs, and targets in-place."""
+        tnp = compiled["targets_np"]
+        c_ops = compiled["c_ops"]
+        const_views = compiled["const_views"]
+        named_ids = compiled.get("named_id_slices", {})
+        named_tgts = compiled.get("named_target_slices", {})
+        named_ce = compiled.get("named_ce_op_indices", {})
+
+        for key, arr in batch.items():
+            if key in const_views:
+                self.set_compiled_constant(compiled, key, arr)
+            if key in named_ids:
+                u32 = np.asarray(arr, dtype=np.uint32).ravel()
+                for lo, hi in named_ids[key]:
+                    tnp[lo:hi] = u32
+            elif key in ("tokens", "ids", "input_ids", "tgt_tokens") and not named_ids:
+                u32 = np.asarray(arr, dtype=np.uint32).ravel()
+                for lo, hi in compiled["id_slices"]:
+                    tnp[lo:hi] = u32
+            elif key in ("src_tokens", "src_ids", "source") and not named_ids:
+                u32 = np.asarray(arr, dtype=np.uint32).ravel()
+                for lo, hi in compiled["src_id_slices"]:
+                    tnp[lo:hi] = u32
+
+            if key in named_tgts:
+                u32 = np.asarray(arr, dtype=np.uint32).ravel()
+                for lo, hi in named_tgts[key]:
+                    tnp[lo:hi] = u32
+                for idx, ignore_u32 in named_ce.get(key, ()):
+                    valid = int(np.sum(u32 != np.uint32(ignore_u32)))
+                    c_ops[idx].u.point.count = max(1, valid)
+            elif key in ("targets", "labels", "target_ids") and not named_tgts and compiled["target_slices"]:
+                u32 = np.asarray(arr, dtype=np.uint32).ravel()
+                for lo, hi in compiled["target_slices"]:
+                    tnp[lo:hi] = u32
+                for idx, ignore_u32 in compiled["ce_op_indices"]:
+                    valid = int(np.sum(u32 != np.uint32(ignore_u32)))
+                    c_ops[idx].u.point.count = max(1, valid)
+
+    def eval_compiled_batch(
+        self, compiled: dict, batch: dict[str, np.ndarray]
+    ) -> float:
+        """Run forward-only prefix for any named batch dict (zero weight mutation)."""
+        self.set_compiled_batch(compiled, batch)
+        self.set_compiled_dropout(compiled, seed=0, training=False)
+        rc = self._lib.yg_train_execute_ops(
+            self._ctx, compiled["c_ops"], compiled["loss_op_count"]
+        )
+        if rc != 0:
+            raise RuntimeError(f"Compiled GPU eval failed with code {rc}")
+        self._download_arena(compiled["loss_offset"], 1)
+        return float(compiled["arena_np"][compiled["loss_offset"]])
+
     def eval_compiled_loss(
         self,
         compiled: dict,
@@ -1099,6 +1228,278 @@ class NativeTrainingExecutor:
             raise RuntimeError(f"Compiled GPU step failed with code {rc}")
         self._download_arena(compiled["loss_offset"], 1)
         return float(compiled["arena_np"][compiled["loss_offset"]]), dt
+
+
+class CpuStepScheduleExecutor:
+    """Reference CPU executor sharing the compiled-schedule interface with NativeTrainingExecutor."""
+
+    def __init__(self, *, mixed_precision: bool = False):
+        self.backend = "cpu"
+        self.device_name = f"CPU ({platform.machine() or 'host'})"
+        self.mixed_precision = False
+
+    def close(self) -> None:
+        pass
+
+    def compile_step_schedule(
+        self, plan, weights, moments, *, keep_ids=None, copy_weights_back=True
+    ) -> dict:
+        from ygaraty.compiler.tasks import Task
+
+        tasks = [
+            Task(t.id, t.op, list(t.inputs), tuple(t.shape), dict(t.attrs))
+            for t in plan.tasks
+        ]
+        loss_idx = next(
+            (i + 1 for i, t in enumerate(tasks) if t.id == plan.loss), len(tasks)
+        )
+        return dict(
+            plan=plan,
+            tasks=tasks,
+            loss_task_count=loss_idx,
+            weights={k: np.asarray(v, dtype=np.float32).copy() for k, v in weights.items()},
+            moments={
+                kind: {k: np.asarray(v, dtype=np.float32).copy() for k, v in moments[kind].items()}
+                for kind in ("m", "v")
+            },
+            constants={
+                k: np.asarray(v, dtype=np.float64).copy()
+                for k, v in plan.constants.items()
+            },
+            base_dropout={
+                i: float(t.attrs.get("prob", 0.0))
+                for i, t in enumerate(tasks)
+                if t.op == "dropout"
+            },
+            copy_weights_back=copy_weights_back,
+        )
+
+    def load_compiled_weights(
+        self, compiled: dict, weights: dict[str, np.ndarray], *, reset_moments: bool = False
+    ) -> None:
+        for k, v in weights.items():
+            compiled["weights"][k] = np.asarray(v, dtype=np.float32).copy()
+        if reset_moments:
+            for kind in ("m", "v"):
+                for k in compiled["moments"][kind]:
+                    compiled["moments"][kind][k].fill(0.0)
+
+    def read_compiled_weights(self, compiled: dict) -> dict[str, np.ndarray]:
+        return {k: v.copy() for k, v in compiled["weights"].items()}
+
+    def set_compiled_constant(self, compiled: dict, name: str, arr: np.ndarray) -> None:
+        shape = compiled["constants"][name].shape
+        compiled["constants"][name] = np.asarray(arr, dtype=np.float64).reshape(shape).copy()
+
+    def set_compiled_tokens(
+        self,
+        compiled: dict,
+        input_ids: np.ndarray,
+        target_ids: np.ndarray,
+        src_ids: np.ndarray | None = None,
+    ) -> None:
+        batch: dict[str, np.ndarray] = {
+            "tokens": input_ids,
+            "targets": target_ids,
+        }
+        if src_ids is not None:
+            batch["src_tokens"] = src_ids
+        self.set_compiled_batch(compiled, batch)
+
+    def set_compiled_batch(
+        self, compiled: dict, batch: dict[str, np.ndarray]
+    ) -> None:
+        tasks = compiled["tasks"]
+        constants = compiled["constants"]
+        for key, arr in batch.items():
+            if key in constants:
+                self.set_compiled_constant(compiled, key, arr)
+        has_named_ids = any(
+            t.attrs.get("input_name") for t in tasks if "ids" in t.attrs or "src_ids" in t.attrs
+        )
+        has_named_tgts = any(
+            t.attrs.get("target_name") for t in tasks if "targets" in t.attrs
+        )
+        for t in tasks:
+            if "ids" in t.attrs:
+                iname = t.attrs.get("input_name")
+                if iname and iname in batch:
+                    t.attrs["ids"] = np.asarray(batch[iname], dtype=np.int64).ravel().tolist()
+                elif not has_named_ids:
+                    for cand in ("tokens", "ids", "input_ids", "tgt_tokens"):
+                        if cand in batch:
+                            t.attrs["ids"] = np.asarray(batch[cand], dtype=np.int64).ravel().tolist()
+                            break
+            if "src_ids" in t.attrs:
+                iname = t.attrs.get("input_name")
+                if iname and iname in batch:
+                    t.attrs["src_ids"] = np.asarray(batch[iname], dtype=np.int64).ravel().tolist()
+                elif not has_named_ids:
+                    for cand in ("src_tokens", "src_ids", "source"):
+                        if cand in batch:
+                            t.attrs["src_ids"] = np.asarray(batch[cand], dtype=np.int64).ravel().tolist()
+                            break
+            if "targets" in t.attrs:
+                tname = t.attrs.get("target_name")
+                raw = None
+                if tname and tname in batch:
+                    raw = batch[tname]
+                elif not has_named_tgts:
+                    for cand in ("targets", "labels", "target_ids"):
+                        if cand in batch:
+                            raw = batch[cand]
+                            break
+                if raw is not None:
+                    vals = np.asarray(raw, dtype=np.int64).ravel().tolist()
+                    t.attrs["targets"] = vals
+                    if "count" in t.attrs:
+                        ignore = t.attrs.get("ignore_index")
+                        t.attrs["count"] = max(1, sum(1 for x in vals if x != ignore))
+
+    def set_compiled_lr(self, compiled: dict, lr: float) -> None:
+        lr_f = float(lr)
+        for t in compiled["tasks"]:
+            if t.op in ("adam_update", "adam_step"):
+                t.attrs["learning_rate"] = lr_f
+            elif t.op == "sgd":
+                t.attrs["learning_rate"] = lr_f * float(t.attrs.get("lr_scale", 1.0))
+
+    def set_compiled_dropout(
+        self, compiled: dict, *, seed: int = 0, training: bool = True
+    ) -> None:
+        for idx, base_prob in compiled["base_dropout"].items():
+            t = compiled["tasks"][idx]
+            t.attrs["prob"] = base_prob if training else 0.0
+            t.attrs["seed"] = int(seed)
+
+    def _build_env(self, compiled: dict) -> dict[str, np.ndarray]:
+        plan = compiled["plan"]
+        refs = _state_refs(plan)
+        env = dict(compiled["constants"])
+        for name, pid in plan.parameters.items():
+            env[pid] = compiled["weights"][name].astype(np.float64)
+        for kind in ("m", "v"):
+            for name, sid in refs[kind].items():
+                env[sid] = compiled["moments"][kind][name].astype(np.float64)
+        return env
+
+    def eval_compiled_batch(
+        self, compiled: dict, batch: dict[str, np.ndarray]
+    ) -> float:
+        from ygaraty.runtime.local import execute_plan
+
+        self.set_compiled_batch(compiled, batch)
+        self.set_compiled_dropout(compiled, seed=0, training=False)
+        env = self._build_env(compiled)
+        out = execute_plan(
+            compiled["tasks"][: compiled["loss_task_count"]],
+            env,
+            [compiled["plan"].loss],
+        )
+        return float(out[compiled["plan"].loss].item())
+
+    def eval_compiled_loss(
+        self,
+        compiled: dict,
+        input_ids: np.ndarray,
+        target_ids: np.ndarray,
+        src_ids: np.ndarray | None = None,
+    ) -> float:
+        batch: dict[str, np.ndarray] = {"tokens": input_ids, "targets": target_ids}
+        if src_ids is not None:
+            batch["src_tokens"] = src_ids
+        return self.eval_compiled_batch(compiled, batch)
+
+    def step_compiled(self, compiled: dict, step_num: int) -> tuple[float, float]:
+        from ygaraty.runtime.local import execute_plan
+
+        plan = compiled["plan"]
+        refs = _state_refs(plan)
+        for t in compiled["tasks"]:
+            if t.op in ("adam_update", "adam_step"):
+                t.attrs["step"] = int(step_num)
+        env = self._build_env(compiled)
+        targets = [plan.loss, *plan.updates.values()]
+        t0 = time.perf_counter()
+        out = execute_plan(compiled["tasks"], env, targets)
+        dt = time.perf_counter() - t0
+        if compiled["copy_weights_back"]:
+            for name, pid in plan.parameters.items():
+                compiled["weights"][name] = out[plan.updates[pid]].astype(np.float32)
+        for kind in ("m", "v"):
+            for name, sid in refs[kind].items():
+                if sid in plan.updates:
+                    compiled["moments"][kind][name] = out[plan.updates[sid]].astype(np.float32)
+        return float(out[plan.loss].item()), dt
+
+    def run_round(self, plans, weights, moments):
+        """Execute a sequence of StepPlans on CPU, matching NativeTrainingExecutor.run_round."""
+        from ygaraty.runtime.local import execute_plan
+
+        t_start = time.perf_counter()
+        cur_w = {k: np.asarray(v, dtype=np.float64).copy() for k, v in weights.items()}
+        cur_m = {
+            kind: {k: np.asarray(v, dtype=np.float64).copy() for k, v in moments[kind].items()}
+            for kind in ("m", "v")
+        }
+        losses: list[float] = []
+        total_tasks = 0
+        matmul_tasks = 0
+        t_exec0 = time.perf_counter()
+        for plan in plans:
+            refs = _state_refs(plan)
+            env = {k: np.asarray(v, dtype=np.float64) for k, v in plan.constants.items()}
+            for name, pid in plan.parameters.items():
+                env[pid] = cur_w[name]
+            for kind in ("m", "v"):
+                for name, sid in refs[kind].items():
+                    env[sid] = cur_m[kind][name]
+            targets = [plan.loss, *plan.updates.values()]
+            out = execute_plan(plan.tasks, env, targets)
+            losses.append(float(out[plan.loss].item()))
+            total_tasks += len(plan.tasks)
+            matmul_tasks += sum(1 for t in plan.tasks if t.op == "matmul")
+            cur_w = {
+                name: out[plan.updates[pid]].astype(np.float64, copy=True)
+                for name, pid in plan.parameters.items()
+            }
+            cur_m = {
+                kind: {
+                    name: out[plan.updates[sid]].astype(np.float64, copy=True)
+                    for name, sid in refs[kind].items()
+                    if sid in plan.updates
+                }
+                for kind in ("m", "v")
+            }
+        exec_s = time.perf_counter() - t_exec0
+        stats = dict(
+            device=self.device_name,
+            backend=self.backend,
+            mixed_precision=False,
+            gpu_tasks=0,
+            cpu_tasks=total_tasks,
+            matmul_tasks=matmul_tasks,
+            arena_bytes=0,
+            gpu_seconds=exec_s,
+            total_seconds=time.perf_counter() - t_start,
+        )
+        return cur_w, cur_m, losses, stats
+
+
+def open_training_executor(
+    *, backend: str = "auto", mixed_precision: bool = False
+) -> NativeTrainingExecutor | CpuStepScheduleExecutor:
+    """Open a NativeTrainingExecutor (Metal/Vulkan/HIP) or fall back to CPU."""
+    if backend == "cpu":
+        return CpuStepScheduleExecutor(mixed_precision=False)
+    if backend != "auto":
+        return NativeTrainingExecutor(mixed_precision=mixed_precision, backend=backend)
+    if is_native_training_available():
+        try:
+            return NativeTrainingExecutor(mixed_precision=mixed_precision, backend="auto")
+        except (RuntimeError, OSError, subprocess.CalledProcessError):
+            pass
+    return CpuStepScheduleExecutor(mixed_precision=False)
 
 
 # Backwards-compatible alias for callers importing MetalTrainingExecutor.

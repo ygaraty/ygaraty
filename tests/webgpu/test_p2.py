@@ -32,8 +32,9 @@ class WorkflowTests(unittest.TestCase):
             "ssh",
             "daily-use",
             "commands",
-            "polishment-plan",
+            "inference",
             "quickstart",
+            "training",
         ):
             text = (docs / (guide + ".md")).read_text().replace("\\\n", " ")
             for block in re.findall(
@@ -52,6 +53,47 @@ class WorkflowTests(unittest.TestCase):
                             from ygaraty import update
 
                             update.build_parser().parse_args(argv[1:])
+                        elif argv[0] == "train":
+                            from ygaraty.training import (
+                                __main__ as train_main,
+                                launch as train_launch,
+                                native_cli,
+                            )
+
+                            rest = argv[1:]
+                            dist, forwarded = train_main._extract_distribution(
+                                rest
+                            )
+                            if dist == "diloco":
+                                native_cli.build_diloco_parser().parse_args(
+                                    forwarded
+                                )
+                            elif dist == "pipeline":
+                                native_cli.build_pipeline_parser().parse_args(
+                                    forwarded
+                                )
+                            elif rest and rest[0] == "serve":
+                                train_launch.build_parser().parse_args(
+                                    rest[1:]
+                                )
+                            elif rest and rest[0] == "contribute":
+                                native_cli.build_contribute_parser().parse_args(
+                                    rest[1:]
+                                )
+                            elif rest and rest[0] == "plan":
+                                native_cli.build_plan_parser().parse_args(
+                                    rest[1:]
+                                )
+                            elif rest and rest[0] == "diloco":
+                                native_cli.build_diloco_parser().parse_args(
+                                    rest[1:]
+                                )
+                            elif rest and rest[0] == "pipeline":
+                                native_cli.build_pipeline_parser().parse_args(
+                                    rest[1:]
+                                )
+                            else:
+                                train_main.build_parser().parse_args(rest)
                         else:
                             self.parser.parse_args(argv)
                         count += 1

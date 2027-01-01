@@ -11,7 +11,7 @@ used the standard installer, its Python has the coordinator dependencies. Use
 it to run this checkout, including uncommitted changes:
 
 ```sh
-~/.local/share/ygaraty/venv/bin/python -m ygaraty launch --model s5-nano --num-workers 1
+~/.local/share/ygaraty/venv/bin/python -m ygaraty launch --model qwen3.5-0.8b --num-workers 1
 ```
 
 For an isolated development environment, install just the declared dependencies
@@ -20,7 +20,7 @@ with [uv](https://docs.astral.sh/uv/). Ygaraty itself runs from the working tree
 ```sh
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -r pyproject.toml --extra server --extra prepare --extra test
-.venv/bin/python -m ygaraty launch --model s5-nano --num-workers 1
+.venv/bin/python -m ygaraty launch --model qwen3.5-0.8b --num-workers 1
 ```
 
 After an edit or branch update, restart the affected coordinator or contributor

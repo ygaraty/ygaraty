@@ -1,7 +1,7 @@
 // Generated output: training_client.mjs. HTTP transport stays outside the trainer.
 import { DiLoCoTrainer } from './diloco.mjs';
 import { ComputeSDK } from './sdk_compute.mjs';
-import { CONTENT_TYPE as TENSOR_CONTENT_TYPE, decodeFrame, encodeFrame, readFrameBody } from './tensor_transport.mjs';
+import { CONTENT_TYPE as TENSOR_CONTENT_TYPE, CONTENT_TYPE_STREAM as TENSOR_STREAM_TYPE, MAX_FRAME, MAX_STREAM, decodeHttpBody, encodeHttpBody, readFrameBody } from './tensor_transport.mjs';
 import { decodeJoin, decodeAssignment, decodeBinaryAssignment, decodePlanTemplate, materializeStepPlan, object } from './training_contracts.mjs';
 class HTTPError extends Error {
     status;
@@ -46,7 +46,7 @@ export async function contribute({ baseURL = globalThis.location?.origin, joinTo
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
-                Accept: `${TENSOR_CONTENT_TYPE}, application/json`,
+                Accept: `${TENSOR_CONTENT_TYPE}, ${TENSOR_STREAM_TYPE}, application/json`,
                 Authorization: `Bearer ${credentials.token}`,
             },
             body: '{}',
@@ -63,8 +63,11 @@ export async function contribute({ baseURL = globalThis.location?.origin, joinTo
             }
             throw new HTTPError(typeof detail === 'string' ? detail : `HTTP ${response.status}`, response.status);
         }
+        if (contentType.startsWith(TENSOR_STREAM_TYPE)) {
+            return { binary: true, contentType, bytes: await readFrameBody(response.body, MAX_STREAM) };
+        }
         if (contentType.startsWith(TENSOR_CONTENT_TYPE)) {
-            return { binary: true, bytes: await readFrameBody(response.body) };
+            return { binary: true, contentType, bytes: await readFrameBody(response.body, MAX_FRAME) };
         }
         return { binary: false, data: await response.json() };
     };
@@ -88,12 +91,12 @@ export async function contribute({ baseURL = globalThis.location?.origin, joinTo
         planCache.set(planId, template);
         return template;
     };
-    const submitBinary = async (frame) => {
+    const submitBinary = async (contentType, frame) => {
         if (!credentials)
             throw new ContributorError('No active contributor lease');
         const response = await fetch(new URL(`/api/workers/${credentials.worker}/result`, baseURL), {
             method: 'POST',
-            headers: { 'Content-Type': TENSOR_CONTENT_TYPE, Authorization: `Bearer ${credentials.token}` },
+            headers: { 'Content-Type': contentType, Authorization: `Bearer ${credentials.token}` },
             body: frame,
             signal: timeoutSignal(),
         });
@@ -142,7 +145,7 @@ export async function contribute({ baseURL = globalThis.location?.origin, joinTo
                 // must never execute another local optimizer step or alter the result.
                 if (pending) {
                     const receipt = object(pending.kind === 'binary'
-                        ? await submitBinary(pending.frame)
+                        ? await submitBinary(pending.contentType, pending.frame)
                         : await workerRequest('result', pending.data));
                     if (receipt.accepted !== true || typeof receipt.version !== 'number' ||
                         !Number.isSafeInteger(receipt.version) || receipt.version < 0)
@@ -151,7 +154,7 @@ export async function contribute({ baseURL = globalThis.location?.origin, joinTo
                 }
                 const rawAssignment = await requestAssignment();
                 if (rawAssignment.binary) {
-                    const decoded = await decodeFrame(rawAssignment.bytes);
+                    const decoded = await decodeHttpBody(rawAssignment.contentType, rawAssignment.bytes);
                     const bundle = decodeBinaryAssignment(decoded.metadata, decoded.tensors);
                     const plans = await Promise.all(bundle.steps.map(async (meta, i) => {
                         const template = await fetchPlanTemplate(meta.plan_id);
@@ -174,7 +177,7 @@ export async function contribute({ baseURL = globalThis.location?.origin, joinTo
                             tensors[`${kind}/${name}`] = value;
                         }
                     }
-                    const frame = await encodeFrame({
+                    const encoded = await encodeHttpBody({
                         result: {
                             round_id: result.round_id, version: result.version, worker: result.worker,
                             steps: result.steps, losses: result.losses,
@@ -183,7 +186,7 @@ export async function contribute({ baseURL = globalThis.location?.origin, joinTo
                         stats: { ...result.stats, seconds: (performance.now() - start) / 1000,
                             precision: credentials.precision, adapter: sdk.adapterInfo },
                     }, tensors, dtypes);
-                    pending = { kind: 'binary', frame };
+                    pending = { kind: 'binary', contentType: encoded.contentType, frame: encoded.bytes };
                     continue;
                 }
                 const bundle = decodeAssignment(rawAssignment.data);

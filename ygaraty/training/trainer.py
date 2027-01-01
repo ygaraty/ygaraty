@@ -31,15 +31,23 @@ def optimizer_state(state, expected, step, moment_names=None):
             not isinstance(v, dict) for v in moments[kind].values()
         ):
             raise ValueError("Malformed optimizer moments")
-        decoded[kind] = copy_tensors(
-            {
-                n: np.asarray(v["data"], dtype=np.float64).reshape(v["shape"])
-                for n, v in moments[kind].items()
-            },
+        expected_kind = (
             {n: expected[n] for n in moment_names[kind]}
-            if moment_names
-            else expected,
+            if moment_names is not None
+            else expected
         )
+        if not expected_kind:
+            if moments[kind]:
+                raise ValueError(f"Unexpected optimizer moments for {kind}")
+            decoded[kind] = {}
+        else:
+            decoded[kind] = copy_tensors(
+                {
+                    n: np.asarray(v["data"], dtype=np.float64).reshape(v["shape"])
+                    for n, v in moments[kind].items()
+                },
+                expected_kind,
+            )
     if any(np.any(v < 0) for v in decoded["v"].values()):
         raise ValueError("Negative Adam variance")
     return decoded

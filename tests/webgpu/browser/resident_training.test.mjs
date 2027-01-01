@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {supportsResidentTraining,validateResidentTask} from '../../../ygaraty/backends/webgpu/browser/resident_training_plan.mjs';
+import {supportsResidentTraining,supportsF32ResidentTraining,validateResidentTask} from '../../../ygaraty/backends/webgpu/browser/resident_training_plan.mjs';
+import {WGSL_POINT_OPS,WGSL_CONV_OPS} from '../../../ygaraty/backends/webgpu/browser/training_wgsl_generated.mjs';
 import {residentTrainingGPU} from '../../../ygaraty/backends/webgpu/browser/resident_training.mjs';
 import {DiLoCoTrainer} from '../../../ygaraty/backends/webgpu/browser/diloco.mjs';
 import {ComputeSDK} from '../../../ygaraty/backends/webgpu/browser/sdk_compute.mjs';
@@ -69,4 +70,42 @@ test('oversized metadata returns to the portable executor before allocation',()=
  const r=request();
  r.steps[0].plan.tasks[0].inputs=Array.from({length:262145},()=>({value:'g'}));
  assert.equal(supportsResidentTraining(r),false);
+ assert.equal(supportsF32ResidentTraining(r),false);
+});
+
+test('f32 resident admission accepts Llama/Transformer ops and rejects unknown ops',async()=>{
+ assert.equal(new Set(Object.values(WGSL_POINT_OPS)).size,37);
+ assert.equal(Object.keys(WGSL_CONV_OPS).length,8);
+ const llamaPlan={
+  step:1,
+  parameters:{emb:'emb',gamma:'gamma'},
+  state_parameters:{m:{emb:'m_emb',gamma:'m_gamma'},v:{emb:'v_emb',gamma:'v_gamma'}},
+  constants:{qkv:{shape:[4,12],data:new Float64Array(48)},dy:{shape:[4,4],data:new Float64Array(16)}},
+  updates:{emb:'emb_next',gamma:'gamma_next',m_emb:'m_emb',v_emb:'v_emb',m_gamma:'m_gamma',v_gamma:'v_gamma'},
+  loss:'loss',
+  tasks:[
+   {id:'h0',op:'embedding',shape:[4,4],inputs:[{value:'emb'}],attrs:{ids:[0,1,2,3]}},
+   {id:'h1',op:'rms_norm',shape:[4,4],inputs:[{value:'h0'},{value:'gamma'}],attrs:{epsilon:1e-5}},
+   {id:'h2',op:'rope',shape:[4,4],inputs:[{value:'h1'}],attrs:{seq_len:4,head_dim:4,theta:10000}},
+   {id:'h3',op:'silu',shape:[4,4],inputs:[{value:'h2'}],attrs:{}},
+   {id:'h4',op:'dropout',shape:[4,4],inputs:[{value:'h3'}],attrs:{prob:0.1,seed:7,tag:1}},
+   {id:'attn',op:'mha_causal_fwd',shape:[4,4],inputs:[{value:'qkv'}],attrs:{seq_len:4,head_dim:4,scale:0.5}},
+   {id:'emb_next',op:'adam_update',shape:[4,4],inputs:[{value:'emb'},{value:'m_emb'},{value:'v_emb'}],attrs:{learning_rate:1e-3,beta1:0.9,beta2:0.999,epsilon:1e-8,weight_decay:0.01,step:1}},
+   {id:'gamma_next',op:'adam_update',shape:[1,4],inputs:[{value:'gamma'},{value:'m_gamma'},{value:'v_gamma'}],attrs:{learning_rate:1e-3,beta1:0.9,beta2:0.999,epsilon:1e-8,weight_decay:0.0,step:1}},
+   {id:'loss',op:'sum',shape:[1,1],inputs:[{value:'attn'}],attrs:{}},
+  ],
+ };
+ const req={
+  weights:{emb:tensor([4,4],new Float64Array(16)),gamma:tensor([1,4],new Float64Array([1,1,1,1]))},
+  moments:{
+   m:{emb:tensor([4,4],new Float64Array(16)),gamma:tensor([1,4],new Float64Array(4))},
+   v:{emb:tensor([4,4],new Float64Array(16)),gamma:tensor([1,4],new Float64Array(4))},
+  },
+  steps:[{plan:llamaPlan,constants:{qkv:tensor([4,12],new Float64Array(48)),dy:tensor([4,4],new Float64Array(16))}}],
+ };
+ assert.equal(supportsResidentTraining(req),false);
+ assert.equal(supportsF32ResidentTraining(req),true);
+ assert.equal(await residentTrainingGPU(null,req,'float32'),null);
+ llamaPlan.tasks[0].op='not_a_real_op';
+ assert.equal(supportsF32ResidentTraining(req),false);
 });

@@ -18,9 +18,7 @@ from pathlib import Path
 import numpy as np
 
 
-def main_contribute(argv: list[str] | None = None) -> int:
-    from ygaraty.training.native_client import contribute_native
-
+def build_contribute_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ygaraty train contribute",
         description="Join a `ygaraty train serve` DiLoCo session using native Metal/Vulkan.",
@@ -30,9 +28,15 @@ def main_contribute(argv: list[str] | None = None) -> int:
     p.add_argument("--client-id", default=None, help="Optional stable worker client ID")
     p.add_argument("--mixed-precision", action="store_true", help="Enable FP16-compute / FP32-accum GEMMs")
     p.add_argument(
-        "--backend", choices=["auto", "metal", "vulkan", "hip"], default="auto"
+        "--backend", choices=["auto", "metal", "vulkan", "hip", "cpu"], default="auto"
     )
-    args = p.parse_args(argv)
+    return p
+
+
+def main_contribute(argv: list[str] | None = None) -> int:
+    from ygaraty.training.native_client import contribute_native
+
+    args = build_contribute_parser().parse_args(argv)
     report = contribute_native(
         args.url,
         args.token,
@@ -44,17 +48,12 @@ def main_contribute(argv: list[str] | None = None) -> int:
     return 0
 
 
-def main_diloco(argv: list[str] | None = None) -> int:
-    from ygaraty.training.lan_diloco_transformer import (
-        TIERS,
-        load_repo_corpus_tokens,
-        run_coordinator,
-        run_worker_node,
-    )
+def build_diloco_parser() -> argparse.ArgumentParser:
+    from ygaraty.training.lan_diloco_transformer import TIERS
 
     p = argparse.ArgumentParser(
         prog="ygaraty train diloco",
-        description="Run native Metal/Vulkan/HIP Transformer DiLoCo over chunked YGT1 TCP.",
+        description="Run synchronous full-replica DiLoCo over chunked YGT1 TCP for any model recipe.",
     )
     p.add_argument(
         "--recipe",
@@ -68,24 +67,47 @@ def main_diloco(argv: list[str] | None = None) -> int:
     p.add_argument("--port", type=int, default=19800, help="Coordinator TCP port (0 for ephemeral)")
     p.add_argument("--workers", type=int, default=1, help="Total workers in the session (coordinator)")
     p.add_argument("--rounds", type=int, default=4, help="Number of outer DiLoCo rounds")
-    p.add_argument("--local-steps", type=int, default=8, help="Local GPU steps per round for this machine")
+    p.add_argument("--local-steps", type=int, default=8, help="Local steps per round for this machine")
     p.add_argument("--outer-lr", type=float, default=0.7)
     p.add_argument("--outer-momentum", type=float, default=0.9)
     p.add_argument("--wire-dtype", choices=["f32le", "f16le"], default="f16le")
     p.add_argument("--fp32", action="store_true", help="Disable FP16-compute mixed precision")
+    p.add_argument(
+        "--backend",
+        choices=["auto", "metal", "vulkan", "hip", "cpu"],
+        default="auto",
+        help="Execution backend for worker / coordinator eval (default: auto)",
+    )
     p.add_argument("--corpus", type=Path, default=None, help="Directory of .py/.md text files (defaults to cwd)")
+    p.add_argument("--data", type=Path, default=None, help="Path to .npz file with named arrays matching recipe inputs")
+    p.add_argument("--dataset", type=str, default=None, help="Named image dataset override (e.g. fashion-mnist, mnist)")
+    p.add_argument("--synthetic", action="store_true", help="Use deterministic synthetic batches matching recipe inputs")
+    p.add_argument("--checkpoint-dir", type=Path, default=None, help="Optional directory to save best/last checkpoints")
+    p.add_argument("--resume-from", type=Path, default=None, help="Optional checkpoint .npz to resume from")
+    p.add_argument("--eval-interval", type=int, default=0, help="Evaluate validation loss every N rounds")
     p.add_argument("--no-local-worker", action="store_true", help="Coordinator only; wait for external workers")
     p.add_argument("--seed", type=int, default=2026)
-    args = p.parse_args(argv)
+    return p
 
-    step_plan_builder = None
+
+def main_diloco(argv: list[str] | None = None) -> int:
+    from ygaraty.training.lan_diloco_transformer import (
+        TIERS,
+        load_recipe_training_data,
+        load_repo_corpus_tokens,
+        run_coordinator,
+        run_worker_node,
+    )
+
+    args = build_diloco_parser().parse_args(argv)
+
+    recipe_bundle = None
+    spec = None
     if args.recipe:
         from ygaraty.training.recipe_loader import load_recipe_file
 
         loaded = load_recipe_file(args.recipe)
-        spec = loaded.to_transformer_tier_spec()
-        if loaded.is_declarative():
-            step_plan_builder = lambda seed: loaded.to_step_plan(seed=seed)  # noqa: E731
+        recipe_bundle = loaded.to_diloco_bundle()
     else:
         spec = TIERS[args.tier]
 
@@ -95,24 +117,43 @@ def main_diloco(argv: list[str] | None = None) -> int:
             args.port,
             tier=args.tier,
             spec=spec,
+            recipe_bundle=recipe_bundle,
             local_steps=args.local_steps,
             seed=args.seed,
             mixed_precision=not args.fp32,
             wire_dtype=args.wire_dtype,
-            step_plan_builder=step_plan_builder,
+            backend=args.backend,
         )
         print(json.dumps(rep, indent=2))
         return 0
 
-    corpus_root = args.corpus or Path.cwd()
-    train_tokens, val_tokens = load_repo_corpus_tokens(corpus_root, spec.vocab)
+    if recipe_bundle is not None:
+        resolved = load_recipe_training_data(
+            recipe_bundle,
+            data_path=args.data,
+            dataset_name=args.dataset,
+            corpus_root=args.corpus,
+            synthetic=args.synthetic,
+            seed=args.seed,
+        )
+        train_tokens = resolved["train_tokens"]
+        val_tokens = resolved["val_tokens"]
+        train_arrays = resolved["train_arrays"]
+        val_arrays = resolved["val_arrays"]
+        model_label = recipe_bundle.name
+    else:
+        corpus_root = args.corpus or Path.cwd()
+        train_tokens, val_tokens = load_repo_corpus_tokens(corpus_root, spec.vocab)
+        train_arrays, val_arrays = None, None
+        model_label = spec.name
+
     local_err: list[Exception] = []
     local_thread: list[threading.Thread] = []
 
     def on_listen(actual_port: int):
         print(
             f"[ygaraty train diloco] listening on {args.host}:{actual_port} "
-            f"(model={spec.name}, workers={args.workers}, wire={args.wire_dtype})",
+            f"(model={model_label}, workers={args.workers}, wire={args.wire_dtype}, backend={args.backend})",
             file=sys.stderr,
             flush=True,
         )
@@ -124,11 +165,12 @@ def main_diloco(argv: list[str] | None = None) -> int:
                         actual_port,
                         tier=args.tier,
                         spec=spec,
+                        recipe_bundle=recipe_bundle,
                         local_steps=args.local_steps,
                         seed=args.seed,
                         mixed_precision=not args.fp32,
                         wire_dtype=args.wire_dtype,
-                        step_plan_builder=step_plan_builder,
+                        backend=args.backend,
                     )
                 except Exception as exc:
                     local_err.append(exc)
@@ -140,18 +182,24 @@ def main_diloco(argv: list[str] | None = None) -> int:
     summary = run_coordinator(
         tier=args.tier,
         spec=spec,
+        recipe_bundle=recipe_bundle,
         num_workers=args.workers,
         rounds=args.rounds,
         train_tokens=train_tokens,
         val_tokens=val_tokens,
+        train_arrays=train_arrays,
+        val_arrays=val_arrays,
         bind_host=args.host,
         port=args.port,
         outer_lr=args.outer_lr,
         outer_momentum=args.outer_momentum,
         seed=args.seed,
         wire_dtype=args.wire_dtype,
+        backend=args.backend,
+        checkpoint_dir=args.checkpoint_dir,
+        resume_from=args.resume_from,
+        eval_interval=args.eval_interval,
         on_listen=on_listen,
-        step_plan_builder=step_plan_builder,
     )
     for t in local_thread:
         t.join(15.0)
@@ -161,10 +209,8 @@ def main_diloco(argv: list[str] | None = None) -> int:
     return 0
 
 
-def main_pipeline(argv: list[str] | None = None) -> int:
-    from ygaraty.training.collectives import P2PChannel
-    from ygaraty.training.lan_1f1b_transformer import PIPELINE_SPECS, run_pipeline_stage
-    from ygaraty.training.lan_diloco_transformer import load_repo_corpus_tokens
+def build_pipeline_parser() -> argparse.ArgumentParser:
+    from ygaraty.training.lan_1f1b_transformer import PIPELINE_SPECS
 
     p = argparse.ArgumentParser(
         prog="ygaraty train pipeline",
@@ -190,7 +236,15 @@ def main_pipeline(argv: list[str] | None = None) -> int:
     p.add_argument("--corpus", type=Path, default=None, help="Directory of .py/.md text files")
     p.add_argument("--synthetic", action="store_true", help="Use deterministic synthetic token stream")
     p.add_argument("--seed", type=int, default=2026)
-    args = p.parse_args(argv)
+    return p
+
+
+def main_pipeline(argv: list[str] | None = None) -> int:
+    from ygaraty.training.collectives import P2PChannel
+    from ygaraty.training.lan_1f1b_transformer import PIPELINE_SPECS, run_pipeline_stage
+    from ygaraty.training.lan_diloco_transformer import load_repo_corpus_tokens
+
+    args = build_pipeline_parser().parse_args(argv)
 
     if args.recipe:
         from ygaraty.training.recipe_loader import load_recipe_file
@@ -249,13 +303,8 @@ def main_pipeline(argv: list[str] | None = None) -> int:
             c.close()
 
 
-def main_plan(argv: list[str] | None = None) -> int:
-    from ygaraty.compiler.training_planner import (
-        DeviceMesh,
-        TrainingModelSpec,
-        plan_hybrid_islands,
-    )
-    from ygaraty.training.lan_1f1b_transformer import PIPELINE_SPECS, partition_layers
+def build_plan_parser() -> argparse.ArgumentParser:
+    from ygaraty.training.lan_1f1b_transformer import PIPELINE_SPECS
 
     p = argparse.ArgumentParser(
         prog="ygaraty train plan",
@@ -280,7 +329,18 @@ def main_plan(argv: list[str] | None = None) -> int:
         default="",
         help="Optional comma-separated relative GPU speeds (e.g. 3.1,1.6,1.0) for uneven 1F1B layer split",
     )
-    args = p.parse_args(argv)
+    return p
+
+
+def main_plan(argv: list[str] | None = None) -> int:
+    from ygaraty.compiler.training_planner import (
+        DeviceMesh,
+        TrainingModelSpec,
+        plan_hybrid_islands,
+    )
+    from ygaraty.training.lan_1f1b_transformer import PIPELINE_SPECS, partition_layers
+
+    args = build_plan_parser().parse_args(argv)
 
     caps = (
         [float(x) for x in args.stage_capacities.split(",") if x.strip()]

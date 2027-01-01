@@ -9,7 +9,7 @@ for options and examples.
 ```sh
 ygaraty doctor
 ygaraty models
-ygaraty run s5-nano --open-chat
+ygaraty run qwen3.5-0.8b --open-chat
 ```
 
 `run` requests a one-worker session. Qwen4 starts a local worker automatically.
@@ -33,9 +33,9 @@ Scripts, redirected input or output, and JSON mode require a model. Use
 ## Preview resources
 
 ```sh
-ygaraty run s5-nano --dry-run
-ygaraty launch s5-nano --workers 2 --splits 0,8,32 --dry-run
-ygaraty serve --model s5-nano --workers 1 --dry-run --json
+ygaraty run qwen3.5-0.8b --dry-run
+ygaraty launch qwen3.5-0.8b --workers 2 --splits 0,8,24 --dry-run
+ygaraty serve --model qwen3.5-0.8b --workers 1 --dry-run --json
 ```
 
 The preview reads local settings, model metadata and cache entries. It
@@ -150,7 +150,7 @@ printing chat links and credentials.
 | `ygaraty contribute --runtime c [URL]` | Launch the standalone `ygaraty-agent` on PATH with the image set by `YGARATY_AGENT_IMAGE`. For direct Metal, use the [Metal build and image for your model](contributing-gpu.md#standalone-c-contributor-on-apple-metal). |
 | `ygaraty contribute --runtime native [URL]` | On Apple Silicon, resolve the assigned Metal stage and verify or build its cached image and C agent. On Linux, use the existing Deno-hosted worker. Omit the link to paste it privately. [GPU contributor options](contributing-gpu.md#native-contributor) |
 | `ygaraty contribute --runtime deno-native [URL]` | Start the Deno-hosted native helper or compiled-plan worker explicitly. `--runtime deno` runs the Deno WebGPU contributor. |
-| `ygaraty model …` | Inspect a checkpoint, prepare and validate bundles ([model bundles](model-bundles.md)). |
+| `ygaraty model …` | Inspect a checkpoint and validate stage manifests. |
 | `ygaraty init --directory DIR` | Create an owner and a contributor key in a directory. |
 
 ## Launch or serve?
@@ -188,10 +188,10 @@ Options with the same name mean the same thing in both: `--model`,
 
 ```sh
 # A person trying a model with two GPUs on the same network:
-ygaraty launch --model s5-nano --num-workers 2 --lan --show-invite
+ygaraty launch --model qwen3.5-0.8b --num-workers 2 --lan --show-invite
 
 # The same model as a service, behind your own HTTPS proxy:
-ygaraty serve --model s5-nano --num-workers 2 --host 127.0.0.1 --port 8765 \
+ygaraty serve --model qwen3.5-0.8b --num-workers 2 --host 127.0.0.1 --port 8765 \
   --public-url https://ai.example.com
 ```
 
@@ -200,7 +200,7 @@ ygaraty serve --model s5-nano --num-workers 2 --host 127.0.0.1 --port 8765 \
 ```sh
 ygaraty models list            # supported models
 ygaraty models list --all      # also experimental ones (local checkpoints)
-ygaraty models info s5-nano    # HF source, quantization and validation
+ygaraty models info qwen3.5-0.8b    # HF source, quantization and validation
 ygaraty models info qwen3.5-9b --context 8192 --slots 2
 ygaraty models info qwen3.5-9b --json
 ```
@@ -243,11 +243,11 @@ suggest the largest default download that fits with this headroom.
 Check GPU memory separately, especially with a discrete GPU.
 
 The list comes from one committed file,
-[`models.toml`](../ygaraty/backends/webgpu/models.toml): each model's profile, Hugging Face source and default quantization. To
+[`models.toml`](../ygaraty/serving/models.toml): each model's profile, Hugging Face source and default quantization. To
 add a model, change that file in a pull request. It is
 Ygaraty's own list; hosted services such as Kaa keep separate registries.
 
-For the verified single-worker 32K Metal configuration, see [32K chat on Apple Metal](advanced.md#32k-chat-on-apple-metal). Launch reports memory requirements after preparing the selected checkpoint.
+Launch reports memory requirements after preparing the selected checkpoint.
 
 Pass the model to `launch` positionally or with `--model`. For `serve`,
 use `--model`. A saved configuration can also supply the name. With `--bundle`, `--bundle-url` or `--checkpoint`, `--model` is the
@@ -322,7 +322,7 @@ running server from a terminal:
 ```sh
 ygaraty status                                   # discover a background session
 ygaraty status 8765                              # choose a registered port
-ygaraty status --workspace runs/s5-nano/2-workers
+ygaraty status --workspace runs/qwen3.5-0.8b/2-workers
 ygaraty status https://ai.example.com --key-file owner.key --json
 ygaraty status https://192.168.1.20:8765 --workspace W --insecure   # --lan
 ```
@@ -346,7 +346,7 @@ selects the directory you specify.
 Afterwards the same session starts with:
 
 ```sh
-ygaraty launch --workspace runs/s5-nano/2-workers
+ygaraty launch --workspace runs/qwen3.5-0.8b/2-workers
 # or, in that directory:
 ygaraty launch
 ```
@@ -356,7 +356,7 @@ ygaraty launch
 option names without the leading dashes:
 
 ```toml
-model = "s5-nano"
+model = "qwen3.5-0.8b"
 num-workers = 2
 slots = 1
 route = "relay"

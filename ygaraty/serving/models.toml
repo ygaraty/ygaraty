@@ -3,7 +3,7 @@ schema = 1
 
 # Default GGUF shard totals from the public HF manifests (2026-12-12).
 # Refresh when changing the quant or source. Per-slot state at 16K in KiB
-# uses docs/model-review.md, FP16 GQA for Coder and the Qwen4 32K report.
+# uses docs/inference.md, FP16 GQA for Coder and the Qwen4 32K report.
 
 [models."qwen3.5-0.8b"]
 family = "qwen35"
@@ -11,7 +11,7 @@ layers = 24
 splits = [0, 12, 24]
 memory_gb = 1
 modalities = ["text", "image"]
-evidence = "docs/model-review.md"
+evidence = "docs/inference.md"
 validation = "Native Metal Tape (165.9 tok/s decode, 4,277 tok/s prefill on M5; 32K retrieval), live Metal vision (cos 1.000000, up to 6.7× vs CPU) & 1–4 worker WebGPU"
 
 
@@ -29,7 +29,7 @@ layers = 24
 splits = [0, 12, 24]
 memory_gb = 2
 modalities = ["text", "image"]
-evidence = "docs/multimodal.md"
+evidence = "docs/inference.md"
 validation = "Qwen3.5 24-layer hybrid tape + NativeMetalVisionEncoder (24-layer 1024d qwen3vl_merger mmproj)"
 
 [models."qwen3.5-2b".hf]
@@ -46,7 +46,7 @@ layers = 32
 splits = [0, 16, 32]
 memory_gb = 3
 modalities = ["text", "image"]
-evidence = "docs/multimodal.md"
+evidence = "docs/inference.md"
 validation = "Native Metal Tape + live Metal vision (24-layer 1024d qwen3vl_merger mmproj, verified end-to-end at 8K context)"
 
 [models."qwen3.5-4b".hf]
@@ -62,7 +62,7 @@ family = "qwen35"
 layers = 32
 splits = [0, 16, 32]
 memory_gb = 3
-evidence = "docs/model-review.md"
+evidence = "docs/inference.md"
 validation = "Native Metal Tape (41.5 tok/s decode, 790 tok/s prefill on M5; 32K retrieval) & 1–4 worker WebGPU/Vulkan"
 
 
@@ -79,7 +79,7 @@ layers = 32
 splits = [0, 8, 16, 24, 32]
 memory_gb = 6
 modalities = ["text", "image"]
-evidence = "docs/model-review.md"
+evidence = "docs/inference.md"
 validation = "Native Metal Tape (22.0 tok/s decode, 527 tok/s prefill on M5; 32K retrieval), Vulkan (12.6 tok/s on 680M) & 1–4 worker WebGPU"
 
 
@@ -96,7 +96,7 @@ family = "qwen35"
 layers = 64
 splits = [0, 14, 64]
 memory_gb = 18
-evidence = "docs/model-review.md"
+evidence = "docs/inference.md"
 validation = "Native Metal Tape (8.8–9.0 tok/s with 0.8B draft surpassing llama.cpp 7.69 tok/s, 48/48 parity on M5) & 2-worker AMD Vulkan + M5 Metal"
 
 
@@ -113,7 +113,7 @@ family = "qwen3moe"
 layers = 48
 splits = [0, 24, 48]
 memory_gb = 18
-evidence = "docs/model-review.md"
+evidence = "docs/inference.md"
 validation = "Native Metal Tape (47.4–48.4 tok/s decode, 429 tok/s 1K prefill, 32/32 coding parity on 24 GB M5) & 1–2 worker Vulkan/WebGPU"
 
 [models."qwen3-coder-30b".hf]
@@ -144,7 +144,7 @@ family = "kolibri1"
 layers = 50
 splits = [0, 25, 50]
 memory_gb = 9
-evidence = "docs/model-review.md"
+evidence = "docs/inference.md"
 validation = "Native Metal Tape (108.7 tok/s decode, 145.6 tok/s prefill on M5) & Vulkan Tape (41.7 tok/s decode, 53.0 tok/s prefill on AMD 680M)"
 
 [models."bienenelfe-mini".hf]

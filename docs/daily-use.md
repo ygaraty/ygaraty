@@ -65,7 +65,7 @@ launch profiles, logs, weights and keys remain intact.
 
 ```sh
 ygaraty run qwen3.5-0.8b --name quick --wait
-ygaraty run s5-nano --name coding --wait --timeout 300
+ygaraty run qwen3.5-0.8b --name coding --wait --timeout 300
 ygaraty ps
 ygaraty api coding
 ygaraty open quick --with coding

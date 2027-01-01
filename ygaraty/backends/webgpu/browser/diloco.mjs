@@ -183,7 +183,7 @@ export class DiLoCoTrainer {
             const saved = state.moments;
             moments = momentsFrom(kind => {
                 const values = saved[kind];
-                if (Object.keys(values).some(n => !expected[n]) || kind === 'm' && Object.keys(values).length !== Object.keys(expected).length)
+                if (Object.keys(values).some(n => !expected[n]))
                     throw Error('Checkpoint model mismatch');
                 return Object.fromEntries(Object.entries(values).map(([name, raw]) => {
                     const value = unpack(raw);
@@ -236,7 +236,7 @@ export class DiLoCoTrainer {
             throw Error('Not enough local plans');
         if (!this.moments) {
             const first = stateReferences(scheduled[0]);
-            if (Object.keys(first.m).sort().join(',') !== Object.keys(base).sort().join(',') || Object.keys(first.v).some(n => !base[n]))
+            if (Object.keys(first.m).some(n => !base[n]) || Object.keys(first.v).some(n => !base[n]))
                 throw Error('Optimizer state layout changed');
             moments = momentsFrom(kind => Object.fromEntries(Object.keys(first[kind]).map(n => [n, moments[kind][n]])));
         }

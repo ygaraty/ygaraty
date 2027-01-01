@@ -87,12 +87,12 @@ def create_app(session):
     def token(request):
         return request.headers.get("Authorization", "").removeprefix("Bearer ")
 
-    async def respond(function, *args):
+    async def respond(function, *args, **kwargs):
         # Session methods already return JSON-native protocol data. Returning a
         # Response skips FastAPI's recursive object conversion; render in the
         # same worker thread so large plans do not block the event loop.
         def render():
-            return JSONResponse(function(*args))
+            return JSONResponse(function(*args, **kwargs))
 
         return await asyncio.to_thread(render)
 
@@ -128,7 +128,10 @@ def create_app(session):
                 wait_param = request.query_params.get("wait")
                 wait_s = float(wait_param) if wait_param is not None else 20.0
                 accept = request.headers.get("Accept", "")
-                if tensor_transport.CONTENT_TYPE in accept:
+                if (
+                    tensor_transport.CONTENT_TYPE in accept
+                    or tensor_transport.CONTENT_TYPE_STREAM in accept
+                ):
                     media_type, content = await asyncio.to_thread(
                         session.assignment_frame, worker, auth, wait_seconds=wait_s
                     )
@@ -139,6 +142,15 @@ def create_app(session):
                 return Response(content, media_type="application/json")
             if action == "result":
                 content_type = request.headers.get("Content-Type", "")
+                if content_type.startswith(tensor_transport.CONTENT_TYPE_STREAM):
+                    frame = await raw_body(request, tensor_transport.MAX_STREAM)
+                    return await respond(
+                        session.submit_frame,
+                        worker,
+                        auth,
+                        frame,
+                        content_type=content_type,
+                    )
                 if content_type.startswith(tensor_transport.CONTENT_TYPE):
                     frame = await raw_body(request, tensor_transport.MAX_FRAME)
                     return await respond(

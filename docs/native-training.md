@@ -184,22 +184,21 @@ not destroy cloud rentals.
 
 ### GPU-resident local training
 
-Supported ConvNet rounds now execute the Tape/compiler graph on GPU across all
-local steps. Weights and optimizer moments upload once per round; only batch
-constants upload for each step. Forward/backward intermediates stay on-device,
-and scratch buffers are reused after their last reader.
+Supported rounds — including Llama/Causal LM, Encoder-Decoder, ConvNet, MLP, and
+multi-loss recipes — execute the compiled `ShapeTape` graph fully GPU-resident
+across all local steps. Weights and optimizer moments upload once per round;
+only per-step batch constants upload for each step. Forward/backward
+intermediates stay on-device, and scratch buffers are reused after their last
+reader.
 
 One final readback retrieves losses, weights and optimizer state. The trainer
 publishes them only after the complete round succeeds. Cancellation, device loss
 or a nonfinite intermediate leaves the previous checkpoint unchanged. Global
 rebasing, outer DiLoCo updates and held-out evaluation retain their existing path.
 
-Convolutions retain FP32 arithmetic. Dense, elementwise, loss and optimizer
-operations use compensated FP32 pairs. The executor accepts bounded portable
-plans: at most 20,000 tasks, 64 MiB of input uploads and 64 MiB of uniform metadata
-per round, with a 256 MiB tensor-buffer arena. Unsupported operations or oversized
-plans take the existing per-step path before GPU execution starts; execution
-errors fail the round rather than silently switching arithmetic.
+WebGPU provides two resident paths in `resident_training.mts`:
+- **Single-source `f32` arena path (`training_wgsl_generated.mjs`):** generated from `ygaraty/backends/native/training/kernel_codegen.py` alongside Metal, Vulkan, and HIP. Covers all 37 point/norm/RoPE/MHA/dropout/optimizer ops, 8 conv/pool ops, and 16×16 tiled `matmul` in a single unified `f32` arena buffer (up to 512 MiB / device `maxStorageBufferBindingSize`, 100,000 tasks, 2D dispatch grids) with 1 GPU submission and 1 readback per round.
+- **Compensated `vec2<f32>` path:** retained for legacy compensated ConvNet parity (`arithmetic === 'compensated'`, bounded to 20,000 tasks, 64 MiB uploads, 256 MiB arena). Unsupported operations or oversized plans fall back cleanly before GPU execution starts; execution errors fail the round rather than silently switching arithmetic.
 
 ```sh
 PYTHONPATH=. python tools/check_resident_training.py --output /tmp/resident-check.json
@@ -361,23 +360,29 @@ and reproduction commands.
 
 ### CLI subcommands (`ygaraty train`)
 
-All native Metal/Vulkan training paths are wired directly into the `ygaraty train` CLI:
+All native Metal/Vulkan/HIP/CPU and browser WebGPU training paths are wired directly into the `ygaraty train` CLI:
 
 ```bash
-# 1. Join an HTTP DiLoCo session natively on Metal/Vulkan (no Deno/Chromium)
-ygaraty train contribute --url http://192.168.1.10:8000 --token <JOIN_TOKEN> --mixed-precision
+# 1. Host an HTTP DiLoCo session for ANY recipe (browser WebGPU + native contributors)
+ygaraty train serve --recipe recipes/llama_tiny.py --corpus ./data --num-workers 2 --rounds 10 --local-steps 8 --open-browser
 
-# 2. Run compiled-schedule Transformer DiLoCo over chunked f16le YGT1 TCP
-ygaraty train diloco --tier 30m --workers 3 --rounds 4 --local-steps 16 --wire-dtype f16le
-ygaraty train diloco --worker --host 192.168.1.10 --port 19800 --tier 30m --local-steps 40
+# Join natively on Metal / Vulkan / HIP / CPU alongside browser WebGPU tabs:
+ygaraty train contribute --url http://192.168.1.10:8766 --token <JOIN_TOKEN> --mixed-precision --backend auto
 
-# 3. Emit an Alpa-style (TP, 1F1B uneven layer split, DiLoCo islands) plan
-ygaraty train plan --spec 300m --stage-capacities 3.1,1.6,1.0
+# 2. Run recipe-agnostic DiLoCo over raw chunked f16le YGT1 TCP (zero HTTP)
+ygaraty train --recipe recipes/llama_tiny.py --distribution diloco --workers 3 --rounds 4 --local-steps 16 --wire-dtype f16le --corpus ./data
+ygaraty train --recipe recipes/llama_tiny.py --distribution diloco --worker --host 192.168.1.10 --port 19800 --local-steps 40
 
-# 4. Run a 3-stage heterogeneous 1F1B Pipeline Transformer (Metal -> Vulkan -> Metal)
-ygaraty train pipeline --spec 300m --stage 0 --num-stages 3 --layer-split 12,7,5 --next-port 19826
-ygaraty train pipeline --spec 300m --stage 2 --num-stages 3 --layer-split 12,7,5 --prev-port 19827
-ygaraty train pipeline --spec 300m --stage 1 --num-stages 3 --layer-split 12,7,5 --prev-host <S0_IP> --prev-port 19826 --next-host <S2_IP> --next-port 19827
+# Works with .npz arrays, image datasets, or --synthetic too:
+ygaraty train --recipe recipes/convnet_fashion_mnist.json --distribution diloco --workers 2 --rounds 4 --dataset fashion-mnist
+
+# 3. Emit an Alpa or generic ShapeTape placement plan for any recipe
+ygaraty train plan --recipe recipes/causal_lm_100m.json --stage-capacities 3.1,1.6,1.0
+
+# 4. Run a 3-stage heterogeneous 1F1B Pipeline (Metal -> Vulkan -> Metal)
+ygaraty train --recipe recipes/causal_lm_100m.json --distribution pipeline --stage 0 --num-stages 3 --layer-split 6,4,2 --next-port 19826
+ygaraty train --recipe recipes/causal_lm_100m.json --distribution pipeline --stage 2 --num-stages 3 --layer-split 6,4,2 --prev-port 19827
+ygaraty train --recipe recipes/causal_lm_100m.json --distribution pipeline --stage 1 --num-stages 3 --layer-split 6,4,2 --prev-host <S0_IP> --prev-port 19826 --next-host <S2_IP> --next-port 19827
 ```
 
 ### Regularization, Gradient Clipping, Cross-Attention & Encoder-Decoder Core
