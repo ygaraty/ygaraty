@@ -19,7 +19,18 @@ typedef YGViewDesc YGView;
 __device__ __forceinline__ uint32_t at_view(YGView v, uint32_t r, uint32_t col) {
     uint32_t rr = (v.rows == 1u) ? 0u : r;
     uint32_t cc = (v.cols == 1u) ? 0u : col;
-    return v.offset + rr * v.stride + cc;
+    return v.offset + rr * (v.stride & 0x7FFFFFFFu) + cc;
+}
+
+__device__ __forceinline__ float load_view(const float *arena, YGView v, uint32_t r, uint32_t col) {
+    uint32_t rr = (v.rows == 1u) ? 0u : r;
+    uint32_t cc = (v.cols == 1u) ? 0u : col;
+    uint32_t st = v.stride & 0x7FFFFFFFu;
+    if ((v.stride & 0x80000000u) != 0u) {
+        const __half *h = reinterpret_cast<const __half *>(arena + v.offset);
+        return __half2float(h[rr * st + cc]);
+    }
+    return arena[v.offset + rr * st + cc];
 }
 
 __device__ __forceinline__ void store_checked(
@@ -28,13 +39,21 @@ __device__ __forceinline__ void store_checked(
     if (!isfinite(val)) {
         atomicExch(fault, 1u);
     }
-    arena[dest.offset + r * dest.stride + col] = val;
+    uint32_t st = dest.stride & 0x7FFFFFFFu;
+    if ((dest.stride & 0x80000000u) != 0u) {
+        __half *h = reinterpret_cast<__half *>(arena + dest.offset);
+        h[r * st + col] = __float2half(fminf(fmaxf(val, -65504.0f), 65504.0f));
+    } else {
+        arena[dest.offset + r * st + col] = val;
+    }
 }
 
-__global__ void cast_f32_to_bf16(const float *src, rocblas_bfloat16 *dst, uint32_t src_off, uint32_t dst_off, uint32_t count) {
+__global__ void cast_view_to_bf16(const float *arena, YGView v, rocblas_bfloat16 *dst, uint32_t dst_off, uint32_t count) {
     uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
     if (gid < count) {
-        dst[dst_off + gid] = rocblas_bfloat16(src[src_off + gid]);
+        uint32_t r = gid / v.cols;
+        uint32_t c = gid % v.cols;
+        dst[dst_off + gid] = rocblas_bfloat16(load_view(arena, v, r, c));
     }
 }
 
@@ -46,7 +65,7 @@ __global__ void emb_bwd_scatter_f32(float *arena, YGPointDims d, const uint32_t 
     uint32_t col = gid % d.a.cols;
     uint32_t tok = targets[d.targets_offset + r];
     if (tok < d.dest.rows) {
-        atomicAdd(&arena[d.dest.offset + tok * d.dest.stride + col], arena[at_view(d.a, r, col)]);
+        atomicAdd(&arena[d.dest.offset + tok * d.dest.stride + col], load_view(arena, d.a, r, col));
     }
 }
 
@@ -58,7 +77,7 @@ __global__ void sum_sq_multi_f32(float *arena, YGPointDims d, uint32_t *fault) {
     uint32_t stride = gridDim.x * 256u;
     float acc = 0.0f;
     for (uint32_t idx = blockIdx.x * 256u + tid; idx < total; idx += stride) {
-        float x = arena[at_view(d.a, idx / cols, idx % cols)];
+        float x = load_view(arena, d.a, idx / cols, idx % cols);
         acc += x * x;
     }
     s0[tid] = acc;
@@ -81,7 +100,7 @@ __global__ void ln_bwd_dgamma_multi_f32(float *arena, YGPointDims d, uint32_t *f
     float acc = 0.0f;
     for (uint32_t r = blockIdx.x; r < d.a.rows; r += gridDim.x) {
         float sum = 0.0f;
-        for (uint32_t j = tid; j < cols; j += 256u) sum += arena[at_view(d.a, r, j)];
+        for (uint32_t j = tid; j < cols; j += 256u) sum += load_view(arena, d.a, r, j);
         s0[tid] = sum;
         __syncthreads();
         for (uint32_t off = 128u; off > 0u; off >>= 1u) {
@@ -92,7 +111,7 @@ __global__ void ln_bwd_dgamma_multi_f32(float *arena, YGPointDims d, uint32_t *f
         __syncthreads();
         float vsum = 0.0f;
         for (uint32_t j = tid; j < cols; j += 256u) {
-            float diff = arena[at_view(d.a, r, j)] - mean;
+            float diff = load_view(arena, d.a, r, j) - mean;
             vsum += diff * diff;
         }
         s0[tid] = vsum;
@@ -104,8 +123,8 @@ __global__ void ln_bwd_dgamma_multi_f32(float *arena, YGPointDims d, uint32_t *f
         float inv = rsqrtf(s0[0] / float(cols) + d.p3);
         __syncthreads();
         if (col < cols) {
-            float norm = (arena[at_view(d.a, r, col)] - mean) * inv;
-            acc += arena[at_view(d.c, r, col)] * norm;
+            float norm = (load_view(arena, d.a, r, col) - mean) * inv;
+            acc += load_view(arena, d.c, r, col) * norm;
         }
     }
     if (col < cols) {
@@ -119,7 +138,7 @@ __global__ void ln_bwd_dbeta_multi_f32(float *arena, YGPointDims d, uint32_t *fa
     if (col >= d.c.cols) return;
     float acc = 0.0f;
     for (uint32_t r = blockIdx.x; r < d.c.rows; r += gridDim.x) {
-        acc += arena[at_view(d.c, r, col)];
+        acc += load_view(arena, d.c, r, col);
     }
     if (!isfinite(acc)) atomicExch(fault, 1u);
     atomicAdd(&arena[d.dest.offset + col], acc);
@@ -135,7 +154,7 @@ __global__ void ce_fwd_row_f32(float *arena, YGPointDims d, uint32_t *fault, con
     if (target_id == d.ignore_index) return;
     float hi = -INFINITY;
     for (uint32_t j = tid; j < cols; j += 256u) {
-        float x = arena[at_view(d.a, r, j)];
+        float x = load_view(arena, d.a, r, j);
         if (x > hi) hi = x;
     }
     s0[tid] = hi;
@@ -148,7 +167,7 @@ __global__ void ce_fwd_row_f32(float *arena, YGPointDims d, uint32_t *fault, con
     __syncthreads();
     float se = 0.0f, sx = 0.0f;
     for (uint32_t j = tid; j < cols; j += 256u) {
-        float x = arena[at_view(d.a, r, j)] - highest;
+        float x = load_view(arena, d.a, r, j) - highest;
         se += expf(x);
         sx += x;
     }
@@ -164,7 +183,7 @@ __global__ void ce_fwd_row_f32(float *arena, YGPointDims d, uint32_t *fault, con
     }
     if (tid == 0u) {
         float logtotal = logf(s0[0]);
-        float target_loss = logtotal - (arena[at_view(d.a, r, target_id)] - highest);
+        float target_loss = logtotal - (load_view(arena, d.a, r, target_id) - highest);
         float smooth_loss = logtotal - s1[0] / float(cols);
         float row_loss = ((1.0f - d.p0) * target_loss + d.p0 * smooth_loss) / float(d.count);
         if (!isfinite(row_loss)) atomicExch(fault, 1u);
@@ -178,7 +197,7 @@ __global__ void matmul_fallback_f32(float *arena, YGPointDims d, uint32_t *fault
     if (row >= d.m || col >= d.n) return;
     float acc = 0.0f;
     for (uint32_t kk = 0u; kk < d.k; kk++) {
-        acc += arena[at_view(d.a, row, kk)] * arena[at_view(d.b, kk, col)];
+        acc += load_view(arena, d.a, row, kk) * load_view(arena, d.b, kk, col);
     }
     store_checked(arena, d.dest, row, col, acc, fault);
 }
@@ -193,17 +212,17 @@ __global__ void point_f32(float *arena, YGPointDims d, uint32_t *fault, const ui
     uint32_t op = d.op;
 
     if (op == 6u) {
-        value = arena[at_view(d.a, col, row)];
+        value = load_view(arena, d.a, col, row);
     } else if (op == 7u || op == 8u) {
         for (uint32_t r = 0u; r < d.a.rows; r++) {
             for (uint32_t j = 0u; j < d.a.cols; j++) {
-                float x = arena[at_view(d.a, r, j)];
+                float x = load_view(arena, d.a, r, j);
                 value += (op == 8u) ? (x * x) : x;
             }
         }
     } else if (op == 9u) {
         for (uint32_t r = 0u; r < d.a.rows; r++) {
-            value += arena[at_view(d.a, r, col)];
+            value += load_view(arena, d.a, r, col);
         }
     } else if (op == 14u || op == 15u) {
         uint32_t first = (op == 15u) ? row : 0u;
@@ -211,127 +230,132 @@ __global__ void point_f32(float *arena, YGPointDims d, uint32_t *fault, const ui
         for (uint32_t r = first; r < last; r++) {
             uint32_t target_id = targets[d.targets_offset + r];
             if (target_id == d.ignore_index) continue;
-            float highest = arena[at_view(d.a, r, 0u)];
+            float highest = load_view(arena, d.a, r, 0u);
             for (uint32_t j = 1u; j < d.a.cols; j++) {
-                float x = arena[at_view(d.a, r, j)];
+                float x = load_view(arena, d.a, r, j);
                 if (x > highest) highest = x;
             }
             float sum_exp = 0.0f;
             float sum_x = 0.0f;
             for (uint32_t j = 0u; j < d.a.cols; j++) {
-                float x = arena[at_view(d.a, r, j)] - highest;
+                float x = load_view(arena, d.a, r, j) - highest;
                 sum_exp += expf(x);
                 sum_x += x;
             }
             if (op == 14u) {
                 float logtotal = logf(sum_exp);
-                float target_loss = logtotal - (arena[at_view(d.a, r, target_id)] - highest);
+                float target_loss = logtotal - (load_view(arena, d.a, r, target_id) - highest);
                 float smooth_loss = logtotal - sum_x / float(d.a.cols);
                 value += (1.0f - d.p0) * target_loss + d.p0 * smooth_loss;
             } else {
-                float prob = expf(arena[at_view(d.a, r, col)] - highest) / sum_exp;
+                float prob = expf(load_view(arena, d.a, r, col) - highest) / sum_exp;
                 float g = prob - d.p0 / float(d.a.cols);
                 if (col == target_id) g -= (1.0f - d.p0);
-                value = g * arena[at_view(d.b, 0u, 0u)];
+                value = g * load_view(arena, d.b, 0u, 0u);
             }
         }
         value /= float(d.count);
     } else if (op == 18u) {
         float highest = -INFINITY;
         for (uint32_t j = 0u; j < d.a.cols; j++) {
-            float x = arena[at_view(d.a, row, j)];
+            float x = load_view(arena, d.a, row, j);
             if (x > highest) highest = x;
         }
         float sum_exp = 0.0f;
         for (uint32_t j = 0u; j < d.a.cols; j++) {
-            sum_exp += expf(arena[at_view(d.a, row, j)] - highest);
+            sum_exp += expf(load_view(arena, d.a, row, j) - highest);
         }
-        value = expf(arena[at_view(d.a, row, col)] - highest) / sum_exp;
+        value = expf(load_view(arena, d.a, row, col) - highest) / sum_exp;
     } else if (op == 19u) {
         float dotv = 0.0f;
         for (uint32_t j = 0u; j < d.a.cols; j++) {
-            dotv += arena[at_view(d.a, row, j)] * arena[at_view(d.b, row, j)];
+            dotv += load_view(arena, d.a, row, j) * load_view(arena, d.b, row, j);
         }
-        value = arena[at_view(d.a, row, col)] * (arena[at_view(d.b, row, col)] - dotv);
+        value = load_view(arena, d.a, row, col) * (load_view(arena, d.b, row, col) - dotv);
     } else if (op == 20u) {
         float mean = 0.0f;
-        for (uint32_t j = 0u; j < d.a.cols; j++) mean += arena[at_view(d.a, row, j)];
+        for (uint32_t j = 0u; j < d.a.cols; j++) mean += load_view(arena, d.a, row, j);
         mean /= float(d.a.cols);
         float var = 0.0f;
         for (uint32_t j = 0u; j < d.a.cols; j++) {
-            float diff = arena[at_view(d.a, row, j)] - mean;
+            float diff = load_view(arena, d.a, row, j) - mean;
             var += diff * diff;
         }
         float inv = rsqrtf(var / float(d.a.cols) + d.p3);
-        float norm = (arena[at_view(d.a, row, col)] - mean) * inv;
-        value = norm * arena[at_view(d.b, 0u, col)] + arena[at_view(d.c, 0u, col)];
+        float norm = (load_view(arena, d.a, row, col) - mean) * inv;
+        value = norm * load_view(arena, d.b, 0u, col) + load_view(arena, d.c, 0u, col);
     } else if (op == 21u) {
         if (d.aux_index == 2u) {
-            for (uint32_t r = 0u; r < d.c.rows; r++) value += arena[at_view(d.c, r, col)];
+            for (uint32_t r = 0u; r < d.c.rows; r++) value += load_view(arena, d.c, r, col);
         } else if (d.aux_index == 1u) {
             for (uint32_t r = 0u; r < d.a.rows; r++) {
                 float mean = 0.0f;
-                for (uint32_t j = 0u; j < d.a.cols; j++) mean += arena[at_view(d.a, r, j)];
+                for (uint32_t j = 0u; j < d.a.cols; j++) mean += load_view(arena, d.a, r, j);
                 mean /= float(d.a.cols);
                 float var = 0.0f;
                 for (uint32_t j = 0u; j < d.a.cols; j++) {
-                    float diff = arena[at_view(d.a, r, j)] - mean;
+                    float diff = load_view(arena, d.a, r, j) - mean;
                     var += diff * diff;
                 }
                 float inv = rsqrtf(var / float(d.a.cols) + d.p3);
-                float norm = (arena[at_view(d.a, r, col)] - mean) * inv;
-                value += arena[at_view(d.c, r, col)] * norm;
+                float norm = (load_view(arena, d.a, r, col) - mean) * inv;
+                value += load_view(arena, d.c, r, col) * norm;
             }
         } else {
             float mean = 0.0f;
-            for (uint32_t j = 0u; j < d.a.cols; j++) mean += arena[at_view(d.a, row, j)];
+            for (uint32_t j = 0u; j < d.a.cols; j++) mean += load_view(arena, d.a, row, j);
             mean /= float(d.a.cols);
             float var = 0.0f;
             for (uint32_t j = 0u; j < d.a.cols; j++) {
-                float diff = arena[at_view(d.a, row, j)] - mean;
+                float diff = load_view(arena, d.a, row, j) - mean;
                 var += diff * diff;
             }
             float inv = rsqrtf(var / float(d.a.cols) + d.p3);
             float g_mean = 0.0f;
             float g_norm_mean = 0.0f;
             for (uint32_t j = 0u; j < d.a.cols; j++) {
-                float norm_j = (arena[at_view(d.a, row, j)] - mean) * inv;
-                float g_j = arena[at_view(d.c, row, j)] * arena[at_view(d.b, 0u, j)];
+                float norm_j = (load_view(arena, d.a, row, j) - mean) * inv;
+                float g_j = load_view(arena, d.c, row, j) * load_view(arena, d.b, 0u, j);
                 g_mean += g_j;
                 g_norm_mean += g_j * norm_j;
             }
             g_mean /= float(d.a.cols);
             g_norm_mean /= float(d.a.cols);
-            float norm_c = (arena[at_view(d.a, row, col)] - mean) * inv;
-            float g_c = arena[at_view(d.c, row, col)] * arena[at_view(d.b, 0u, col)];
+            float norm_c = (load_view(arena, d.a, row, col) - mean) * inv;
+            float g_c = load_view(arena, d.c, row, col) * load_view(arena, d.b, 0u, col);
             value = inv * (g_c - g_mean - norm_c * g_norm_mean);
         }
     } else if (op == 22u) {
         uint32_t tok = targets[d.targets_offset + row];
-        value = arena[at_view(d.a, tok, col)];
+        value = load_view(arena, d.a, tok, col);
     } else if (op == 23u) {
         for (uint32_t r = 0u; r < d.a.rows; r++) {
             if (targets[d.targets_offset + r] == row) {
-                value += arena[at_view(d.a, r, col)];
+                value += load_view(arena, d.a, r, col);
             }
         }
     } else if (op == 24u) {
         uint32_t seq_len = d.a.cols;
         uint32_t q_pos = row % seq_len;
-        value = (col > q_pos) ? -1e9f : arena[at_view(d.a, row, col)];
+        value = (col > q_pos) ? -1e9f : load_view(arena, d.a, row, col);
     } else if (op == 25u) {
         uint32_t T = d.count;
         uint32_t Dh = d.aux_index;
         uint32_t D = d.n;
+        uint32_t D_kv = (d.a.cols - D) / 2u;
+        uint32_t group = D / D_kv;
         uint32_t b_base = (row / T) * T;
         uint32_t q_pos = row % T;
-        uint32_t h_off = (col / Dh) * Dh;
+        uint32_t q_h = col / Dh;
+        uint32_t h_off = q_h * Dh;
+        uint32_t kv_off = (q_h / group) * Dh;
+        uint32_t d_lane = col % Dh;
         float max_s = -INFINITY;
         for (uint32_t k_pos = 0u; k_pos <= q_pos; k_pos++) {
             float dotv = 0.0f;
             uint32_t k_row = b_base + k_pos;
             for (uint32_t j = 0u; j < Dh; j++) {
-                dotv += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
+                dotv += load_view(arena, d.a, row, h_off + j) * load_view(arena, d.a, k_row, D + kv_off + j);
             }
             dotv *= d.p0;
             if (dotv > max_s) max_s = dotv;
@@ -342,29 +366,32 @@ __global__ void point_f32(float *arena, YGPointDims d, uint32_t *fault, const ui
             float dotv = 0.0f;
             uint32_t k_row = b_base + k_pos;
             for (uint32_t j = 0u; j < Dh; j++) {
-                dotv += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
+                dotv += load_view(arena, d.a, row, h_off + j) * load_view(arena, d.a, k_row, D + kv_off + j);
             }
             float w = expf(dotv * d.p0 - max_s);
             sum_e += w;
-            acc += w * arena[at_view(d.a, k_row, 2u * D + col)];
+            acc += w * load_view(arena, d.a, k_row, D + D_kv + kv_off + d_lane);
         }
         value = acc / sum_e;
     } else if (op == 26u) {
         uint32_t T = d.count;
         uint32_t Dh = d.aux_index;
         uint32_t D = d.b.cols;
-        uint32_t part = col / D;
-        uint32_t c = col % D;
+        uint32_t D_kv = (d.a.cols - D) / 2u;
+        uint32_t group = D / D_kv;
         uint32_t b_base = (row / T) * T;
         uint32_t pos = row % T;
-        uint32_t h_off = (c / Dh) * Dh;
-        if (part == 0u) {
+        if (col < D) {
+            uint32_t q_h = col / Dh;
+            uint32_t h_off = q_h * Dh;
+            uint32_t kv_off = (q_h / group) * Dh;
+            uint32_t d_lane = col % Dh;
             float max_s = -INFINITY;
             for (uint32_t k_pos = 0u; k_pos <= pos; k_pos++) {
                 float dotv = 0.0f;
                 uint32_t k_row = b_base + k_pos;
                 for (uint32_t j = 0u; j < Dh; j++) {
-                    dotv += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
+                    dotv += load_view(arena, d.a, row, h_off + j) * load_view(arena, d.a, k_row, D + kv_off + j);
                 }
                 dotv *= d.p0;
                 if (dotv > max_s) max_s = dotv;
@@ -376,8 +403,8 @@ __global__ void point_f32(float *arena, YGPointDims d, uint32_t *fault, const ui
                 float dp = 0.0f;
                 uint32_t k_row = b_base + k_pos;
                 for (uint32_t j = 0u; j < Dh; j++) {
-                    dotv += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
-                    dp += arena[at_view(d.b, row, h_off + j)] * arena[at_view(d.a, k_row, 2u * D + h_off + j)];
+                    dotv += load_view(arena, d.a, row, h_off + j) * load_view(arena, d.a, k_row, D + kv_off + j);
+                    dp += load_view(arena, d.b, row, h_off + j) * load_view(arena, d.a, k_row, D + D_kv + kv_off + j);
                 }
                 float e = expf(dotv * d.p0 - max_s);
                 sum_e += e;
@@ -390,82 +417,90 @@ __global__ void point_f32(float *arena, YGPointDims d, uint32_t *fault, const ui
                 float dp = 0.0f;
                 uint32_t k_row = b_base + k_pos;
                 for (uint32_t j = 0u; j < Dh; j++) {
-                    dotv += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
-                    dp += arena[at_view(d.b, row, h_off + j)] * arena[at_view(d.a, k_row, 2u * D + h_off + j)];
+                    dotv += load_view(arena, d.a, row, h_off + j) * load_view(arena, d.a, k_row, D + kv_off + j);
+                    dp += load_view(arena, d.b, row, h_off + j) * load_view(arena, d.a, k_row, D + D_kv + kv_off + j);
                 }
                 float p = expf(dotv * d.p0 - max_s) / sum_e;
                 float ds = p * (dp - d_mean) * d.p0;
-                acc += ds * arena[at_view(d.a, k_row, D + c)];
+                acc += ds * load_view(arena, d.a, k_row, D + kv_off + d_lane);
             }
             value = acc;
         } else {
+            uint32_t part = (col < D + D_kv) ? 1u : 2u;
+            uint32_t kv_c = (part == 1u) ? (col - D) : (col - D - D_kv);
+            uint32_t kv_h = kv_c / Dh;
+            uint32_t kv_off = kv_h * Dh;
+            uint32_t d_lane = kv_c % Dh;
             float acc = 0.0f;
-            for (uint32_t q_pos = pos; q_pos < T; q_pos++) {
-                uint32_t q_row = b_base + q_pos;
-                float max_s = -INFINITY;
-                for (uint32_t kp = 0u; kp <= q_pos; kp++) {
-                    float dotv = 0.0f;
-                    uint32_t kr = b_base + kp;
-                    for (uint32_t j = 0u; j < Dh; j++) {
-                        dotv += arena[at_view(d.a, q_row, h_off + j)] * arena[at_view(d.a, kr, D + h_off + j)];
-                    }
-                    dotv *= d.p0;
-                    if (dotv > max_s) max_s = dotv;
-                }
-                float sum_e = 0.0f;
-                float sum_ep = 0.0f;
-                float s_pos = 0.0f;
-                float dp_pos = 0.0f;
-                for (uint32_t kp = 0u; kp <= q_pos; kp++) {
-                    float dotv = 0.0f;
-                    float dp = 0.0f;
-                    uint32_t kr = b_base + kp;
-                    for (uint32_t j = 0u; j < Dh; j++) {
-                        dotv += arena[at_view(d.a, q_row, h_off + j)] * arena[at_view(d.a, kr, D + h_off + j)];
-                        if (part == 1u) {
-                            dp += arena[at_view(d.b, q_row, h_off + j)] * arena[at_view(d.a, kr, 2u * D + h_off + j)];
+            for (uint32_t g = 0u; g < group; g++) {
+                uint32_t h_off = (kv_h * group + g) * Dh;
+                for (uint32_t q_pos = pos; q_pos < T; q_pos++) {
+                    uint32_t q_row = b_base + q_pos;
+                    float max_s = -INFINITY;
+                    for (uint32_t kp = 0u; kp <= q_pos; kp++) {
+                        float dotv = 0.0f;
+                        uint32_t kr = b_base + kp;
+                        for (uint32_t j = 0u; j < Dh; j++) {
+                            dotv += load_view(arena, d.a, q_row, h_off + j) * load_view(arena, d.a, kr, D + kv_off + j);
                         }
+                        dotv *= d.p0;
+                        if (dotv > max_s) max_s = dotv;
                     }
-                    float s = dotv * d.p0;
-                    float e = expf(s - max_s);
-                    sum_e += e;
-                    if (part == 1u) sum_ep += e * dp;
-                    if (kp == pos) { s_pos = s; dp_pos = dp; }
-                }
-                float p_pos = expf(s_pos - max_s) / sum_e;
-                if (part == 2u) {
-                    acc += p_pos * arena[at_view(d.b, q_row, c)];
-                } else {
-                    float ds = p_pos * (dp_pos - sum_ep / sum_e) * d.p0;
-                    acc += ds * arena[at_view(d.a, q_row, c)];
+                    float sum_e = 0.0f;
+                    float sum_ep = 0.0f;
+                    float s_pos = 0.0f;
+                    float dp_pos = 0.0f;
+                    for (uint32_t kp = 0u; kp <= q_pos; kp++) {
+                        float dotv = 0.0f;
+                        float dp = 0.0f;
+                        uint32_t kr = b_base + kp;
+                        for (uint32_t j = 0u; j < Dh; j++) {
+                            dotv += load_view(arena, d.a, q_row, h_off + j) * load_view(arena, d.a, kr, D + kv_off + j);
+                            if (part == 1u) {
+                                dp += load_view(arena, d.b, q_row, h_off + j) * load_view(arena, d.a, kr, D + D_kv + kv_off + j);
+                            }
+                        }
+                        float s = dotv * d.p0;
+                        float e = expf(s - max_s);
+                        sum_e += e;
+                        if (part == 1u) sum_ep += e * dp;
+                        if (kp == pos) { s_pos = s; dp_pos = dp; }
+                    }
+                    float p_pos = expf(s_pos - max_s) / sum_e;
+                    if (part == 2u) {
+                        acc += p_pos * load_view(arena, d.b, q_row, h_off + d_lane);
+                    } else {
+                        float ds = p_pos * (dp_pos - sum_ep / sum_e) * d.p0;
+                        acc += ds * load_view(arena, d.a, q_row, h_off + d_lane);
+                    }
                 }
             }
             value = acc;
         }
     } else {
-        float x = arena[at_view(d.a, row, col)];
+        float x = load_view(arena, d.a, row, col);
         if (op == 0u) value = x;
-        else if (op == 1u) value = x + arena[at_view(d.b, row, col)];
-        else if (op == 2u) value = x * arena[at_view(d.b, row, col)];
+        else if (op == 1u) value = x + load_view(arena, d.b, row, col);
+        else if (op == 2u) value = x * load_view(arena, d.b, row, col);
         else if (op == 3u) value = x * d.p0;
         else if (op == 4u) value = (x > 0.0f) ? x : 0.0f;
-        else if (op == 5u) value = (x > 0.0f) ? arena[at_view(d.b, row, col)] : 0.0f;
+        else if (op == 5u) value = (x > 0.0f) ? load_view(arena, d.b, row, col) : 0.0f;
         else if (op == 10u) value = 1.0f / (sqrtf(x) + d.p3);
-        else if (op == 11u) value = d.p1 * x + (1.0f - d.p1) * arena[at_view(d.b, row, col)];
+        else if (op == 11u) value = d.p1 * x + (1.0f - d.p1) * load_view(arena, d.b, row, col);
         else if (op == 12u) {
-            float y = arena[at_view(d.b, row, col)];
+            float y = load_view(arena, d.b, row, col);
             value = d.p2 * x + (1.0f - d.p2) * y * y;
         } else if (op == 13u) {
-            float mean = arena[at_view(d.b, row, col)] / d.p4;
-            float variance = arena[at_view(d.c, row, col)] / d.p5;
+            float mean = load_view(arena, d.b, row, col) / d.p4;
+            float variance = load_view(arena, d.c, row, col) / d.p5;
             float w_dec = (d.p1 > 0.0f) ? (x * (1.0f - d.p0 * d.p1)) : x;
             value = w_dec - (d.p0 * mean) / (sqrtf(variance) + d.p3);
         } else if (op == 16u) {
-            float norm = sqrtf(arena[at_view(d.b, 0u, 0u)]);
+            float norm = sqrtf(load_view(arena, d.b, 0u, 0u));
             float factor = (norm > d.p0) ? (d.p0 / norm) : 1.0f;
             value = x * factor;
         } else if (op == 17u) {
-            value = x - d.p0 * arena[at_view(d.b, row, col)];
+            value = x - d.p0 * load_view(arena, d.b, row, col);
         } else if (op == 27u) {
             if (d.p0 <= 0.0f) {
                 value = x;
@@ -484,40 +519,40 @@ __global__ void point_f32(float *arena, YGPointDims d, uint32_t *fault, const ui
             value = x * sig;
         } else if (op == 32u) {
             float sig = 1.0f / (1.0f + expf(-x));
-            float dy = arena[at_view(d.b, row, col)];
+            float dy = load_view(arena, d.b, row, col);
             value = dy * sig * (1.0f + x * (1.0f - sig));
         } else if (op == 33u) {
             float ms = 0.0f;
             for (uint32_t j = 0u; j < d.a.cols; j++) {
-                float v = arena[at_view(d.a, row, j)];
+                float v = load_view(arena, d.a, row, j);
                 ms += v * v;
             }
             float inv = rsqrtf(ms / float(d.a.cols) + d.p3);
-            value = x * inv * arena[at_view(d.b, 0u, col)];
+            value = x * inv * load_view(arena, d.b, 0u, col);
         } else if (op == 34u) {
             if (d.aux_index == 1u) {
                 float acc = 0.0f;
                 for (uint32_t r = 0u; r < d.a.rows; r++) {
                     float ms = 0.0f;
                     for (uint32_t j = 0u; j < d.a.cols; j++) {
-                        float v = arena[at_view(d.a, r, j)];
+                        float v = load_view(arena, d.a, r, j);
                         ms += v * v;
                     }
                     float inv = rsqrtf(ms / float(d.a.cols) + d.p3);
-                    acc += arena[at_view(d.c, r, col)] * arena[at_view(d.a, r, col)] * inv;
+                    acc += load_view(arena, d.c, r, col) * load_view(arena, d.a, r, col) * inv;
                 }
                 value = acc;
             } else {
                 float ms = 0.0f;
                 float dot = 0.0f;
                 for (uint32_t j = 0u; j < d.a.cols; j++) {
-                    float v = arena[at_view(d.a, row, j)];
+                    float v = load_view(arena, d.a, row, j);
                     ms += v * v;
-                    dot += arena[at_view(d.c, row, j)] * arena[at_view(d.b, 0u, j)] * v;
+                    dot += load_view(arena, d.c, row, j) * load_view(arena, d.b, 0u, j) * v;
                 }
                 float inv = rsqrtf(ms / float(d.a.cols) + d.p3);
                 float mean_dot = dot / float(d.a.cols);
-                float dyw = arena[at_view(d.c, row, col)] * arena[at_view(d.b, 0u, col)];
+                float dyw = load_view(arena, d.c, row, col) * load_view(arena, d.b, 0u, col);
                 value = (dyw - x * mean_dot * inv * inv) * inv;
             }
         } else if (op == 35u || op == 36u) {
@@ -532,8 +567,8 @@ __global__ void point_f32(float *arena, YGPointDims d, uint32_t *fault, const ui
             float ang = float(pos) * freq;
             float ca = cosf(ang);
             float sa = sinf(ang);
-            float x0 = arena[at_view(d.a, row, h_off + pair_i)];
-            float x1 = arena[at_view(d.a, row, h_off + pair_i + half_d)];
+            float x0 = load_view(arena, d.a, row, h_off + pair_i);
+            float x1 = load_view(arena, d.a, row, h_off + pair_i + half_d);
             if (op == 35u) {
                 value = (local_c < half_d) ? (x0 * ca - x1 * sa) : (x0 * sa + x1 * ca);
             } else {
@@ -662,8 +697,6 @@ __global__ void conv_f32(float *arena, YGConvDims d, uint32_t *fault) {
 __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const uint32_t *targets) {
     __shared__ float s0[256];
     __shared__ float s1[256];
-    __shared__ float s_lse[2048];
-    __shared__ float s_d[2048];
     uint32_t tg_id = blockIdx.x;
     uint32_t tid = threadIdx.x;
     uint32_t op = d.op;
@@ -673,7 +706,7 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
         uint32_t cols = d.a.cols;
         float acc = 0.0f;
         for (uint32_t idx = tid; idx < total; idx += 256u) {
-            float x = arena[at_view(d.a, idx / cols, idx % cols)];
+            float x = load_view(arena, d.a, idx / cols, idx % cols);
             acc += x * x;
         }
         s0[tid] = acc;
@@ -693,7 +726,7 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
             if (target_id == d.ignore_index) continue;
             float hi = -INFINITY;
             for (uint32_t j = tid; j < cols; j += 256u) {
-                float x = arena[at_view(d.a, r, j)];
+                float x = load_view(arena, d.a, r, j);
                 if (x > hi) hi = x;
             }
             s0[tid] = hi;
@@ -707,7 +740,7 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
             float se = 0.0f;
             float sx = 0.0f;
             for (uint32_t j = tid; j < cols; j += 256u) {
-                float x = arena[at_view(d.a, r, j)] - highest;
+                float x = load_view(arena, d.a, r, j) - highest;
                 se += expf(x);
                 sx += x;
             }
@@ -723,7 +756,7 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
             }
             if (tid == 0u) {
                 float logtotal = logf(s0[0]);
-                float target_loss = logtotal - (arena[at_view(d.a, r, target_id)] - highest);
+                float target_loss = logtotal - (load_view(arena, d.a, r, target_id) - highest);
                 float smooth_loss = logtotal - s1[0] / float(cols);
                 total_loss += (1.0f - d.p0) * target_loss + d.p0 * smooth_loss;
             }
@@ -744,7 +777,7 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
         }
         float hi = -INFINITY;
         for (uint32_t j = tid; j < cols; j += 256u) {
-            float x = arena[at_view(d.a, r, j)];
+            float x = load_view(arena, d.a, r, j);
             if (x > hi) hi = x;
         }
         s0[tid] = hi;
@@ -757,7 +790,7 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
         __syncthreads();
         float se = 0.0f;
         for (uint32_t j = tid; j < cols; j += 256u) {
-            se += expf(arena[at_view(d.a, r, j)] - highest);
+            se += expf(load_view(arena, d.a, r, j) - highest);
         }
         s0[tid] = se;
         __syncthreads();
@@ -766,10 +799,10 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
             __syncthreads();
         }
         float inv_se = 1.0f / s0[0];
-        float seed_div = arena[at_view(d.b, 0u, 0u)] / float(d.count);
+        float seed_div = load_view(arena, d.b, 0u, 0u) / float(d.count);
         float smooth_term = d.p0 / float(cols);
         for (uint32_t j = tid; j < cols; j += 256u) {
-            float prob = expf(arena[at_view(d.a, r, j)] - highest) * inv_se;
+            float prob = expf(load_view(arena, d.a, r, j) - highest) * inv_se;
             float g = prob - smooth_term;
             if (j == target_id) g -= (1.0f - d.p0);
             store_checked(arena, d.dest, r, j, g * seed_div, fault);
@@ -778,7 +811,7 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
         uint32_t r = tg_id;
         uint32_t cols = d.a.cols;
         float sum = 0.0f;
-        for (uint32_t j = tid; j < cols; j += 256u) sum += arena[at_view(d.a, r, j)];
+        for (uint32_t j = tid; j < cols; j += 256u) sum += load_view(arena, d.a, r, j);
         s0[tid] = sum;
         __syncthreads();
         for (uint32_t off = 128u; off > 0u; off >>= 1u) {
@@ -789,7 +822,7 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
         __syncthreads();
         float vsum = 0.0f;
         for (uint32_t j = tid; j < cols; j += 256u) {
-            float diff = arena[at_view(d.a, r, j)] - mean;
+            float diff = load_view(arena, d.a, r, j) - mean;
             vsum += diff * diff;
         }
         s0[tid] = vsum;
@@ -800,15 +833,15 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
         }
         float inv = rsqrtf(s0[0] / float(cols) + d.p3);
         for (uint32_t j = tid; j < cols; j += 256u) {
-            float norm = (arena[at_view(d.a, r, j)] - mean) * inv;
-            float outv = norm * arena[at_view(d.b, 0u, j)] + arena[at_view(d.c, 0u, j)];
+            float norm = (load_view(arena, d.a, r, j) - mean) * inv;
+            float outv = norm * load_view(arena, d.b, 0u, j) + load_view(arena, d.c, 0u, j);
             store_checked(arena, d.dest, r, j, outv, fault);
         }
     } else if (op == 21u && d.aux_index == 0u) {
         uint32_t r = tg_id;
         uint32_t cols = d.a.cols;
         float sum = 0.0f;
-        for (uint32_t j = tid; j < cols; j += 256u) sum += arena[at_view(d.a, r, j)];
+        for (uint32_t j = tid; j < cols; j += 256u) sum += load_view(arena, d.a, r, j);
         s0[tid] = sum;
         __syncthreads();
         for (uint32_t off = 128u; off > 0u; off >>= 1u) {
@@ -819,7 +852,7 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
         __syncthreads();
         float vsum = 0.0f;
         for (uint32_t j = tid; j < cols; j += 256u) {
-            float diff = arena[at_view(d.a, r, j)] - mean;
+            float diff = load_view(arena, d.a, r, j) - mean;
             vsum += diff * diff;
         }
         s0[tid] = vsum;
@@ -833,8 +866,8 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
         float gm = 0.0f;
         float gnm = 0.0f;
         for (uint32_t j = tid; j < cols; j += 256u) {
-            float norm_j = (arena[at_view(d.a, r, j)] - mean) * inv;
-            float g_j = arena[at_view(d.c, r, j)] * arena[at_view(d.b, 0u, j)];
+            float norm_j = (load_view(arena, d.a, r, j) - mean) * inv;
+            float g_j = load_view(arena, d.c, r, j) * load_view(arena, d.b, 0u, j);
             gm += g_j;
             gnm += g_j * norm_j;
         }
@@ -851,8 +884,8 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
         float g_mean = s0[0] / float(cols);
         float g_norm_mean = s1[0] / float(cols);
         for (uint32_t j = tid; j < cols; j += 256u) {
-            float norm_c = (arena[at_view(d.a, r, j)] - mean) * inv;
-            float g_c = arena[at_view(d.c, r, j)] * arena[at_view(d.b, 0u, j)];
+            float norm_c = (load_view(arena, d.a, r, j) - mean) * inv;
+            float g_c = load_view(arena, d.c, r, j) * load_view(arena, d.b, 0u, j);
             store_checked(arena, d.dest, r, j, inv * (g_c - g_mean - norm_c * g_norm_mean), fault);
         }
     } else if (op == 21u && d.aux_index == 1u) {
@@ -861,7 +894,7 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
         float acc = 0.0f;
         for (uint32_t r = 0u; r < d.a.rows; r++) {
             float sum = 0.0f;
-            for (uint32_t j = tid; j < cols; j += 256u) sum += arena[at_view(d.a, r, j)];
+            for (uint32_t j = tid; j < cols; j += 256u) sum += load_view(arena, d.a, r, j);
             s0[tid] = sum;
             __syncthreads();
             for (uint32_t off = 128u; off > 0u; off >>= 1u) {
@@ -872,7 +905,7 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
             __syncthreads();
             float vsum = 0.0f;
             for (uint32_t j = tid; j < cols; j += 256u) {
-                float diff = arena[at_view(d.a, r, j)] - mean;
+                float diff = load_view(arena, d.a, r, j) - mean;
                 vsum += diff * diff;
             }
             s0[tid] = vsum;
@@ -884,8 +917,8 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
             float inv = rsqrtf(s0[0] / float(cols) + d.p3);
             __syncthreads();
             if (col < cols) {
-                float norm = (arena[at_view(d.a, r, col)] - mean) * inv;
-                acc += arena[at_view(d.c, r, col)] * norm;
+                float norm = (load_view(arena, d.a, r, col) - mean) * inv;
+                acc += load_view(arena, d.c, r, col) * norm;
             }
         }
         if (col < cols) {
@@ -893,31 +926,45 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
         }
     } else if (op == 25u) {
         uint32_t T = d.count;
-        uint32_t Dh = d.aux_index;
+        uint32_t Dh = d.aux_index & 0xFFFFu;
         uint32_t D = d.n;
+        uint32_t D_kv = (d.a.cols - D) / 2u;
         uint32_t H = D / Dh;
-        uint32_t b = tg_id / H;
-        uint32_t h = tg_id % H;
+        uint32_t group = D / D_kv;
+        uint32_t q_tiles = (T + 63u) >> 6u;
+        uint32_t q_tile = tg_id % q_tiles;
+        uint32_t bh = tg_id / q_tiles;
+        uint32_t b = bh / H;
+        uint32_t h = bh % H;
         uint32_t b_base = b * T;
         uint32_t h_off = h * Dh;
+        uint32_t kv_off = (h / group) * Dh;
         uint32_t row_lane = tid >> 6u;
         uint32_t d_lane = tid & 63u;
+        uint32_t d_lane1 = d_lane + 64u;
+        bool has0 = (d_lane < Dh);
+        bool has1 = (d_lane1 < Dh);
         uint32_t r0 = row_lane << 6u;
-        uint32_t steps = (T + 3u) >> 2u;
-        for (uint32_t step = 0u; step < steps; step++) {
+        uint32_t total_steps = (T + 3u) >> 2u;
+        uint32_t step_start = q_tile << 4u;
+        uint32_t step_end = min(total_steps, step_start + 16u);
+        for (uint32_t step = step_start; step < step_end; step++) {
             uint32_t q_pos = (step << 2u) + row_lane;
             bool q_valid = (q_pos < T);
             uint32_t q_row = b_base + (q_valid ? q_pos : 0u);
-            float q_val = (q_valid && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : 0.0f;
+            float q0 = (q_valid && has0) ? load_view(arena, d.a, q_row, h_off + d_lane) : 0.0f;
+            float q1 = (q_valid && has1) ? load_view(arena, d.a, q_row, h_off + d_lane1) : 0.0f;
             float m_val = -INFINITY;
             float l_val = 0.0f;
-            float o_acc = 0.0f;
+            float o_acc0 = 0.0f;
+            float o_acc1 = 0.0f;
             uint32_t max_k = min(T - 1u, (step << 2u) + 3u);
             for (uint32_t k_pos = 0u; k_pos <= max_k; k_pos++) {
                 uint32_t k_row = b_base + k_pos;
                 bool is_act = q_valid && (k_pos <= q_pos);
-                float k_val = (is_act && d_lane < Dh) ? arena[at_view(d.a, k_row, D + h_off + d_lane)] : 0.0f;
-                s0[r0 + d_lane] = q_val * k_val;
+                float k0 = (is_act && has0) ? load_view(arena, d.a, k_row, D + kv_off + d_lane) : 0.0f;
+                float k1 = (is_act && has1) ? load_view(arena, d.a, k_row, D + kv_off + d_lane1) : 0.0f;
+                s0[r0 + d_lane] = q0 * k0 + q1 * k1;
                 __syncthreads();
                 for (uint32_t off = 32u; off > 0u; off >>= 1u) {
                     if (d_lane < off) s0[r0 + d_lane] += s0[r0 + d_lane + off];
@@ -930,47 +977,74 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
                     float alpha = expf(m_val - m_new);
                     float w = expf(score - m_new);
                     l_val = l_val * alpha + w;
-                    if (d_lane < Dh) {
-                        float v_val = arena[at_view(d.a, k_row, 2u * D + h_off + d_lane)];
-                        o_acc = o_acc * alpha + w * v_val;
+                    if (has0) {
+                        float v0 = load_view(arena, d.a, k_row, D + D_kv + kv_off + d_lane);
+                        o_acc0 = o_acc0 * alpha + w * v0;
+                    }
+                    if (has1) {
+                        float v1 = load_view(arena, d.a, k_row, D + D_kv + kv_off + d_lane1);
+                        o_acc1 = o_acc1 * alpha + w * v1;
                     }
                     m_val = m_new;
                 }
             }
-            if (q_valid && d_lane < Dh) {
-                store_checked(arena, d.dest, q_row, h_off + d_lane, o_acc / l_val, fault);
+            if (q_valid && has0) {
+                store_checked(arena, d.dest, q_row, h_off + d_lane, o_acc0 / l_val, fault);
+            }
+            if (q_valid && has1) {
+                store_checked(arena, d.dest, q_row, h_off + d_lane1, o_acc1 / l_val, fault);
             }
         }
     } else if (op == 26u) {
         uint32_t T = d.count;
-        uint32_t Dh = d.aux_index;
+        uint32_t Dh = d.aux_index & 0xFFFFu;
+        uint32_t pass_id = d.aux_index >> 16u;
         uint32_t D = d.b.cols;
+        uint32_t D_kv = (d.a.cols - D) / 2u;
         uint32_t H = D / Dh;
-        uint32_t b = tg_id / H;
-        uint32_t h = tg_id % H;
-        uint32_t b_base = b * T;
-        uint32_t h_off = h * Dh;
+        uint32_t H_kv = D_kv / Dh;
+        uint32_t group = D / D_kv;
+        uint32_t tiles = (T + 63u) >> 6u;
+        uint32_t tile = tg_id % tiles;
+        uint32_t bh = tg_id / tiles;
         uint32_t row_lane = tid >> 6u;
         uint32_t d_lane = tid & 63u;
+        uint32_t d_lane1 = d_lane + 64u;
+        bool has0 = (d_lane < Dh);
+        bool has1 = (d_lane1 < Dh);
         uint32_t r0 = row_lane << 6u;
-        uint32_t steps = (T + 3u) >> 2u;
-        for (uint32_t step = 0u; step < steps; step++) {
-            uint32_t q_pos = (step << 2u) + row_lane;
-            bool q_valid = (q_pos < T);
-            uint32_t q_row = b_base + (q_valid ? q_pos : 0u);
-            float q_val = (q_valid && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : 0.0f;
-            float do_val = (q_valid && d_lane < Dh) ? arena[at_view(d.b, q_row, h_off + d_lane)] : 0.0f;
-            float m_val = -INFINITY;
-            float l_val = 0.0f;
-            float ep_val = 0.0f;
-            uint32_t max_k = min(T - 1u, (step << 2u) + 3u);
-            for (uint32_t k_pos = 0u; k_pos <= max_k; k_pos++) {
-                uint32_t k_row = b_base + k_pos;
-                bool is_act = q_valid && (k_pos <= q_pos);
-                float k_val = (is_act && d_lane < Dh) ? arena[at_view(d.a, k_row, D + h_off + d_lane)] : 0.0f;
-                float v_val = (is_act && d_lane < Dh) ? arena[at_view(d.a, k_row, 2u * D + h_off + d_lane)] : 0.0f;
-                s0[r0 + d_lane] = q_val * k_val;
-                s1[r0 + d_lane] = do_val * v_val;
+        uint32_t total_steps = (T + 3u) >> 2u;
+        uint32_t step_start = tile << 4u;
+        uint32_t step_end = min(total_steps, step_start + 16u);
+        if (pass_id == 0u) {
+            uint32_t b = bh / H;
+            uint32_t h = bh % H;
+            uint32_t b_base = b * T;
+            uint32_t h_off = h * Dh;
+            uint32_t kv_off = (h / group) * Dh;
+            uint32_t lse_base = d.k + bh * (2u * T);
+            uint32_t d_base = lse_base + T;
+            for (uint32_t step = step_start; step < step_end; step++) {
+                uint32_t q_pos = (step << 2u) + row_lane;
+                bool q_valid = (q_pos < T);
+                uint32_t q_row = b_base + (q_valid ? q_pos : 0u);
+                float q0 = (q_valid && has0) ? load_view(arena, d.a, q_row, h_off + d_lane) : 0.0f;
+                float q1 = (q_valid && has1) ? load_view(arena, d.a, q_row, h_off + d_lane1) : 0.0f;
+                float do0 = (q_valid && has0) ? load_view(arena, d.b, q_row, h_off + d_lane) : 0.0f;
+                float do1 = (q_valid && has1) ? load_view(arena, d.b, q_row, h_off + d_lane1) : 0.0f;
+                float m_val = -INFINITY;
+                float l_val = 0.0f;
+                float ep_val = 0.0f;
+                uint32_t max_k = min(T - 1u, (step << 2u) + 3u);
+                for (uint32_t k_pos = 0u; k_pos <= max_k; k_pos++) {
+                    uint32_t k_row = b_base + k_pos;
+                    bool is_act = q_valid && (k_pos <= q_pos);
+                    float k0 = (is_act && has0) ? load_view(arena, d.a, k_row, D + kv_off + d_lane) : 0.0f;
+                    float k1 = (is_act && has1) ? load_view(arena, d.a, k_row, D + kv_off + d_lane1) : 0.0f;
+                    float v0 = (is_act && has0) ? load_view(arena, d.a, k_row, D + D_kv + kv_off + d_lane) : 0.0f;
+                    float v1 = (is_act && has1) ? load_view(arena, d.a, k_row, D + D_kv + kv_off + d_lane1) : 0.0f;
+                    s0[r0 + d_lane] = q0 * k0 + q1 * k1;
+                    s1[r0 + d_lane] = do0 * v0 + do1 * v1;
                 __syncthreads();
                 for (uint32_t off = 32u; off > 0u; off >>= 1u) {
                     if (d_lane < off) {
@@ -979,32 +1053,35 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
                     }
                     __syncthreads();
                 }
-                float score = s0[r0] * d.p0;
-                float dp = s1[r0];
-                __syncthreads();
-                if (is_act) {
-                    float m_new = (score > m_val) ? score : m_val;
-                    float alpha = expf(m_val - m_new);
-                    float w = expf(score - m_new);
-                    l_val = l_val * alpha + w;
-                    ep_val = ep_val * alpha + w * dp;
-                    m_val = m_new;
+                    float score = s0[r0] * d.p0;
+                    float dp = s1[r0];
+                    __syncthreads();
+                    if (is_act) {
+                        float m_new = (score > m_val) ? score : m_val;
+                        float alpha = expf(m_val - m_new);
+                        float w = expf(score - m_new);
+                        l_val = l_val * alpha + w;
+                        ep_val = ep_val * alpha + w * dp;
+                        m_val = m_new;
+                    }
                 }
-            }
-            float lse = m_val + logf(l_val);
-            float d_mean = ep_val / l_val;
-            if (q_valid && d_lane == 0u) {
-                s_lse[q_pos] = lse;
-                s_d[q_pos] = d_mean;
-            }
-            float dq_acc = 0.0f;
-            for (uint32_t k_pos = 0u; k_pos <= max_k; k_pos++) {
-                uint32_t k_row = b_base + k_pos;
-                bool is_act = q_valid && (k_pos <= q_pos);
-                float k_val = (is_act && d_lane < Dh) ? arena[at_view(d.a, k_row, D + h_off + d_lane)] : 0.0f;
-                float v_val = (is_act && d_lane < Dh) ? arena[at_view(d.a, k_row, 2u * D + h_off + d_lane)] : 0.0f;
-                s0[r0 + d_lane] = q_val * k_val;
-                s1[r0 + d_lane] = do_val * v_val;
+                float lse = m_val + logf(l_val);
+                float d_mean = ep_val / l_val;
+                if (q_valid && d_lane == 0u) {
+                    arena[lse_base + q_pos] = lse;
+                    arena[d_base + q_pos] = d_mean;
+                }
+                float dq_acc0 = 0.0f;
+                float dq_acc1 = 0.0f;
+                for (uint32_t k_pos = 0u; k_pos <= max_k; k_pos++) {
+                    uint32_t k_row = b_base + k_pos;
+                    bool is_act = q_valid && (k_pos <= q_pos);
+                    float k0 = (is_act && has0) ? load_view(arena, d.a, k_row, D + kv_off + d_lane) : 0.0f;
+                    float k1 = (is_act && has1) ? load_view(arena, d.a, k_row, D + kv_off + d_lane1) : 0.0f;
+                    float v0 = (is_act && has0) ? load_view(arena, d.a, k_row, D + D_kv + kv_off + d_lane) : 0.0f;
+                    float v1 = (is_act && has1) ? load_view(arena, d.a, k_row, D + D_kv + kv_off + d_lane1) : 0.0f;
+                    s0[r0 + d_lane] = q0 * k0 + q1 * k1;
+                    s1[r0 + d_lane] = do0 * v0 + do1 * v1;
                 __syncthreads();
                 for (uint32_t off = 32u; off > 0u; off >>= 1u) {
                     if (d_lane < off) {
@@ -1013,36 +1090,55 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
                     }
                     __syncthreads();
                 }
-                float sc_val = s0[r0];
-                float dp_val = s1[r0];
-                __syncthreads();
-                if (is_act && d_lane < Dh) {
-                    float p = expf(sc_val * d.p0 - lse);
-                    float ds = p * (dp_val - d_mean) * d.p0;
-                    dq_acc += ds * k_val;
+                    float sc_val = s0[r0];
+                    float dp_val = s1[r0];
+                    __syncthreads();
+                    if (is_act) {
+                        float p = expf(sc_val * d.p0 - lse);
+                        float ds = p * (dp_val - d_mean) * d.p0;
+                        if (has0) dq_acc0 += ds * k0;
+                        if (has1) dq_acc1 += ds * k1;
+                    }
+                }
+                if (q_valid && has0) {
+                    store_checked(arena, d.dest, q_row, h_off + d_lane, dq_acc0, fault);
+                }
+                if (q_valid && has1) {
+                    store_checked(arena, d.dest, q_row, h_off + d_lane1, dq_acc1, fault);
                 }
             }
-            if (q_valid && d_lane < Dh) {
-                store_checked(arena, d.dest, q_row, h_off + d_lane, dq_acc, fault);
-            }
-        }
-        __syncthreads();
-        for (uint32_t step = 0u; step < steps; step++) {
-            uint32_t k_pos = (step << 2u) + row_lane;
-            bool k_valid = (k_pos < T);
-            uint32_t k_row = b_base + (k_valid ? k_pos : 0u);
-            float k_val = (k_valid && d_lane < Dh) ? arena[at_view(d.a, k_row, D + h_off + d_lane)] : 0.0f;
-            float v_val = (k_valid && d_lane < Dh) ? arena[at_view(d.a, k_row, 2u * D + h_off + d_lane)] : 0.0f;
-            float dk_acc = 0.0f;
-            float dv_acc = 0.0f;
-            uint32_t min_q = step << 2u;
-            for (uint32_t q_pos = min_q; q_pos < T; q_pos++) {
-                uint32_t q_row = b_base + q_pos;
-                bool is_act = k_valid && (q_pos >= k_pos);
-                float q_val = (is_act && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : 0.0f;
-                float do_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, q_row, h_off + d_lane)] : 0.0f;
-                s0[r0 + d_lane] = q_val * k_val;
-                s1[r0 + d_lane] = do_val * v_val;
+        } else {
+            uint32_t b = bh / H_kv;
+            uint32_t h_kv = bh % H_kv;
+            uint32_t b_base = b * T;
+            uint32_t kv_off = h_kv * Dh;
+            for (uint32_t step = step_start; step < step_end; step++) {
+                uint32_t k_pos = (step << 2u) + row_lane;
+                bool k_valid = (k_pos < T);
+                uint32_t k_row = b_base + (k_valid ? k_pos : 0u);
+                float k0 = (k_valid && has0) ? load_view(arena, d.a, k_row, D + kv_off + d_lane) : 0.0f;
+                float k1 = (k_valid && has1) ? load_view(arena, d.a, k_row, D + kv_off + d_lane1) : 0.0f;
+                float v0 = (k_valid && has0) ? load_view(arena, d.a, k_row, D + D_kv + kv_off + d_lane) : 0.0f;
+                float v1 = (k_valid && has1) ? load_view(arena, d.a, k_row, D + D_kv + kv_off + d_lane1) : 0.0f;
+                float dk_acc0 = 0.0f;
+                float dk_acc1 = 0.0f;
+                float dv_acc0 = 0.0f;
+                float dv_acc1 = 0.0f;
+                uint32_t min_q = step << 2u;
+                for (uint32_t g = 0u; g < group; g++) {
+                    uint32_t h = h_kv * group + g;
+                    uint32_t h_off = h * Dh;
+                    uint32_t lse_base = d.k + (b * H + h) * (2u * T);
+                    uint32_t d_base = lse_base + T;
+                    for (uint32_t q_pos = min_q; q_pos < T; q_pos++) {
+                        uint32_t q_row = b_base + q_pos;
+                        bool is_act = k_valid && (q_pos >= k_pos);
+                        float q0 = (is_act && has0) ? load_view(arena, d.a, q_row, h_off + d_lane) : 0.0f;
+                        float q1 = (is_act && has1) ? load_view(arena, d.a, q_row, h_off + d_lane1) : 0.0f;
+                        float do0 = (is_act && has0) ? load_view(arena, d.b, q_row, h_off + d_lane) : 0.0f;
+                        float do1 = (is_act && has1) ? load_view(arena, d.b, q_row, h_off + d_lane1) : 0.0f;
+                        s0[r0 + d_lane] = q0 * k0 + q1 * k1;
+                        s1[r0 + d_lane] = do0 * v0 + do1 * v1;
                 __syncthreads();
                 for (uint32_t off = 32u; off > 0u; off >>= 1u) {
                     if (d_lane < off) {
@@ -1051,51 +1147,77 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
                     }
                     __syncthreads();
                 }
-                float sc_val = s0[r0];
-                float dp_val = s1[r0];
-                __syncthreads();
-                if (is_act && d_lane < Dh) {
-                    float p = expf(sc_val * d.p0 - s_lse[q_pos]);
-                    float ds = p * (dp_val - s_d[q_pos]) * d.p0;
-                    dk_acc += ds * q_val;
-                    dv_acc += p * do_val;
+                        float sc_val = s0[r0];
+                        float dp_val = s1[r0];
+                        __syncthreads();
+                        if (is_act) {
+                            float p = expf(sc_val * d.p0 - arena[lse_base + q_pos]);
+                            float ds = p * (dp_val - arena[d_base + q_pos]) * d.p0;
+                            if (has0) {
+                                dk_acc0 += ds * q0;
+                                dv_acc0 += p * do0;
+                            }
+                            if (has1) {
+                                dk_acc1 += ds * q1;
+                                dv_acc1 += p * do1;
+                            }
+                        }
+                    }
                 }
-            }
-            if (k_valid && d_lane < Dh) {
-                store_checked(arena, d.dest, k_row, D + h_off + d_lane, dk_acc, fault);
-                store_checked(arena, d.dest, k_row, 2u * D + h_off + d_lane, dv_acc, fault);
+                if (k_valid && has0) {
+                    store_checked(arena, d.dest, k_row, D + kv_off + d_lane, dk_acc0, fault);
+                    store_checked(arena, d.dest, k_row, D + D_kv + kv_off + d_lane, dv_acc0, fault);
+                }
+                if (k_valid && has1) {
+                    store_checked(arena, d.dest, k_row, D + kv_off + d_lane1, dk_acc1, fault);
+                    store_checked(arena, d.dest, k_row, D + D_kv + kv_off + d_lane1, dv_acc1, fault);
+                }
             }
         }
     } else if (op == 28u) {
         uint32_t Tq = d.count;
         uint32_t Tkv = d.ignore_index;
-        uint32_t Dh = d.aux_index;
+        uint32_t Dh = d.aux_index & 0xFFFFu;
         uint32_t D = d.n;
+        uint32_t D_kv = d.b.cols / 2u;
         uint32_t H = D / Dh;
-        uint32_t b = tg_id / H;
-        uint32_t h = tg_id % H;
+        uint32_t group = D / D_kv;
+        uint32_t q_tiles = (Tq + 63u) >> 6u;
+        uint32_t q_tile = tg_id % q_tiles;
+        uint32_t bh = tg_id / q_tiles;
+        uint32_t b = bh / H;
+        uint32_t h = bh % H;
         uint32_t q_base = b * Tq;
         uint32_t kv_base = b * Tkv;
         uint32_t h_off = h * Dh;
+        uint32_t kv_off = (h / group) * Dh;
         uint32_t row_lane = tid >> 6u;
         uint32_t d_lane = tid & 63u;
+        uint32_t d_lane1 = d_lane + 64u;
+        bool has0 = (d_lane < Dh);
+        bool has1 = (d_lane1 < Dh);
         uint32_t r0 = row_lane << 6u;
-        uint32_t steps = (Tq + 3u) >> 2u;
+        uint32_t total_steps = (Tq + 3u) >> 2u;
+        uint32_t step_start = q_tile << 4u;
+        uint32_t step_end = min(total_steps, step_start + 16u);
         bool use_mask = (d.targets_offset != 0xFFFFFFFFu);
-        for (uint32_t step = 0u; step < steps; step++) {
+        for (uint32_t step = step_start; step < step_end; step++) {
             uint32_t q_pos = (step << 2u) + row_lane;
             bool q_valid = (q_pos < Tq);
             uint32_t q_row = q_base + (q_valid ? q_pos : 0u);
-            float q_val = (q_valid && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : 0.0f;
+            float q0 = (q_valid && has0) ? load_view(arena, d.a, q_row, h_off + d_lane) : 0.0f;
+            float q1 = (q_valid && has1) ? load_view(arena, d.a, q_row, h_off + d_lane1) : 0.0f;
             float m_val = -INFINITY;
             float l_val = 0.0f;
-            float o_acc = 0.0f;
+            float o_acc0 = 0.0f;
+            float o_acc1 = 0.0f;
             for (uint32_t k_pos = 0u; k_pos < Tkv; k_pos++) {
                 uint32_t k_row = kv_base + k_pos;
                 bool k_pad = use_mask && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
                 bool is_act = q_valid && !k_pad;
-                float k_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, k_row, h_off + d_lane)] : 0.0f;
-                s0[r0 + d_lane] = q_val * k_val;
+                float k0 = (is_act && has0) ? load_view(arena, d.b, k_row, kv_off + d_lane) : 0.0f;
+                float k1 = (is_act && has1) ? load_view(arena, d.b, k_row, kv_off + d_lane1) : 0.0f;
+                s0[r0 + d_lane] = q0 * k0 + q1 * k1;
                 __syncthreads();
                 for (uint32_t off = 32u; off > 0u; off >>= 1u) {
                     if (d_lane < off) s0[r0 + d_lane] += s0[r0 + d_lane + off];
@@ -1108,39 +1230,59 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
                     float alpha = expf(m_val - m_new);
                     float w = expf(score - m_new);
                     l_val = l_val * alpha + w;
-                    if (d_lane < Dh) {
-                        float v_val = arena[at_view(d.b, k_row, D + h_off + d_lane)];
-                        o_acc = o_acc * alpha + w * v_val;
+                    if (has0) {
+                        float v0 = load_view(arena, d.b, k_row, D_kv + kv_off + d_lane);
+                        o_acc0 = o_acc0 * alpha + w * v0;
+                    }
+                    if (has1) {
+                        float v1 = load_view(arena, d.b, k_row, D_kv + kv_off + d_lane1);
+                        o_acc1 = o_acc1 * alpha + w * v1;
                     }
                     m_val = m_new;
                 }
             }
-            if (q_valid && d_lane < Dh) {
-                store_checked(arena, d.dest, q_row, h_off + d_lane, o_acc / l_val, fault);
+            if (q_valid && has0) {
+                store_checked(arena, d.dest, q_row, h_off + d_lane, o_acc0 / l_val, fault);
+            }
+            if (q_valid && has1) {
+                store_checked(arena, d.dest, q_row, h_off + d_lane1, o_acc1 / l_val, fault);
             }
         }
     } else if (op == 29u) {
         uint32_t Tq = d.count;
         uint32_t Tkv = d.ignore_index;
-        uint32_t Dh = d.aux_index;
+        uint32_t Dh = d.aux_index & 0xFFFFu;
         uint32_t D = d.n;
+        uint32_t D_kv = d.b.cols / 2u;
         uint32_t H = D / Dh;
-        uint32_t b = tg_id / H;
-        uint32_t h = tg_id % H;
+        uint32_t group = D / D_kv;
+        uint32_t q_tiles = (Tq + 63u) >> 6u;
+        uint32_t q_tile = tg_id % q_tiles;
+        uint32_t bh = tg_id / q_tiles;
+        uint32_t b = bh / H;
+        uint32_t h = bh % H;
         uint32_t q_base = b * Tq;
         uint32_t kv_base = b * Tkv;
         uint32_t h_off = h * Dh;
+        uint32_t kv_off = (h / group) * Dh;
         uint32_t row_lane = tid >> 6u;
         uint32_t d_lane = tid & 63u;
+        uint32_t d_lane1 = d_lane + 64u;
+        bool has0 = (d_lane < Dh);
+        bool has1 = (d_lane1 < Dh);
         uint32_t r0 = row_lane << 6u;
-        uint32_t steps = (Tq + 3u) >> 2u;
+        uint32_t total_steps = (Tq + 3u) >> 2u;
+        uint32_t step_start = q_tile << 4u;
+        uint32_t step_end = min(total_steps, step_start + 16u);
         bool use_mask = (d.targets_offset != 0xFFFFFFFFu);
-        for (uint32_t step = 0u; step < steps; step++) {
+        for (uint32_t step = step_start; step < step_end; step++) {
             uint32_t q_pos = (step << 2u) + row_lane;
             bool q_valid = (q_pos < Tq);
             uint32_t q_row = q_base + (q_valid ? q_pos : 0u);
-            float q_val = (q_valid && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : 0.0f;
-            float do_val = (q_valid && d_lane < Dh) ? arena[at_view(d.c, q_row, h_off + d_lane)] : 0.0f;
+            float q0 = (q_valid && has0) ? load_view(arena, d.a, q_row, h_off + d_lane) : 0.0f;
+            float q1 = (q_valid && has1) ? load_view(arena, d.a, q_row, h_off + d_lane1) : 0.0f;
+            float do0 = (q_valid && has0) ? load_view(arena, d.c, q_row, h_off + d_lane) : 0.0f;
+            float do1 = (q_valid && has1) ? load_view(arena, d.c, q_row, h_off + d_lane1) : 0.0f;
             float m_val = -INFINITY;
             float l_val = 0.0f;
             float ep_val = 0.0f;
@@ -1148,10 +1290,12 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
                 uint32_t k_row = kv_base + k_pos;
                 bool k_pad = use_mask && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
                 bool is_act = q_valid && !k_pad;
-                float k_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, k_row, h_off + d_lane)] : 0.0f;
-                float v_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, k_row, D + h_off + d_lane)] : 0.0f;
-                s0[r0 + d_lane] = q_val * k_val;
-                s1[r0 + d_lane] = do_val * v_val;
+                float k0 = (is_act && has0) ? load_view(arena, d.b, k_row, kv_off + d_lane) : 0.0f;
+                float k1 = (is_act && has1) ? load_view(arena, d.b, k_row, kv_off + d_lane1) : 0.0f;
+                float v0 = (is_act && has0) ? load_view(arena, d.b, k_row, D_kv + kv_off + d_lane) : 0.0f;
+                float v1 = (is_act && has1) ? load_view(arena, d.b, k_row, D_kv + kv_off + d_lane1) : 0.0f;
+                s0[r0 + d_lane] = q0 * k0 + q1 * k1;
+                s1[r0 + d_lane] = do0 * v0 + do1 * v1;
                 __syncthreads();
                 for (uint32_t off = 32u; off > 0u; off >>= 1u) {
                     if (d_lane < off) {
@@ -1174,15 +1318,18 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
             }
             float lse = m_val + logf(l_val);
             float d_mean = ep_val / l_val;
-            float dq_acc = 0.0f;
+            float dq_acc0 = 0.0f;
+            float dq_acc1 = 0.0f;
             for (uint32_t k_pos = 0u; k_pos < Tkv; k_pos++) {
                 uint32_t k_row = kv_base + k_pos;
                 bool k_pad = use_mask && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
                 bool is_act = q_valid && !k_pad;
-                float k_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, k_row, h_off + d_lane)] : 0.0f;
-                float v_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, k_row, D + h_off + d_lane)] : 0.0f;
-                s0[r0 + d_lane] = q_val * k_val;
-                s1[r0 + d_lane] = do_val * v_val;
+                float k0 = (is_act && has0) ? load_view(arena, d.b, k_row, kv_off + d_lane) : 0.0f;
+                float k1 = (is_act && has1) ? load_view(arena, d.b, k_row, kv_off + d_lane1) : 0.0f;
+                float v0 = (is_act && has0) ? load_view(arena, d.b, k_row, D_kv + kv_off + d_lane) : 0.0f;
+                float v1 = (is_act && has1) ? load_view(arena, d.b, k_row, D_kv + kv_off + d_lane1) : 0.0f;
+                s0[r0 + d_lane] = q0 * k0 + q1 * k1;
+                s1[r0 + d_lane] = do0 * v0 + do1 * v1;
                 __syncthreads();
                 for (uint32_t off = 32u; off > 0u; off >>= 1u) {
                     if (d_lane < off) {
@@ -1194,50 +1341,73 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
                 float sc_val = s0[r0];
                 float dp_val = s1[r0];
                 __syncthreads();
-                if (is_act && d_lane < Dh) {
+                if (is_act) {
                     float p = expf(sc_val * d.p0 - lse);
                     float ds = p * (dp_val - d_mean) * d.p0;
-                    dq_acc += ds * k_val;
+                    if (has0) dq_acc0 += ds * k0;
+                    if (has1) dq_acc1 += ds * k1;
                 }
             }
-            if (q_valid && d_lane < Dh) {
-                store_checked(arena, d.dest, q_row, h_off + d_lane, dq_acc, fault);
+            if (q_valid && has0) {
+                store_checked(arena, d.dest, q_row, h_off + d_lane, dq_acc0, fault);
+            }
+            if (q_valid && has1) {
+                store_checked(arena, d.dest, q_row, h_off + d_lane1, dq_acc1, fault);
             }
         }
     } else if (op == 30u) {
         uint32_t Tq = d.count;
         uint32_t Tkv = d.ignore_index;
-        uint32_t Dh = d.aux_index;
+        uint32_t Dh = d.aux_index & 0xFFFFu;
+        uint32_t pass_id = d.aux_index >> 16u;
         uint32_t D = d.a.cols;
+        uint32_t D_kv = d.b.cols / 2u;
         uint32_t H = D / Dh;
-        uint32_t b = tg_id / H;
-        uint32_t h = tg_id % H;
-        uint32_t q_base = b * Tq;
-        uint32_t kv_base = b * Tkv;
-        uint32_t h_off = h * Dh;
+        uint32_t H_kv = D_kv / Dh;
+        uint32_t group = D / D_kv;
         uint32_t row_lane = tid >> 6u;
         uint32_t d_lane = tid & 63u;
+        uint32_t d_lane1 = d_lane + 64u;
+        bool has0 = (d_lane < Dh);
+        bool has1 = (d_lane1 < Dh);
         uint32_t r0 = row_lane << 6u;
-        uint32_t q_steps = (Tq + 3u) >> 2u;
-        uint32_t kv_steps = (Tkv + 3u) >> 2u;
         bool use_mask = (d.targets_offset != 0xFFFFFFFFu);
-        for (uint32_t step = 0u; step < q_steps; step++) {
-            uint32_t q_pos = (step << 2u) + row_lane;
-            bool q_valid = (q_pos < Tq);
-            uint32_t q_row = q_base + (q_valid ? q_pos : 0u);
-            float q_val = (q_valid && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : 0.0f;
-            float do_val = (q_valid && d_lane < Dh) ? arena[at_view(d.c, q_row, h_off + d_lane)] : 0.0f;
-            float m_val = -INFINITY;
-            float l_val = 0.0f;
-            float ep_val = 0.0f;
-            for (uint32_t k_pos = 0u; k_pos < Tkv; k_pos++) {
-                uint32_t k_row = kv_base + k_pos;
-                bool k_pad = use_mask && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
-                bool is_act = q_valid && !k_pad;
-                float k_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, k_row, h_off + d_lane)] : 0.0f;
-                float v_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, k_row, D + h_off + d_lane)] : 0.0f;
-                s0[r0 + d_lane] = q_val * k_val;
-                s1[r0 + d_lane] = do_val * v_val;
+        if (pass_id == 0u) {
+            uint32_t q_tiles = (Tq + 63u) >> 6u;
+            uint32_t q_tile = tg_id % q_tiles;
+            uint32_t bh = tg_id / q_tiles;
+            uint32_t b = bh / H;
+            uint32_t h = bh % H;
+            uint32_t q_base = b * Tq;
+            uint32_t kv_base = b * Tkv;
+            uint32_t h_off = h * Dh;
+            uint32_t kv_off = (h / group) * Dh;
+            uint32_t lse_base = d.k + bh * (2u * Tq);
+            uint32_t d_base = lse_base + Tq;
+            uint32_t q_steps = (Tq + 3u) >> 2u;
+            uint32_t step_start = q_tile << 4u;
+            uint32_t step_end = min(q_steps, step_start + 16u);
+            for (uint32_t step = step_start; step < step_end; step++) {
+                uint32_t q_pos = (step << 2u) + row_lane;
+                bool q_valid = (q_pos < Tq);
+                uint32_t q_row = q_base + (q_valid ? q_pos : 0u);
+                float q0 = (q_valid && has0) ? load_view(arena, d.a, q_row, h_off + d_lane) : 0.0f;
+                float q1 = (q_valid && has1) ? load_view(arena, d.a, q_row, h_off + d_lane1) : 0.0f;
+                float do0 = (q_valid && has0) ? load_view(arena, d.c, q_row, h_off + d_lane) : 0.0f;
+                float do1 = (q_valid && has1) ? load_view(arena, d.c, q_row, h_off + d_lane1) : 0.0f;
+                float m_val = -INFINITY;
+                float l_val = 0.0f;
+                float ep_val = 0.0f;
+                for (uint32_t k_pos = 0u; k_pos < Tkv; k_pos++) {
+                    uint32_t k_row = kv_base + k_pos;
+                    bool k_pad = use_mask && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
+                    bool is_act = q_valid && !k_pad;
+                    float k0 = (is_act && has0) ? load_view(arena, d.b, k_row, kv_off + d_lane) : 0.0f;
+                    float k1 = (is_act && has1) ? load_view(arena, d.b, k_row, kv_off + d_lane1) : 0.0f;
+                    float v0 = (is_act && has0) ? load_view(arena, d.b, k_row, D_kv + kv_off + d_lane) : 0.0f;
+                    float v1 = (is_act && has1) ? load_view(arena, d.b, k_row, D_kv + kv_off + d_lane1) : 0.0f;
+                    s0[r0 + d_lane] = q0 * k0 + q1 * k1;
+                    s1[r0 + d_lane] = do0 * v0 + do1 * v1;
                 __syncthreads();
                 for (uint32_t off = 32u; off > 0u; off >>= 1u) {
                     if (d_lane < off) {
@@ -1246,40 +1416,62 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
                     }
                     __syncthreads();
                 }
-                float score = s0[r0] * d.p0;
-                float dp = s1[r0];
-                __syncthreads();
-                if (is_act) {
-                    float m_new = (score > m_val) ? score : m_val;
-                    float alpha = expf(m_val - m_new);
-                    float w = expf(score - m_new);
-                    l_val = l_val * alpha + w;
-                    ep_val = ep_val * alpha + w * dp;
-                    m_val = m_new;
+                    float score = s0[r0] * d.p0;
+                    float dp = s1[r0];
+                    __syncthreads();
+                    if (is_act) {
+                        float m_new = (score > m_val) ? score : m_val;
+                        float alpha = expf(m_val - m_new);
+                        float w = expf(score - m_new);
+                        l_val = l_val * alpha + w;
+                        ep_val = ep_val * alpha + w * dp;
+                        m_val = m_new;
+                    }
+                }
+                if (q_valid && d_lane == 0u) {
+                    arena[lse_base + q_pos] = m_val + logf(l_val);
+                    arena[d_base + q_pos] = ep_val / l_val;
                 }
             }
-            if (q_valid && d_lane == 0u) {
-                s_lse[q_pos] = m_val + logf(l_val);
-                s_d[q_pos] = ep_val / l_val;
-            }
-        }
-        __syncthreads();
-        for (uint32_t step = 0u; step < kv_steps; step++) {
-            uint32_t k_pos = (step << 2u) + row_lane;
-            bool k_valid = (k_pos < Tkv);
-            uint32_t k_row = kv_base + (k_valid ? k_pos : 0u);
-            bool k_pad = use_mask && k_valid && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
-            bool k_act = k_valid && !k_pad;
-            float k_val = (k_act && d_lane < Dh) ? arena[at_view(d.b, k_row, h_off + d_lane)] : 0.0f;
-            float v_val = (k_act && d_lane < Dh) ? arena[at_view(d.b, k_row, D + h_off + d_lane)] : 0.0f;
-            float dk_acc = 0.0f;
-            float dv_acc = 0.0f;
-            for (uint32_t q_pos = 0u; q_pos < Tq; q_pos++) {
-                uint32_t q_row = q_base + q_pos;
-                float q_val = (k_act && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : 0.0f;
-                float do_val = (k_act && d_lane < Dh) ? arena[at_view(d.c, q_row, h_off + d_lane)] : 0.0f;
-                s0[r0 + d_lane] = q_val * k_val;
-                s1[r0 + d_lane] = do_val * v_val;
+        } else {
+            uint32_t kv_tiles = (Tkv + 63u) >> 6u;
+            uint32_t kv_tile = tg_id % kv_tiles;
+            uint32_t bh = tg_id / kv_tiles;
+            uint32_t b = bh / H_kv;
+            uint32_t h_kv = bh % H_kv;
+            uint32_t q_base = b * Tq;
+            uint32_t kv_base = b * Tkv;
+            uint32_t kv_off = h_kv * Dh;
+            uint32_t kv_steps = (Tkv + 3u) >> 2u;
+            uint32_t step_start = kv_tile << 4u;
+            uint32_t step_end = min(kv_steps, step_start + 16u);
+            for (uint32_t step = step_start; step < step_end; step++) {
+                uint32_t k_pos = (step << 2u) + row_lane;
+                bool k_valid = (k_pos < Tkv);
+                uint32_t k_row = kv_base + (k_valid ? k_pos : 0u);
+                bool k_pad = use_mask && k_valid && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
+                bool k_act = k_valid && !k_pad;
+                float k0 = (k_act && has0) ? load_view(arena, d.b, k_row, kv_off + d_lane) : 0.0f;
+                float k1 = (k_act && has1) ? load_view(arena, d.b, k_row, kv_off + d_lane1) : 0.0f;
+                float v0 = (k_act && has0) ? load_view(arena, d.b, k_row, D_kv + kv_off + d_lane) : 0.0f;
+                float v1 = (k_act && has1) ? load_view(arena, d.b, k_row, D_kv + kv_off + d_lane1) : 0.0f;
+                float dk_acc0 = 0.0f;
+                float dk_acc1 = 0.0f;
+                float dv_acc0 = 0.0f;
+                float dv_acc1 = 0.0f;
+                for (uint32_t g = 0u; g < group; g++) {
+                    uint32_t h = h_kv * group + g;
+                    uint32_t h_off = h * Dh;
+                    uint32_t lse_base = d.k + (b * H + h) * (2u * Tq);
+                    uint32_t d_base = lse_base + Tq;
+                    for (uint32_t q_pos = 0u; q_pos < Tq; q_pos++) {
+                        uint32_t q_row = q_base + q_pos;
+                        float q0 = (k_act && has0) ? load_view(arena, d.a, q_row, h_off + d_lane) : 0.0f;
+                        float q1 = (k_act && has1) ? load_view(arena, d.a, q_row, h_off + d_lane1) : 0.0f;
+                        float do0 = (k_act && has0) ? load_view(arena, d.c, q_row, h_off + d_lane) : 0.0f;
+                        float do1 = (k_act && has1) ? load_view(arena, d.c, q_row, h_off + d_lane1) : 0.0f;
+                        s0[r0 + d_lane] = q0 * k0 + q1 * k1;
+                        s1[r0 + d_lane] = do0 * v0 + do1 * v1;
                 __syncthreads();
                 for (uint32_t off = 32u; off > 0u; off >>= 1u) {
                     if (d_lane < off) {
@@ -1288,19 +1480,31 @@ __global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const
                     }
                     __syncthreads();
                 }
-                float sc_val = s0[r0];
-                float dp_val = s1[r0];
-                __syncthreads();
-                if (k_act && d_lane < Dh) {
-                    float p = expf(sc_val * d.p0 - s_lse[q_pos]);
-                    float ds = p * (dp_val - s_d[q_pos]) * d.p0;
-                    dk_acc += ds * q_val;
-                    dv_acc += p * do_val;
+                        float sc_val = s0[r0];
+                        float dp_val = s1[r0];
+                        __syncthreads();
+                        if (k_act) {
+                            float p = expf(sc_val * d.p0 - arena[lse_base + q_pos]);
+                            float ds = p * (dp_val - arena[d_base + q_pos]) * d.p0;
+                            if (has0) {
+                                dk_acc0 += ds * q0;
+                                dv_acc0 += p * do0;
+                            }
+                            if (has1) {
+                                dk_acc1 += ds * q1;
+                                dv_acc1 += p * do1;
+                            }
+                        }
+                    }
                 }
-            }
-            if (k_valid && d_lane < Dh) {
-                store_checked(arena, d.dest, k_row, h_off + d_lane, dk_acc, fault);
-                store_checked(arena, d.dest, k_row, D + h_off + d_lane, dv_acc, fault);
+                if (k_valid && has0) {
+                    store_checked(arena, d.dest, k_row, kv_off + d_lane, dk_acc0, fault);
+                    store_checked(arena, d.dest, k_row, D_kv + kv_off + d_lane, dv_acc0, fault);
+                }
+                if (k_valid && has1) {
+                    store_checked(arena, d.dest, k_row, kv_off + d_lane1, dk_acc1, fault);
+                    store_checked(arena, d.dest, k_row, D_kv + kv_off + d_lane1, dv_acc1, fault);
+                }
             }
         }
     }
@@ -1502,20 +1706,26 @@ int yg_train_execute_ops(void *raw_ctx, const YGTrainOp *ops, uint32_t num_ops) 
             }
         } else if (op->kind == 1u || op->kind == 2u) {
             const YGPointDims *d = &op->u.point;
+            bool a_f16 = (d->a.stride & 0x80000000u) != 0u;
+            bool b_f16 = (d->b.stride & 0x80000000u) != 0u;
+            bool c_f16 = (d->dest.stride & 0x80000000u) != 0u;
+            uint32_t a_st = d->a.stride & 0x7FFFFFFFu;
+            uint32_t b_st = d->b.stride & 0x7FFFFFFFu;
+            uint32_t c_st = d->dest.stride & 0x7FFFFFFFu;
             bool contiguous = (d->a.rows == d->m && d->a.cols == d->k &&
                                d->b.rows == d->k && d->b.cols == d->n &&
                                d->dest.rows == d->m && d->dest.cols == d->n);
-            if (contiguous && op->kind == 1u) {
+            if (contiguous && op->kind == 1u && !a_f16 && !b_f16 && !c_f16) {
                 rocblas_sgemm(
                     ctx->blas, rocblas_operation_none, rocblas_operation_none,
                     int(d->n), int(d->m), int(d->k),
                     &alpha,
-                    ctx->dev_arena + d->b.offset, int(d->b.stride),
-                    ctx->dev_arena + d->a.offset, int(d->a.stride),
+                    ctx->dev_arena + d->b.offset, int(b_st),
+                    ctx->dev_arena + d->a.offset, int(a_st),
                     &beta,
-                    ctx->dev_arena + d->dest.offset, int(d->dest.stride)
+                    ctx->dev_arena + d->dest.offset, int(c_st)
                 );
-            } else if (contiguous && op->kind == 2u && d->a.stride == d->k && d->b.stride == d->n) {
+            } else if (contiguous && op->kind == 2u && a_st == d->k && b_st == d->n) {
                 uint32_t elemsA = d->m * d->k;
                 uint32_t elemsB = d->k * d->n;
                 uint32_t offB = (elemsA + 15u) & ~15u;
@@ -1527,13 +1737,15 @@ int yg_train_execute_ops(void *raw_ctx, const YGTrainOp *ops, uint32_t num_ops) 
                     ctx->bf16_cap = alloc;
                 }
                 hipLaunchKernelGGL(
-                    cast_f32_to_bf16, dim3((elemsA + 255u) / 256u), dim3(256), 0, ctx->stream,
-                    ctx->dev_arena, ctx->dev_bf16, d->a.offset, 0u, elemsA
+                    cast_view_to_bf16, dim3((elemsA + 255u) / 256u), dim3(256), 0, ctx->stream,
+                    ctx->dev_arena, d->a, ctx->dev_bf16, 0u, elemsA
                 );
                 hipLaunchKernelGGL(
-                    cast_f32_to_bf16, dim3((elemsB + 255u) / 256u), dim3(256), 0, ctx->stream,
-                    ctx->dev_arena, ctx->dev_bf16, d->b.offset, offB, elemsB
+                    cast_view_to_bf16, dim3((elemsB + 255u) / 256u), dim3(256), 0, ctx->stream,
+                    ctx->dev_arena, d->b, ctx->dev_bf16, offB, elemsB
                 );
+                rocblas_datatype c_dt = c_f16 ? rocblas_datatype_f16_r : rocblas_datatype_f32_r;
+                void *c_ptr = static_cast<void *>(ctx->dev_arena + d->dest.offset);
                 rocblas_gemm_ex(
                     ctx->blas, rocblas_operation_none, rocblas_operation_none,
                     int(d->n), int(d->m), int(d->k),
@@ -1541,8 +1753,8 @@ int yg_train_execute_ops(void *raw_ctx, const YGTrainOp *ops, uint32_t num_ops) 
                     ctx->dev_bf16 + offB, rocblas_datatype_bf16_r, int(d->n),
                     ctx->dev_bf16, rocblas_datatype_bf16_r, int(d->k),
                     &beta,
-                    ctx->dev_arena + d->dest.offset, rocblas_datatype_f32_r, int(d->dest.stride),
-                    ctx->dev_arena + d->dest.offset, rocblas_datatype_f32_r, int(d->dest.stride),
+                    c_ptr, c_dt, int(c_st),
+                    c_ptr, c_dt, int(c_st),
                     rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0
                 );
             } else {

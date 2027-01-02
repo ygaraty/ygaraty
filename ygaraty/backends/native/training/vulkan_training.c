@@ -36,13 +36,14 @@ static void update_descriptors(YGVkTrainContext *ctx) {
     VkBuffer arena_buf = *(VkBuffer *)yg_gpu_native_buffer(ctx->arena);
     VkBuffer fault_buf = *(VkBuffer *)yg_gpu_native_buffer(ctx->fault);
     VkBuffer targets_buf = *(VkBuffer *)yg_gpu_native_buffer(ctx->targets);
-    VkDescriptorBufferInfo infos[3] = {
+    VkDescriptorBufferInfo infos[4] = {
         {arena_buf, 0, VK_WHOLE_SIZE},
         {fault_buf, 0, VK_WHOLE_SIZE},
         {targets_buf, 0, VK_WHOLE_SIZE},
+        {arena_buf, 0, VK_WHOLE_SIZE},
     };
-    VkWriteDescriptorSet writes[3];
-    for (int i = 0; i < 3; i++) {
+    VkWriteDescriptorSet writes[4];
+    for (int i = 0; i < 4; i++) {
         writes[i] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = ctx->descSet,
@@ -52,7 +53,7 @@ static void update_descriptors(YGVkTrainContext *ctx) {
             .pBufferInfo = &infos[i],
         };
     }
-    vkUpdateDescriptorSets(ctx->dev, 3, writes, 0, NULL);
+    vkUpdateDescriptorSets(ctx->dev, 4, writes, 0, NULL);
 }
 
 static VkPipeline load_pipeline(YGVkTrainContext *ctx, const char *spv_dir, const char *name) {
@@ -114,8 +115,8 @@ void *yg_train_ctx_create(const char *spv_dir) {
     ctx->cmd = vh.cmd;
     ctx->fence = vh.fence;
 
-    VkDescriptorSetLayoutBinding bindings[3];
-    for (int i = 0; i < 3; i++) {
+    VkDescriptorSetLayoutBinding bindings[4];
+    for (int i = 0; i < 4; i++) {
         bindings[i] = (VkDescriptorSetLayoutBinding){
             .binding = (uint32_t)i,
             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -125,7 +126,7 @@ void *yg_train_ctx_create(const char *spv_dir) {
     }
     VkDescriptorSetLayoutCreateInfo dslci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 3,
+        .bindingCount = 4,
         .pBindings = bindings,
     };
     if (vkCreateDescriptorSetLayout(ctx->dev, &dslci, NULL, &ctx->dsl) != VK_SUCCESS) goto fail;
@@ -144,7 +145,7 @@ void *yg_train_ctx_create(const char *spv_dir) {
     };
     if (vkCreatePipelineLayout(ctx->dev, &plci, NULL, &ctx->pipeLayout) != VK_SUCCESS) goto fail;
 
-    VkDescriptorPoolSize poolSize = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3};
+    VkDescriptorPoolSize poolSize = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4};
     VkDescriptorPoolCreateInfo dpci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = 1,

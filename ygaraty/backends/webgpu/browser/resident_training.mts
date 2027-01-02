@@ -154,6 +154,23 @@ async function residentTrainingF32GPU(device:GPUDevice,request:ResidentTrainingR
     out=alloc.take(t.shape);
     const blocks=t.attrs.blocks as number[][];
     args.forEach((v,i)=>emitPoint(0,[v],arenaPortion(out,blocks[i])));
+   }else if(t.op==='concat_columns'){
+    out=alloc.take(t.shape);
+    let colOff=0;
+    for(const v of args){
+     const w=v.shape[1];
+     emitPoint(0,[v],arenaPortion(out,[0,t.shape[0],colOff,colOff+w]));
+     colOff+=w;
+    }
+   }else if(t.op==='slice_columns'){
+    out=alloc.take(t.shape);
+    const st=Number(t.attrs.start),wd=Number(t.attrs.width);
+    emitPoint(0,[arenaPortion(args[0],[0,t.shape[0],st,st+wd])],out);
+   }else if(t.op==='slice_backward'){
+    out=alloc.take(t.shape);
+    const st=Number(t.attrs.start),wd=Number(t.attrs.width);
+    emitPoint(0,[zero],out);
+    emitPoint(0,[args[0]],arenaPortion(out,[0,t.shape[0],st,st+wd]));
    }else if(t.op==='add_many'){
     out=alloc.retain(args[0]);
     for(const arg of args.slice(1)){

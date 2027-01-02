@@ -114,7 +114,7 @@ export function supportsResidentTraining(request:ResidentTrainingRequest):boolea
 export function supportsF32ResidentTraining(request:ResidentTrainingRequest):boolean {
  const uniformBytes=request.steps.reduce((n,s)=>n+s.plan.tasks.reduce((m,t)=>m+5+t.inputs.length,0)*256,0);
  if(uniformBytes>64*1024*1024)return false;
- const supported=new Set<string>([...Object.keys(WGSL_POINT_OPS),...Object.keys(WGSL_CONV_OPS),'matmul','assemble','add_many']);
+ const supported=new Set<string>([...Object.keys(WGSL_POINT_OPS),...Object.keys(WGSL_CONV_OPS),'matmul','assemble','add_many','concat_columns','slice_columns','slice_backward']);
  if(!request.steps.length||request.steps.length>512||request.steps.reduce((n,s)=>n+s.plan.tasks.length,0)>100000)return false;
  if(request.steps.some(s=>s.plan.tasks.some(t=>!supported.has(t.op))))return false;
  const f32ShapeOK=(s:number[])=>s.length===2&&s.every(x=>Number.isSafeInteger(x)&&x>0)&&s[0]*s[1]*4<=256*1024*1024;

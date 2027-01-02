@@ -104,6 +104,7 @@ def build_shape_tape_from_spec(
     inferred_hidden: int | None = None
     inferred_ffn: int | None = None
     inferred_heads: int | None = None
+    inferred_kv_heads: int | None = None
     inferred_layers = 0
     inferred_enc_layers = 0
     inferred_src_seq_len: int | None = None
@@ -181,7 +182,7 @@ def build_shape_tape_from_spec(
             env[str(alias)] = tensor_id
 
     def _emit_layers(layers: list[Mapping[str, Any]], *, prefix: str, current: str | None) -> str:
-        nonlocal inferred_vocab, inferred_hidden, inferred_ffn, inferred_heads
+        nonlocal inferred_vocab, inferred_hidden, inferred_ffn, inferred_heads, inferred_kv_heads
         nonlocal inferred_layers, inferred_enc_layers, inferred_src_seq_len, inferred_dropout
 
         h = current
@@ -371,10 +372,15 @@ def build_shape_tape_from_spec(
                         "mha_cross requires two inputs via 'in': [q_wire, kv_wire] (or active tensor + 'kv': kv_wire)"
                     )
                 q_rows, d = tape.shapes[q_in]
-                kv_rows, d_kv = tape.shapes[kv_in]
+                kv_rows, d_kv_in = tape.shapes[kv_in]
                 heads = int(layer["heads"])
                 if d % heads != 0:
                     raise ValueError(f"mha_cross hidden {d} not divisible by heads {heads}")
+                kv_heads = int(layer.get("kv_heads") or heads)
+                if kv_heads < 1 or heads % kv_heads != 0:
+                    raise ValueError(
+                        f"mha_cross heads ({heads}) must be divisible by kv_heads ({kv_heads})"
+                    )
                 batch = default_batch or 1
                 seq_len = int(layer.get("seq_len") or (q_rows // batch) or q_rows)
                 src_seq_len = int(
@@ -385,8 +391,10 @@ def build_shape_tape_from_spec(
                 )
                 inferred_src_seq_len = src_seq_len
                 inferred_heads = inferred_heads or heads
+                inferred_kv_heads = inferred_kv_heads or kv_heads
                 inferred_hidden = inferred_hidden or d
                 head_dim = d // heads
+                d_kv = kv_heads * head_dim
                 base = lname or f"xattn{idx}"
                 wq = tape.declare(
                     _next_name(prefix, f"{base}_wq", f"xattn{idx}_wq"),
@@ -396,8 +404,8 @@ def build_shape_tape_from_spec(
                 )
                 wkv = tape.declare(
                     _next_name(prefix, f"{base}_wkv", f"xattn{idx}_wkv"),
-                    (d_kv, 2 * d),
-                    dict(kind="normal", std=1.0 / math.sqrt(d_kv)),
+                    (d_kv_in, 2 * d_kv),
+                    dict(kind="normal", std=1.0 / math.sqrt(d_kv_in)),
                     parameter=True,
                 )
                 wo = tape.declare(
@@ -409,7 +417,12 @@ def build_shape_tape_from_spec(
                 q = tape.matmul(q_in, wq)
                 kv = tape.matmul(kv_in, wkv)
                 ctx = tape.mha_cross(
-                    q, kv, seq_len=seq_len, src_seq_len=src_seq_len, head_dim=head_dim
+                    q,
+                    kv,
+                    seq_len=seq_len,
+                    src_seq_len=src_seq_len,
+                    head_dim=head_dim,
+                    kv_heads=kv_heads,
                 )
                 h = tape.matmul(ctx, wo)
                 drop = float(layer.get("dropout", 0.0))
@@ -520,26 +533,73 @@ def build_shape_tape_from_spec(
                 heads = int(layer["heads"])
                 if d % heads != 0:
                     raise ValueError(f"mha_causal hidden {d} not divisible by heads {heads}")
+                kv_heads = int(layer.get("kv_heads") or heads)
+                if kv_heads < 1 or heads % kv_heads != 0:
+                    raise ValueError(
+                        f"mha_causal heads ({heads}) must be divisible by kv_heads ({kv_heads})"
+                    )
                 batch = default_batch or 1
                 seq_len = int(layer.get("seq_len") or (rows // batch) or default_seq_len or rows)
                 head_dim = d // heads
+                d_kv = kv_heads * head_dim
                 inferred_heads = heads
+                inferred_kv_heads = kv_heads
                 inferred_hidden = inferred_hidden or d
                 base = lname or f"attn{idx}"
-                wqkv = tape.declare(
-                    _next_name(prefix, f"{base}_wqkv", f"attn{idx}_wqkv"),
-                    (d, 3 * d),
-                    dict(kind="normal", std=1.0 / math.sqrt(d)),
-                    parameter=True,
-                )
+                rope_theta = layer.get("rope_theta")
+                if rope_theta is not None:
+                    theta_f = float(rope_theta)
+                    if theta_f <= 0.0:
+                        raise ValueError(f"mha_causal rope_theta must be positive, got {theta_f}")
+                    wq = tape.declare(
+                        _next_name(prefix, f"{base}_wq", f"attn{idx}_wq"),
+                        (d, d),
+                        dict(kind="normal", std=1.0 / math.sqrt(d)),
+                        parameter=True,
+                    )
+                    wk = tape.declare(
+                        _next_name(prefix, f"{base}_wk", f"attn{idx}_wk"),
+                        (d, d_kv),
+                        dict(kind="normal", std=1.0 / math.sqrt(d)),
+                        parameter=True,
+                    )
+                    wv = tape.declare(
+                        _next_name(prefix, f"{base}_wv", f"attn{idx}_wv"),
+                        (d, d_kv),
+                        dict(kind="normal", std=1.0 / math.sqrt(d)),
+                        parameter=True,
+                    )
+                    q_proj = tape.rope(
+                        tape.matmul(h, wq),
+                        seq_len=seq_len,
+                        head_dim=head_dim,
+                        theta=theta_f,
+                    )
+                    k_proj = tape.rope(
+                        tape.matmul(h, wk),
+                        seq_len=seq_len,
+                        head_dim=head_dim,
+                        theta=theta_f,
+                    )
+                    v_proj = tape.matmul(h, wv)
+                    qkv = tape.concat_columns([q_proj, k_proj, v_proj])
+                else:
+                    wqkv = tape.declare(
+                        _next_name(prefix, f"{base}_wqkv", f"attn{idx}_wqkv"),
+                        (d, d + 2 * d_kv),
+                        dict(kind="normal", std=1.0 / math.sqrt(d)),
+                        parameter=True,
+                    )
+                    qkv = tape.matmul(h, wqkv)
                 wo = tape.declare(
                     _next_name(prefix, f"{base}_wo", f"attn{idx}_wo"),
                     (d, d),
                     dict(kind="normal", std=1.0 / math.sqrt(d)),
                     parameter=True,
                 )
-                qkv = tape.matmul(h, wqkv)
-                ctx = tape.mha_causal(qkv, seq_len=seq_len, head_dim=head_dim)
+                ctx = tape.mha_causal(
+                    qkv, seq_len=seq_len, head_dim=head_dim, kv_heads=kv_heads
+                )
                 h = tape.matmul(ctx, wo)
                 drop = float(layer.get("dropout", 0.0))
                 if drop > 0.0:
@@ -730,6 +790,7 @@ def build_shape_tape_from_spec(
         "hidden": inferred_hidden,
         "ffn": inferred_ffn,
         "heads": inferred_heads,
+        "kv_heads": inferred_kv_heads,
         "vocab": inferred_vocab,
         "batch": default_batch,
         "seq_len": default_seq_len,

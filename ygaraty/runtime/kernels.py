@@ -295,14 +295,27 @@ def execute(op, inputs, attrs, *, collective=None):
         seq_len = int(attrs["seq_len"])
         head_dim = int(attrs["head_dim"])
         scale = float(attrs.get("scale", 1.0 / np.sqrt(head_dim)))
-        bt, d3 = a.shape
-        d = d3 // 3
+        bt, cols = a.shape
+        if "kv_heads" in attrs and attrs["kv_heads"] is not None:
+            kv_heads = int(attrs["kv_heads"])
+            d_kv = kv_heads * head_dim
+            d = cols - 2 * d_kv
+        elif op == "mha_causal_bwd":
+            d = int(inputs[1].shape[1])
+            d_kv = (cols - d) // 2
+            kv_heads = d_kv // head_dim
+        else:
+            d = cols // 3
+            d_kv = d
+            kv_heads = d // head_dim
         heads = d // head_dim
+        group = heads // kv_heads
         batch = bt // seq_len
-        qkv = a.reshape(batch, seq_len, 3, heads, head_dim)
-        q = qkv[:, :, 0].transpose(0, 2, 1, 3)  # (B, H, T, Dh)
-        k = qkv[:, :, 1].transpose(0, 2, 1, 3)
-        v = qkv[:, :, 2].transpose(0, 2, 1, 3)
+        q = a[:, :d].reshape(batch, seq_len, heads, head_dim).transpose(0, 2, 1, 3)
+        k_kv = a[:, d : d + d_kv].reshape(batch, seq_len, kv_heads, head_dim).transpose(0, 2, 1, 3)
+        v_kv = a[:, d + d_kv :].reshape(batch, seq_len, kv_heads, head_dim).transpose(0, 2, 1, 3)
+        k = np.repeat(k_kv, group, axis=1) if group > 1 else k_kv
+        v = np.repeat(v_kv, group, axis=1) if group > 1 else v_kv
         scores = np.matmul(q, k.transpose(0, 1, 3, 2)) * scale
         causal = np.triu(np.ones((seq_len, seq_len), dtype=bool), k=1)
         scores = np.where(causal[None, None, :, :], -1e30, scores)
@@ -320,15 +333,13 @@ def execute(op, inputs, attrs, *, collective=None):
             ds = np.where(causal[None, None, :, :], 0.0, ds)
             dq = np.matmul(ds, k)
             dk = np.matmul(ds.transpose(0, 1, 3, 2), q)
-            dqkv = np.stack(
-                [
-                    dq.transpose(0, 2, 1, 3),
-                    dk.transpose(0, 2, 1, 3),
-                    dv.transpose(0, 2, 1, 3),
-                ],
-                axis=2,
-            ).reshape(bt, d3)
-            result = dqkv
+            if group > 1:
+                dk = dk.reshape(batch, kv_heads, group, seq_len, head_dim).sum(axis=2)
+                dv = dv.reshape(batch, kv_heads, group, seq_len, head_dim).sum(axis=2)
+            dq_flat = dq.transpose(0, 2, 1, 3).reshape(bt, d)
+            dk_flat = dk.transpose(0, 2, 1, 3).reshape(bt, d_kv)
+            dv_flat = dv.transpose(0, 2, 1, 3).reshape(bt, d_kv)
+            result = np.concatenate([dq_flat, dk_flat, dv_flat], axis=1)
     elif op in ("mha_cross_fwd", "mha_cross_bwd_q", "mha_cross_bwd_kv"):
         seq_len = int(attrs["seq_len"])
         kv_seq_len = int(attrs.get("kv_seq_len", attrs.get("src_seq_len", seq_len)))
@@ -336,13 +347,18 @@ def execute(op, inputs, attrs, *, collective=None):
         scale = float(attrs.get("scale", 1.0 / np.sqrt(head_dim)))
         bt, d = a.shape
         kv_in = inputs[1]
-        bs = kv_in.shape[0]
+        bs, kv_cols = kv_in.shape
+        d_kv = kv_cols // 2
         heads = d // head_dim
+        kv_heads = d_kv // head_dim
+        group = heads // kv_heads
         batch = bt // seq_len
         q = a.reshape(batch, seq_len, heads, head_dim).transpose(0, 2, 1, 3)
-        kv = kv_in.reshape(batch, kv_seq_len, 2, heads, head_dim)
-        k = kv[:, :, 0].transpose(0, 2, 1, 3)
-        v = kv[:, :, 1].transpose(0, 2, 1, 3)
+        kv = kv_in.reshape(batch, kv_seq_len, 2, kv_heads, head_dim)
+        k_kv = kv[:, :, 0].transpose(0, 2, 1, 3)
+        v_kv = kv[:, :, 1].transpose(0, 2, 1, 3)
+        k = np.repeat(k_kv, group, axis=1) if group > 1 else k_kv
+        v = np.repeat(v_kv, group, axis=1) if group > 1 else v_kv
         scores = np.matmul(q, k.transpose(0, 1, 3, 2)) * scale
         src_ids = attrs.get("src_ids")
         pad_mask = None
@@ -370,10 +386,13 @@ def execute(op, inputs, attrs, *, collective=None):
             else:
                 dk = np.matmul(ds.transpose(0, 1, 3, 2), q)
                 dv = np.matmul(probs.transpose(0, 1, 3, 2), d_ctx)
+                if group > 1:
+                    dk = dk.reshape(batch, kv_heads, group, kv_seq_len, head_dim).sum(axis=2)
+                    dv = dv.reshape(batch, kv_heads, group, kv_seq_len, head_dim).sum(axis=2)
                 result = np.stack(
                     [dk.transpose(0, 2, 1, 3), dv.transpose(0, 2, 1, 3)],
                     axis=2,
-                ).reshape(bs, 2 * d)
+                ).reshape(bs, 2 * d_kv)
     elif op == "transpose":
         result = a.T
     elif op == "reduce_rows":

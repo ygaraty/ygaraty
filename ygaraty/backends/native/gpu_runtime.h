@@ -131,22 +131,33 @@ static inline uint32_t yg_train_fast_groups(const YGPointDims *p) {
         return (p->n + 255u) / 256u;
     }
     if ((op_code == 25u || op_code == 26u) &&
-        p->count > 0u && p->count <= 2048u &&
-        p->aux_index > 0u && p->aux_index <= 64u) {
+        p->count > 0u &&
+        (p->aux_index & 0xFFFFu) > 0u && (p->aux_index & 0xFFFFu) <= 128u &&
+        (op_code == 25u || p->k > 0u)) {
         uint32_t T = p->count;
-        uint32_t Dh = p->aux_index;
+        uint32_t Dh = p->aux_index & 0xFFFFu;
+        uint32_t pass_id = p->aux_index >> 16u;
         uint32_t D = (op_code == 25u) ? p->n : p->b.cols;
-        return (p->m / T) * (D / Dh);
+        uint32_t D_kv = (p->a.cols - D) / 2u;
+        uint32_t H_groups = (op_code == 26u && pass_id == 1u) ? (D_kv / Dh) : (D / Dh);
+        uint32_t tiles = (T + 63u) / 64u;
+        return (p->m / T) * H_groups * tiles;
     }
     if ((op_code == 28u || op_code == 29u || op_code == 30u) &&
-        p->count > 0u && p->count <= 2048u &&
-        p->ignore_index > 0u && p->aux_index > 0u && p->aux_index <= 64u) {
+        p->count > 0u &&
+        p->ignore_index > 0u &&
+        (p->aux_index & 0xFFFFu) > 0u && (p->aux_index & 0xFFFFu) <= 128u &&
+        (op_code != 30u || p->k > 0u)) {
         uint32_t Tq = p->count;
         uint32_t Tkv = p->ignore_index;
-        uint32_t Dh = p->aux_index;
+        uint32_t Dh = p->aux_index & 0xFFFFu;
+        uint32_t pass_id = p->aux_index >> 16u;
         uint32_t D = (op_code == 30u) ? p->a.cols : p->n;
+        uint32_t D_kv = p->b.cols / 2u;
         uint32_t B = (op_code == 30u) ? (p->m / Tkv) : (p->m / Tq);
-        return B * (D / Dh);
+        uint32_t H_groups = (op_code == 30u && pass_id == 1u) ? (D_kv / Dh) : (D / Dh);
+        uint32_t tiles = (op_code == 30u && pass_id == 1u) ? ((Tkv + 63u) / 64u) : ((Tq + 63u) / 64u);
+        return B * H_groups * tiles;
     }
     return 0u;
 }

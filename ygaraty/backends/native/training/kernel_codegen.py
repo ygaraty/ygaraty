@@ -455,15 +455,20 @@ def emit_point_f32_body(t: Dialect) -> str:
         {u} T = d.count;
         {u} Dh = d.aux_index;
         {u} D = d.n;
+        {u} D_kv = (d.a.cols - D) / 2u;
+        {u} group = D / D_kv;
         {u} b_base = (row / T) * T;
         {u} q_pos = row % T;
-        {u} h_off = (col / Dh) * Dh;
+        {u} q_h = col / Dh;
+        {u} h_off = q_h * Dh;
+        {u} kv_off = (q_h / group) * Dh;
+        {u} d_lane = col % Dh;
         float max_s = {t.neg_inf};
         for ({u} k_pos = 0u; k_pos <= q_pos; k_pos++) {{
             float dotv = {f0};
             {u} k_row = b_base + k_pos;
             for ({u} j = 0u; j < Dh; j++) {{
-                dotv += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
+                dotv += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + kv_off + j)];
             }}
             dotv *= d.p0;
             if (dotv > max_s) max_s = dotv;
@@ -474,29 +479,32 @@ def emit_point_f32_body(t: Dialect) -> str:
             float dotv = {f0};
             {u} k_row = b_base + k_pos;
             for ({u} j = 0u; j < Dh; j++) {{
-                dotv += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
+                dotv += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + kv_off + j)];
             }}
             float w = {t.exp("dotv * d.p0 - max_s")};
             sum_e += w;
-            acc += w * arena[at_view(d.a, k_row, 2u * D + col)];
+            acc += w * arena[at_view(d.a, k_row, D + D_kv + kv_off + d_lane)];
         }}
         value = acc / sum_e;
     }} else if (op == 26u) {{
         {u} T = d.count;
         {u} Dh = d.aux_index;
         {u} D = d.b.cols;
-        {u} part = col / D;
-        {u} c = col % D;
+        {u} D_kv = (d.a.cols - D) / 2u;
+        {u} group = D / D_kv;
         {u} b_base = (row / T) * T;
         {u} pos = row % T;
-        {u} h_off = (c / Dh) * Dh;
-        if (part == 0u) {{
+        if (col < D) {{
+            {u} q_h = col / Dh;
+            {u} h_off = q_h * Dh;
+            {u} kv_off = (q_h / group) * Dh;
+            {u} d_lane = col % Dh;
             float max_s = {t.neg_inf};
             for ({u} k_pos = 0u; k_pos <= pos; k_pos++) {{
                 float dotv = {f0};
                 {u} k_row = b_base + k_pos;
                 for ({u} j = 0u; j < Dh; j++) {{
-                    dotv += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
+                    dotv += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + kv_off + j)];
                 }}
                 dotv *= d.p0;
                 if (dotv > max_s) max_s = dotv;
@@ -508,8 +516,8 @@ def emit_point_f32_body(t: Dialect) -> str:
                 float dp = {f0};
                 {u} k_row = b_base + k_pos;
                 for ({u} j = 0u; j < Dh; j++) {{
-                    dotv += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
-                    dp += arena[at_view(d.b, row, h_off + j)] * arena[at_view(d.a, k_row, 2u * D + h_off + j)];
+                    dotv += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + kv_off + j)];
+                    dp += arena[at_view(d.b, row, h_off + j)] * arena[at_view(d.a, k_row, D + D_kv + kv_off + j)];
                 }}
                 float e = {t.exp("dotv * d.p0 - max_s")};
                 sum_e += e;
@@ -522,54 +530,62 @@ def emit_point_f32_body(t: Dialect) -> str:
                 float dp = {f0};
                 {u} k_row = b_base + k_pos;
                 for ({u} j = 0u; j < Dh; j++) {{
-                    dotv += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
-                    dp += arena[at_view(d.b, row, h_off + j)] * arena[at_view(d.a, k_row, 2u * D + h_off + j)];
+                    dotv += arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + kv_off + j)];
+                    dp += arena[at_view(d.b, row, h_off + j)] * arena[at_view(d.a, k_row, D + D_kv + kv_off + j)];
                 }}
                 float p = {t.exp("dotv * d.p0 - max_s")} / sum_e;
                 float ds = p * (dp - d_mean) * d.p0;
-                acc += ds * arena[at_view(d.a, k_row, D + c)];
+                acc += ds * arena[at_view(d.a, k_row, D + kv_off + d_lane)];
             }}
             value = acc;
         }} else {{
+            {u} part = (col < D + D_kv) ? 1u : 2u;
+            {u} kv_c = (part == 1u) ? (col - D) : (col - D - D_kv);
+            {u} kv_h = kv_c / Dh;
+            {u} kv_off = kv_h * Dh;
+            {u} d_lane = kv_c % Dh;
             float acc = {f0};
-            for ({u} q_pos = pos; q_pos < T; q_pos++) {{
-                {u} q_row = b_base + q_pos;
-                float max_s = {t.neg_inf};
-                for ({u} kp = 0u; kp <= q_pos; kp++) {{
-                    float dotv = {f0};
-                    {u} kr = b_base + kp;
-                    for ({u} j = 0u; j < Dh; j++) {{
-                        dotv += arena[at_view(d.a, q_row, h_off + j)] * arena[at_view(d.a, kr, D + h_off + j)];
-                    }}
-                    dotv *= d.p0;
-                    if (dotv > max_s) max_s = dotv;
-                }}
-                float sum_e = {f0};
-                float sum_ep = {f0};
-                float s_pos = {f0};
-                float dp_pos = {f0};
-                for ({u} kp = 0u; kp <= q_pos; kp++) {{
-                    float dotv = {f0};
-                    float dp = {f0};
-                    {u} kr = b_base + kp;
-                    for ({u} j = 0u; j < Dh; j++) {{
-                        dotv += arena[at_view(d.a, q_row, h_off + j)] * arena[at_view(d.a, kr, D + h_off + j)];
-                        if (part == 1u) {{
-                            dp += arena[at_view(d.b, q_row, h_off + j)] * arena[at_view(d.a, kr, 2u * D + h_off + j)];
+            for ({u} g = 0u; g < group; g++) {{
+                {u} h_off = (kv_h * group + g) * Dh;
+                for ({u} q_pos = pos; q_pos < T; q_pos++) {{
+                    {u} q_row = b_base + q_pos;
+                    float max_s = {t.neg_inf};
+                    for ({u} kp = 0u; kp <= q_pos; kp++) {{
+                        float dotv = {f0};
+                        {u} kr = b_base + kp;
+                        for ({u} j = 0u; j < Dh; j++) {{
+                            dotv += arena[at_view(d.a, q_row, h_off + j)] * arena[at_view(d.a, kr, D + kv_off + j)];
                         }}
+                        dotv *= d.p0;
+                        if (dotv > max_s) max_s = dotv;
                     }}
-                    float s = dotv * d.p0;
-                    float e = {t.exp("s - max_s")};
-                    sum_e += e;
-                    if (part == 1u) sum_ep += e * dp;
-                    if (kp == pos) {{ s_pos = s; dp_pos = dp; }}
-                }}
-                float p_pos = {t.exp("s_pos - max_s")} / sum_e;
-                if (part == 2u) {{
-                    acc += p_pos * arena[at_view(d.b, q_row, c)];
-                }} else {{
-                    float ds = p_pos * (dp_pos - sum_ep / sum_e) * d.p0;
-                    acc += ds * arena[at_view(d.a, q_row, c)];
+                    float sum_e = {f0};
+                    float sum_ep = {f0};
+                    float s_pos = {f0};
+                    float dp_pos = {f0};
+                    for ({u} kp = 0u; kp <= q_pos; kp++) {{
+                        float dotv = {f0};
+                        float dp = {f0};
+                        {u} kr = b_base + kp;
+                        for ({u} j = 0u; j < Dh; j++) {{
+                            dotv += arena[at_view(d.a, q_row, h_off + j)] * arena[at_view(d.a, kr, D + kv_off + j)];
+                            if (part == 1u) {{
+                                dp += arena[at_view(d.b, q_row, h_off + j)] * arena[at_view(d.a, kr, D + D_kv + kv_off + j)];
+                            }}
+                        }}
+                        float s = dotv * d.p0;
+                        float e = {t.exp("s - max_s")};
+                        sum_e += e;
+                        if (part == 1u) sum_ep += e * dp;
+                        if (kp == pos) {{ s_pos = s; dp_pos = dp; }}
+                    }}
+                    float p_pos = {t.exp("s_pos - max_s")} / sum_e;
+                    if (part == 2u) {{
+                        acc += p_pos * arena[at_view(d.b, q_row, h_off + d_lane)];
+                    }} else {{
+                        float ds = p_pos * (dp_pos - sum_ep / sum_e) * d.p0;
+                        acc += ds * arena[at_view(d.a, q_row, h_off + d_lane)];
+                    }}
                 }}
             }}
             value = acc;
@@ -944,31 +960,45 @@ def emit_row_fast_f32_body(t: Dialect) -> str:
         }}
     }} else if (op == 25u) {{
         {u} T = d.count;
-        {u} Dh = d.aux_index;
+        {u} Dh = d.aux_index & 0xFFFFu;
         {u} D = d.n;
+        {u} D_kv = (d.a.cols - D) / 2u;
         {u} H = D / Dh;
-        {u} b = tg_id / H;
-        {u} h = tg_id % H;
+        {u} group = D / D_kv;
+        {u} q_tiles = (T + 63u) >> 6u;
+        {u} q_tile = tg_id % q_tiles;
+        {u} bh = tg_id / q_tiles;
+        {u} b = bh / H;
+        {u} h = bh % H;
         {u} b_base = b * T;
         {u} h_off = h * Dh;
+        {u} kv_off = (h / group) * Dh;
         {u} row_lane = tid >> 6u;
         {u} d_lane = tid & 63u;
+        {u} d_lane1 = d_lane + 64u;
+        bool has0 = (d_lane < Dh);
+        bool has1 = (d_lane1 < Dh);
         {u} r0 = row_lane << 6u;
-        {u} steps = (T + 3u) >> 2u;
-        for ({u} step = 0u; step < steps; step++) {{
+        {u} total_steps = (T + 3u) >> 2u;
+        {u} step_start = q_tile << 4u;
+        {u} step_end = min(total_steps, step_start + 16u);
+        for ({u} step = step_start; step < step_end; step++) {{
             {u} q_pos = (step << 2u) + row_lane;
             bool q_valid = (q_pos < T);
             {u} q_row = b_base + (q_valid ? q_pos : 0u);
-            float q_val = (q_valid && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : {f0};
+            float q0 = (q_valid && has0) ? arena[at_view(d.a, q_row, h_off + d_lane)] : {f0};
+            float q1 = (q_valid && has1) ? arena[at_view(d.a, q_row, h_off + d_lane1)] : {f0};
             float m_val = {t.neg_inf};
             float l_val = {f0};
-            float o_acc = {f0};
+            float o_acc0 = {f0};
+            float o_acc1 = {f0};
             {u} max_k = min(T - 1u, (step << 2u) + 3u);
             for ({u} k_pos = 0u; k_pos <= max_k; k_pos++) {{
                 {u} k_row = b_base + k_pos;
                 bool is_act = q_valid && (k_pos <= q_pos);
-                float k_val = (is_act && d_lane < Dh) ? arena[at_view(d.a, k_row, D + h_off + d_lane)] : {f0};
-                s0[r0 + d_lane] = q_val * k_val;
+                float k0 = (is_act && has0) ? arena[at_view(d.a, k_row, D + kv_off + d_lane)] : {f0};
+                float k1 = (is_act && has1) ? arena[at_view(d.a, k_row, D + kv_off + d_lane1)] : {f0};
+                s0[r0 + d_lane] = q0 * k0 + q1 * k1;
 {t.reduce_64_sum("s0")}
                 float score = s0[r0] * d.p0;
                 {bar}
@@ -977,151 +1007,226 @@ def emit_row_fast_f32_body(t: Dialect) -> str:
                     float alpha = {t.exp("m_val - m_new")};
                     float w = {t.exp("score - m_new")};
                     l_val = l_val * alpha + w;
-                    if (d_lane < Dh) {{
-                        float v_val = arena[at_view(d.a, k_row, 2u * D + h_off + d_lane)];
-                        o_acc = o_acc * alpha + w * v_val;
+                    if (has0) {{
+                        float v0 = arena[at_view(d.a, k_row, D + D_kv + kv_off + d_lane)];
+                        o_acc0 = o_acc0 * alpha + w * v0;
+                    }}
+                    if (has1) {{
+                        float v1 = arena[at_view(d.a, k_row, D + D_kv + kv_off + d_lane1)];
+                        o_acc1 = o_acc1 * alpha + w * v1;
                     }}
                     m_val = m_new;
                 }}
             }}
-            if (q_valid && d_lane < Dh) {{
-                {t.store("d.dest", "q_row", "h_off + d_lane", "o_acc / l_val")}
+            if (q_valid && has0) {{
+                {t.store("d.dest", "q_row", "h_off + d_lane", "o_acc0 / l_val")}
+            }}
+            if (q_valid && has1) {{
+                {t.store("d.dest", "q_row", "h_off + d_lane1", "o_acc1 / l_val")}
             }}
         }}
     }} else if (op == 26u) {{
         {u} T = d.count;
-        {u} Dh = d.aux_index;
+        {u} Dh = d.aux_index & 0xFFFFu;
+        {u} pass_id = d.aux_index >> 16u;
         {u} D = d.b.cols;
+        {u} D_kv = (d.a.cols - D) / 2u;
         {u} H = D / Dh;
-        {u} b = tg_id / H;
-        {u} h = tg_id % H;
-        {u} b_base = b * T;
-        {u} h_off = h * Dh;
+        {u} H_kv = D_kv / Dh;
+        {u} group = D / D_kv;
+        {u} tiles = (T + 63u) >> 6u;
+        {u} tile = tg_id % tiles;
+        {u} bh = tg_id / tiles;
         {u} row_lane = tid >> 6u;
         {u} d_lane = tid & 63u;
+        {u} d_lane1 = d_lane + 64u;
+        bool has0 = (d_lane < Dh);
+        bool has1 = (d_lane1 < Dh);
         {u} r0 = row_lane << 6u;
-        {u} steps = (T + 3u) >> 2u;
-        for ({u} step = 0u; step < steps; step++) {{
-            {u} q_pos = (step << 2u) + row_lane;
-            bool q_valid = (q_pos < T);
-            {u} q_row = b_base + (q_valid ? q_pos : 0u);
-            float q_val = (q_valid && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : {f0};
-            float do_val = (q_valid && d_lane < Dh) ? arena[at_view(d.b, q_row, h_off + d_lane)] : {f0};
-            float m_val = {t.neg_inf};
-            float l_val = {f0};
-            float ep_val = {f0};
-            {u} max_k = min(T - 1u, (step << 2u) + 3u);
-            for ({u} k_pos = 0u; k_pos <= max_k; k_pos++) {{
-                {u} k_row = b_base + k_pos;
-                bool is_act = q_valid && (k_pos <= q_pos);
-                float k_val = (is_act && d_lane < Dh) ? arena[at_view(d.a, k_row, D + h_off + d_lane)] : {f0};
-                float v_val = (is_act && d_lane < Dh) ? arena[at_view(d.a, k_row, 2u * D + h_off + d_lane)] : {f0};
-                s0[r0 + d_lane] = q_val * k_val;
-                s1[r0 + d_lane] = do_val * v_val;
+        {u} total_steps = (T + 3u) >> 2u;
+        {u} step_start = tile << 4u;
+        {u} step_end = min(total_steps, step_start + 16u);
+        if (pass_id == 0u) {{
+            {u} b = bh / H;
+            {u} h = bh % H;
+            {u} b_base = b * T;
+            {u} h_off = h * Dh;
+            {u} kv_off = (h / group) * Dh;
+            {u} lse_base = d.k + bh * (2u * T);
+            {u} d_base = lse_base + T;
+            for ({u} step = step_start; step < step_end; step++) {{
+                {u} q_pos = (step << 2u) + row_lane;
+                bool q_valid = (q_pos < T);
+                {u} q_row = b_base + (q_valid ? q_pos : 0u);
+                float q0 = (q_valid && has0) ? arena[at_view(d.a, q_row, h_off + d_lane)] : {f0};
+                float q1 = (q_valid && has1) ? arena[at_view(d.a, q_row, h_off + d_lane1)] : {f0};
+                float do0 = (q_valid && has0) ? arena[at_view(d.b, q_row, h_off + d_lane)] : {f0};
+                float do1 = (q_valid && has1) ? arena[at_view(d.b, q_row, h_off + d_lane1)] : {f0};
+                float m_val = {t.neg_inf};
+                float l_val = {f0};
+                float ep_val = {f0};
+                {u} max_k = min(T - 1u, (step << 2u) + 3u);
+                for ({u} k_pos = 0u; k_pos <= max_k; k_pos++) {{
+                    {u} k_row = b_base + k_pos;
+                    bool is_act = q_valid && (k_pos <= q_pos);
+                    float k0 = (is_act && has0) ? arena[at_view(d.a, k_row, D + kv_off + d_lane)] : {f0};
+                    float k1 = (is_act && has1) ? arena[at_view(d.a, k_row, D + kv_off + d_lane1)] : {f0};
+                    float v0 = (is_act && has0) ? arena[at_view(d.a, k_row, D + D_kv + kv_off + d_lane)] : {f0};
+                    float v1 = (is_act && has1) ? arena[at_view(d.a, k_row, D + D_kv + kv_off + d_lane1)] : {f0};
+                    s0[r0 + d_lane] = q0 * k0 + q1 * k1;
+                    s1[r0 + d_lane] = do0 * v0 + do1 * v1;
 {t.reduce_64_sum2("s0", "s1")}
-                float score = s0[r0] * d.p0;
-                float dp = s1[r0];
-                {bar}
-                if (is_act) {{
-                    float m_new = (score > m_val) ? score : m_val;
-                    float alpha = {t.exp("m_val - m_new")};
-                    float w = {t.exp("score - m_new")};
-                    l_val = l_val * alpha + w;
-                    ep_val = ep_val * alpha + w * dp;
-                    m_val = m_new;
+                    float score = s0[r0] * d.p0;
+                    float dp = s1[r0];
+                    {bar}
+                    if (is_act) {{
+                        float m_new = (score > m_val) ? score : m_val;
+                        float alpha = {t.exp("m_val - m_new")};
+                        float w = {t.exp("score - m_new")};
+                        l_val = l_val * alpha + w;
+                        ep_val = ep_val * alpha + w * dp;
+                        m_val = m_new;
+                    }}
+                }}
+                float lse = m_val + {t.log("l_val")};
+                float d_mean = ep_val / l_val;
+                if (q_valid && d_lane == 0u) {{
+                    arena[lse_base + q_pos] = lse;
+                    arena[d_base + q_pos] = d_mean;
+                }}
+                float dq_acc0 = {f0};
+                float dq_acc1 = {f0};
+                for ({u} k_pos = 0u; k_pos <= max_k; k_pos++) {{
+                    {u} k_row = b_base + k_pos;
+                    bool is_act = q_valid && (k_pos <= q_pos);
+                    float k0 = (is_act && has0) ? arena[at_view(d.a, k_row, D + kv_off + d_lane)] : {f0};
+                    float k1 = (is_act && has1) ? arena[at_view(d.a, k_row, D + kv_off + d_lane1)] : {f0};
+                    float v0 = (is_act && has0) ? arena[at_view(d.a, k_row, D + D_kv + kv_off + d_lane)] : {f0};
+                    float v1 = (is_act && has1) ? arena[at_view(d.a, k_row, D + D_kv + kv_off + d_lane1)] : {f0};
+                    s0[r0 + d_lane] = q0 * k0 + q1 * k1;
+                    s1[r0 + d_lane] = do0 * v0 + do1 * v1;
+{t.reduce_64_sum2("s0", "s1")}
+                    float sc_val = s0[r0];
+                    float dp_val = s1[r0];
+                    {bar}
+                    if (is_act) {{
+                        float p = {t.exp("sc_val * d.p0 - lse")};
+                        float ds = p * (dp_val - d_mean) * d.p0;
+                        if (has0) dq_acc0 += ds * k0;
+                        if (has1) dq_acc1 += ds * k1;
+                    }}
+                }}
+                if (q_valid && has0) {{
+                    {t.store("d.dest", "q_row", "h_off + d_lane", "dq_acc0")}
+                }}
+                if (q_valid && has1) {{
+                    {t.store("d.dest", "q_row", "h_off + d_lane1", "dq_acc1")}
                 }}
             }}
-            float lse = m_val + {t.log("l_val")};
-            float d_mean = ep_val / l_val;
-            if (q_valid && d_lane == 0u) {{
-                s_lse[q_pos] = lse;
-                s_d[q_pos] = d_mean;
-            }}
-            float dq_acc = {f0};
-            for ({u} k_pos = 0u; k_pos <= max_k; k_pos++) {{
-                {u} k_row = b_base + k_pos;
-                bool is_act = q_valid && (k_pos <= q_pos);
-                float k_val = (is_act && d_lane < Dh) ? arena[at_view(d.a, k_row, D + h_off + d_lane)] : {f0};
-                float v_val = (is_act && d_lane < Dh) ? arena[at_view(d.a, k_row, 2u * D + h_off + d_lane)] : {f0};
-                s0[r0 + d_lane] = q_val * k_val;
-                s1[r0 + d_lane] = do_val * v_val;
+        }} else {{
+            {u} b = bh / H_kv;
+            {u} h_kv = bh % H_kv;
+            {u} b_base = b * T;
+            {u} kv_off = h_kv * Dh;
+            for ({u} step = step_start; step < step_end; step++) {{
+                {u} k_pos = (step << 2u) + row_lane;
+                bool k_valid = (k_pos < T);
+                {u} k_row = b_base + (k_valid ? k_pos : 0u);
+                float k0 = (k_valid && has0) ? arena[at_view(d.a, k_row, D + kv_off + d_lane)] : {f0};
+                float k1 = (k_valid && has1) ? arena[at_view(d.a, k_row, D + kv_off + d_lane1)] : {f0};
+                float v0 = (k_valid && has0) ? arena[at_view(d.a, k_row, D + D_kv + kv_off + d_lane)] : {f0};
+                float v1 = (k_valid && has1) ? arena[at_view(d.a, k_row, D + D_kv + kv_off + d_lane1)] : {f0};
+                float dk_acc0 = {f0};
+                float dk_acc1 = {f0};
+                float dv_acc0 = {f0};
+                float dv_acc1 = {f0};
+                {u} min_q = step << 2u;
+                for ({u} g = 0u; g < group; g++) {{
+                    {u} h = h_kv * group + g;
+                    {u} h_off = h * Dh;
+                    {u} lse_base = d.k + (b * H + h) * (2u * T);
+                    {u} d_base = lse_base + T;
+                    for ({u} q_pos = min_q; q_pos < T; q_pos++) {{
+                        {u} q_row = b_base + q_pos;
+                        bool is_act = k_valid && (q_pos >= k_pos);
+                        float q0 = (is_act && has0) ? arena[at_view(d.a, q_row, h_off + d_lane)] : {f0};
+                        float q1 = (is_act && has1) ? arena[at_view(d.a, q_row, h_off + d_lane1)] : {f0};
+                        float do0 = (is_act && has0) ? arena[at_view(d.b, q_row, h_off + d_lane)] : {f0};
+                        float do1 = (is_act && has1) ? arena[at_view(d.b, q_row, h_off + d_lane1)] : {f0};
+                        s0[r0 + d_lane] = q0 * k0 + q1 * k1;
+                        s1[r0 + d_lane] = do0 * v0 + do1 * v1;
 {t.reduce_64_sum2("s0", "s1")}
-                float sc_val = s0[r0];
-                float dp_val = s1[r0];
-                {bar}
-                if (is_act && d_lane < Dh) {{
-                    float p = {t.exp("sc_val * d.p0 - lse")};
-                    float ds = p * (dp_val - d_mean) * d.p0;
-                    dq_acc += ds * k_val;
+                        float sc_val = s0[r0];
+                        float dp_val = s1[r0];
+                        {bar}
+                        if (is_act) {{
+                            float p = {t.exp("sc_val * d.p0 - arena[lse_base + q_pos]")};
+                            float ds = p * (dp_val - arena[d_base + q_pos]) * d.p0;
+                            if (has0) {{
+                                dk_acc0 += ds * q0;
+                                dv_acc0 += p * do0;
+                            }}
+                            if (has1) {{
+                                dk_acc1 += ds * q1;
+                                dv_acc1 += p * do1;
+                            }}
+                        }}
+                    }}
                 }}
-            }}
-            if (q_valid && d_lane < Dh) {{
-                {t.store("d.dest", "q_row", "h_off + d_lane", "dq_acc")}
-            }}
-        }}
-        {bar}
-        for ({u} step = 0u; step < steps; step++) {{
-            {u} k_pos = (step << 2u) + row_lane;
-            bool k_valid = (k_pos < T);
-            {u} k_row = b_base + (k_valid ? k_pos : 0u);
-            float k_val = (k_valid && d_lane < Dh) ? arena[at_view(d.a, k_row, D + h_off + d_lane)] : {f0};
-            float v_val = (k_valid && d_lane < Dh) ? arena[at_view(d.a, k_row, 2u * D + h_off + d_lane)] : {f0};
-            float dk_acc = {f0};
-            float dv_acc = {f0};
-            {u} min_q = step << 2u;
-            for ({u} q_pos = min_q; q_pos < T; q_pos++) {{
-                {u} q_row = b_base + q_pos;
-                bool is_act = k_valid && (q_pos >= k_pos);
-                float q_val = (is_act && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : {f0};
-                float do_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, q_row, h_off + d_lane)] : {f0};
-                s0[r0 + d_lane] = q_val * k_val;
-                s1[r0 + d_lane] = do_val * v_val;
-{t.reduce_64_sum2("s0", "s1")}
-                float sc_val = s0[r0];
-                float dp_val = s1[r0];
-                {bar}
-                if (is_act && d_lane < Dh) {{
-                    float p = {t.exp("sc_val * d.p0 - s_lse[q_pos]")};
-                    float ds = p * (dp_val - s_d[q_pos]) * d.p0;
-                    dk_acc += ds * q_val;
-                    dv_acc += p * do_val;
+                if (k_valid && has0) {{
+                    {t.store("d.dest", "k_row", "D + kv_off + d_lane", "dk_acc0")}
+                    {t.store("d.dest", "k_row", "D + D_kv + kv_off + d_lane", "dv_acc0")}
                 }}
-            }}
-            if (k_valid && d_lane < Dh) {{
-                {t.store("d.dest", "k_row", "D + h_off + d_lane", "dk_acc")}
-                {t.store("d.dest", "k_row", "2u * D + h_off + d_lane", "dv_acc")}
+                if (k_valid && has1) {{
+                    {t.store("d.dest", "k_row", "D + kv_off + d_lane1", "dk_acc1")}
+                    {t.store("d.dest", "k_row", "D + D_kv + kv_off + d_lane1", "dv_acc1")}
+                }}
             }}
         }}
     }} else if (op == 28u) {{
         {u} Tq = d.count;
         {u} Tkv = d.ignore_index;
-        {u} Dh = d.aux_index;
+        {u} Dh = d.aux_index & 0xFFFFu;
         {u} D = d.n;
+        {u} D_kv = d.b.cols / 2u;
         {u} H = D / Dh;
-        {u} b = tg_id / H;
-        {u} h = tg_id % H;
+        {u} group = D / D_kv;
+        {u} q_tiles = (Tq + 63u) >> 6u;
+        {u} q_tile = tg_id % q_tiles;
+        {u} bh = tg_id / q_tiles;
+        {u} b = bh / H;
+        {u} h = bh % H;
         {u} q_base = b * Tq;
         {u} kv_base = b * Tkv;
         {u} h_off = h * Dh;
+        {u} kv_off = (h / group) * Dh;
         {u} row_lane = tid >> 6u;
         {u} d_lane = tid & 63u;
+        {u} d_lane1 = d_lane + 64u;
+        bool has0 = (d_lane < Dh);
+        bool has1 = (d_lane1 < Dh);
         {u} r0 = row_lane << 6u;
-        {u} steps = (Tq + 3u) >> 2u;
+        {u} total_steps = (Tq + 3u) >> 2u;
+        {u} step_start = q_tile << 4u;
+        {u} step_end = min(total_steps, step_start + 16u);
         bool use_mask = (d.targets_offset != 0xFFFFFFFFu);
-        for ({u} step = 0u; step < steps; step++) {{
+        for ({u} step = step_start; step < step_end; step++) {{
             {u} q_pos = (step << 2u) + row_lane;
             bool q_valid = (q_pos < Tq);
             {u} q_row = q_base + (q_valid ? q_pos : 0u);
-            float q_val = (q_valid && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : {f0};
+            float q0 = (q_valid && has0) ? arena[at_view(d.a, q_row, h_off + d_lane)] : {f0};
+            float q1 = (q_valid && has1) ? arena[at_view(d.a, q_row, h_off + d_lane1)] : {f0};
             float m_val = {t.neg_inf};
             float l_val = {f0};
-            float o_acc = {f0};
+            float o_acc0 = {f0};
+            float o_acc1 = {f0};
             for ({u} k_pos = 0u; k_pos < Tkv; k_pos++) {{
                 {u} k_row = kv_base + k_pos;
                 bool k_pad = use_mask && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
                 bool is_act = q_valid && !k_pad;
-                float k_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, k_row, h_off + d_lane)] : {f0};
-                s0[r0 + d_lane] = q_val * k_val;
+                float k0 = (is_act && has0) ? arena[at_view(d.b, k_row, kv_off + d_lane)] : {f0};
+                float k1 = (is_act && has1) ? arena[at_view(d.b, k_row, kv_off + d_lane1)] : {f0};
+                s0[r0 + d_lane] = q0 * k0 + q1 * k1;
 {t.reduce_64_sum("s0")}
                 float score = s0[r0] * d.p0;
                 {bar}
@@ -1130,39 +1235,59 @@ def emit_row_fast_f32_body(t: Dialect) -> str:
                     float alpha = {t.exp("m_val - m_new")};
                     float w = {t.exp("score - m_new")};
                     l_val = l_val * alpha + w;
-                    if (d_lane < Dh) {{
-                        float v_val = arena[at_view(d.b, k_row, D + h_off + d_lane)];
-                        o_acc = o_acc * alpha + w * v_val;
+                    if (has0) {{
+                        float v0 = arena[at_view(d.b, k_row, D_kv + kv_off + d_lane)];
+                        o_acc0 = o_acc0 * alpha + w * v0;
+                    }}
+                    if (has1) {{
+                        float v1 = arena[at_view(d.b, k_row, D_kv + kv_off + d_lane1)];
+                        o_acc1 = o_acc1 * alpha + w * v1;
                     }}
                     m_val = m_new;
                 }}
             }}
-            if (q_valid && d_lane < Dh) {{
-                {t.store("d.dest", "q_row", "h_off + d_lane", "o_acc / l_val")}
+            if (q_valid && has0) {{
+                {t.store("d.dest", "q_row", "h_off + d_lane", "o_acc0 / l_val")}
+            }}
+            if (q_valid && has1) {{
+                {t.store("d.dest", "q_row", "h_off + d_lane1", "o_acc1 / l_val")}
             }}
         }}
     }} else if (op == 29u) {{
         {u} Tq = d.count;
         {u} Tkv = d.ignore_index;
-        {u} Dh = d.aux_index;
+        {u} Dh = d.aux_index & 0xFFFFu;
         {u} D = d.n;
+        {u} D_kv = d.b.cols / 2u;
         {u} H = D / Dh;
-        {u} b = tg_id / H;
-        {u} h = tg_id % H;
+        {u} group = D / D_kv;
+        {u} q_tiles = (Tq + 63u) >> 6u;
+        {u} q_tile = tg_id % q_tiles;
+        {u} bh = tg_id / q_tiles;
+        {u} b = bh / H;
+        {u} h = bh % H;
         {u} q_base = b * Tq;
         {u} kv_base = b * Tkv;
         {u} h_off = h * Dh;
+        {u} kv_off = (h / group) * Dh;
         {u} row_lane = tid >> 6u;
         {u} d_lane = tid & 63u;
+        {u} d_lane1 = d_lane + 64u;
+        bool has0 = (d_lane < Dh);
+        bool has1 = (d_lane1 < Dh);
         {u} r0 = row_lane << 6u;
-        {u} steps = (Tq + 3u) >> 2u;
+        {u} total_steps = (Tq + 3u) >> 2u;
+        {u} step_start = q_tile << 4u;
+        {u} step_end = min(total_steps, step_start + 16u);
         bool use_mask = (d.targets_offset != 0xFFFFFFFFu);
-        for ({u} step = 0u; step < steps; step++) {{
+        for ({u} step = step_start; step < step_end; step++) {{
             {u} q_pos = (step << 2u) + row_lane;
             bool q_valid = (q_pos < Tq);
             {u} q_row = q_base + (q_valid ? q_pos : 0u);
-            float q_val = (q_valid && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : {f0};
-            float do_val = (q_valid && d_lane < Dh) ? arena[at_view(d.c, q_row, h_off + d_lane)] : {f0};
+            float q0 = (q_valid && has0) ? arena[at_view(d.a, q_row, h_off + d_lane)] : {f0};
+            float q1 = (q_valid && has1) ? arena[at_view(d.a, q_row, h_off + d_lane1)] : {f0};
+            float do0 = (q_valid && has0) ? arena[at_view(d.c, q_row, h_off + d_lane)] : {f0};
+            float do1 = (q_valid && has1) ? arena[at_view(d.c, q_row, h_off + d_lane1)] : {f0};
             float m_val = {t.neg_inf};
             float l_val = {f0};
             float ep_val = {f0};
@@ -1170,10 +1295,12 @@ def emit_row_fast_f32_body(t: Dialect) -> str:
                 {u} k_row = kv_base + k_pos;
                 bool k_pad = use_mask && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
                 bool is_act = q_valid && !k_pad;
-                float k_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, k_row, h_off + d_lane)] : {f0};
-                float v_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, k_row, D + h_off + d_lane)] : {f0};
-                s0[r0 + d_lane] = q_val * k_val;
-                s1[r0 + d_lane] = do_val * v_val;
+                float k0 = (is_act && has0) ? arena[at_view(d.b, k_row, kv_off + d_lane)] : {f0};
+                float k1 = (is_act && has1) ? arena[at_view(d.b, k_row, kv_off + d_lane1)] : {f0};
+                float v0 = (is_act && has0) ? arena[at_view(d.b, k_row, D_kv + kv_off + d_lane)] : {f0};
+                float v1 = (is_act && has1) ? arena[at_view(d.b, k_row, D_kv + kv_off + d_lane1)] : {f0};
+                s0[r0 + d_lane] = q0 * k0 + q1 * k1;
+                s1[r0 + d_lane] = do0 * v0 + do1 * v1;
 {t.reduce_64_sum2("s0", "s1")}
                 float score = s0[r0] * d.p0;
                 float dp = s1[r0];
@@ -1189,112 +1316,172 @@ def emit_row_fast_f32_body(t: Dialect) -> str:
             }}
             float lse = m_val + {t.log("l_val")};
             float d_mean = ep_val / l_val;
-            float dq_acc = {f0};
+            float dq_acc0 = {f0};
+            float dq_acc1 = {f0};
             for ({u} k_pos = 0u; k_pos < Tkv; k_pos++) {{
                 {u} k_row = kv_base + k_pos;
                 bool k_pad = use_mask && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
                 bool is_act = q_valid && !k_pad;
-                float k_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, k_row, h_off + d_lane)] : {f0};
-                float v_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, k_row, D + h_off + d_lane)] : {f0};
-                s0[r0 + d_lane] = q_val * k_val;
-                s1[r0 + d_lane] = do_val * v_val;
+                float k0 = (is_act && has0) ? arena[at_view(d.b, k_row, kv_off + d_lane)] : {f0};
+                float k1 = (is_act && has1) ? arena[at_view(d.b, k_row, kv_off + d_lane1)] : {f0};
+                float v0 = (is_act && has0) ? arena[at_view(d.b, k_row, D_kv + kv_off + d_lane)] : {f0};
+                float v1 = (is_act && has1) ? arena[at_view(d.b, k_row, D_kv + kv_off + d_lane1)] : {f0};
+                s0[r0 + d_lane] = q0 * k0 + q1 * k1;
+                s1[r0 + d_lane] = do0 * v0 + do1 * v1;
 {t.reduce_64_sum2("s0", "s1")}
                 float sc_val = s0[r0];
                 float dp_val = s1[r0];
                 {bar}
-                if (is_act && d_lane < Dh) {{
+                if (is_act) {{
                     float p = {t.exp("sc_val * d.p0 - lse")};
                     float ds = p * (dp_val - d_mean) * d.p0;
-                    dq_acc += ds * k_val;
+                    if (has0) dq_acc0 += ds * k0;
+                    if (has1) dq_acc1 += ds * k1;
                 }}
             }}
-            if (q_valid && d_lane < Dh) {{
-                {t.store("d.dest", "q_row", "h_off + d_lane", "dq_acc")}
+            if (q_valid && has0) {{
+                {t.store("d.dest", "q_row", "h_off + d_lane", "dq_acc0")}
+            }}
+            if (q_valid && has1) {{
+                {t.store("d.dest", "q_row", "h_off + d_lane1", "dq_acc1")}
             }}
         }}
     }} else if (op == 30u) {{
         {u} Tq = d.count;
         {u} Tkv = d.ignore_index;
-        {u} Dh = d.aux_index;
+        {u} Dh = d.aux_index & 0xFFFFu;
+        {u} pass_id = d.aux_index >> 16u;
         {u} D = d.a.cols;
+        {u} D_kv = d.b.cols / 2u;
         {u} H = D / Dh;
-        {u} b = tg_id / H;
-        {u} h = tg_id % H;
-        {u} q_base = b * Tq;
-        {u} kv_base = b * Tkv;
-        {u} h_off = h * Dh;
+        {u} H_kv = D_kv / Dh;
+        {u} group = D / D_kv;
         {u} row_lane = tid >> 6u;
         {u} d_lane = tid & 63u;
+        {u} d_lane1 = d_lane + 64u;
+        bool has0 = (d_lane < Dh);
+        bool has1 = (d_lane1 < Dh);
         {u} r0 = row_lane << 6u;
-        {u} q_steps = (Tq + 3u) >> 2u;
-        {u} kv_steps = (Tkv + 3u) >> 2u;
         bool use_mask = (d.targets_offset != 0xFFFFFFFFu);
-        for ({u} step = 0u; step < q_steps; step++) {{
-            {u} q_pos = (step << 2u) + row_lane;
-            bool q_valid = (q_pos < Tq);
-            {u} q_row = q_base + (q_valid ? q_pos : 0u);
-            float q_val = (q_valid && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : {f0};
-            float do_val = (q_valid && d_lane < Dh) ? arena[at_view(d.c, q_row, h_off + d_lane)] : {f0};
-            float m_val = {t.neg_inf};
-            float l_val = {f0};
-            float ep_val = {f0};
-            for ({u} k_pos = 0u; k_pos < Tkv; k_pos++) {{
-                {u} k_row = kv_base + k_pos;
-                bool k_pad = use_mask && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
-                bool is_act = q_valid && !k_pad;
-                float k_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, k_row, h_off + d_lane)] : {f0};
-                float v_val = (is_act && d_lane < Dh) ? arena[at_view(d.b, k_row, D + h_off + d_lane)] : {f0};
-                s0[r0 + d_lane] = q_val * k_val;
-                s1[r0 + d_lane] = do_val * v_val;
+        if (pass_id == 0u) {{
+            {u} q_tiles = (Tq + 63u) >> 6u;
+            {u} q_tile = tg_id % q_tiles;
+            {u} bh = tg_id / q_tiles;
+            {u} b = bh / H;
+            {u} h = bh % H;
+            {u} q_base = b * Tq;
+            {u} kv_base = b * Tkv;
+            {u} h_off = h * Dh;
+            {u} kv_off = (h / group) * Dh;
+            {u} lse_base = d.k + bh * (2u * Tq);
+            {u} d_base = lse_base + Tq;
+            {u} q_steps = (Tq + 3u) >> 2u;
+            {u} step_start = q_tile << 4u;
+            {u} step_end = min(q_steps, step_start + 16u);
+            for ({u} step = step_start; step < step_end; step++) {{
+                {u} q_pos = (step << 2u) + row_lane;
+                bool q_valid = (q_pos < Tq);
+                {u} q_row = q_base + (q_valid ? q_pos : 0u);
+                float q0 = (q_valid && has0) ? arena[at_view(d.a, q_row, h_off + d_lane)] : {f0};
+                float q1 = (q_valid && has1) ? arena[at_view(d.a, q_row, h_off + d_lane1)] : {f0};
+                float do0 = (q_valid && has0) ? arena[at_view(d.c, q_row, h_off + d_lane)] : {f0};
+                float do1 = (q_valid && has1) ? arena[at_view(d.c, q_row, h_off + d_lane1)] : {f0};
+                float m_val = {t.neg_inf};
+                float l_val = {f0};
+                float ep_val = {f0};
+                for ({u} k_pos = 0u; k_pos < Tkv; k_pos++) {{
+                    {u} k_row = kv_base + k_pos;
+                    bool k_pad = use_mask && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
+                    bool is_act = q_valid && !k_pad;
+                    float k0 = (is_act && has0) ? arena[at_view(d.b, k_row, kv_off + d_lane)] : {f0};
+                    float k1 = (is_act && has1) ? arena[at_view(d.b, k_row, kv_off + d_lane1)] : {f0};
+                    float v0 = (is_act && has0) ? arena[at_view(d.b, k_row, D_kv + kv_off + d_lane)] : {f0};
+                    float v1 = (is_act && has1) ? arena[at_view(d.b, k_row, D_kv + kv_off + d_lane1)] : {f0};
+                    s0[r0 + d_lane] = q0 * k0 + q1 * k1;
+                    s1[r0 + d_lane] = do0 * v0 + do1 * v1;
 {t.reduce_64_sum2("s0", "s1")}
-                float score = s0[r0] * d.p0;
-                float dp = s1[r0];
-                {bar}
-                if (is_act) {{
-                    float m_new = (score > m_val) ? score : m_val;
-                    float alpha = {t.exp("m_val - m_new")};
-                    float w = {t.exp("score - m_new")};
-                    l_val = l_val * alpha + w;
-                    ep_val = ep_val * alpha + w * dp;
-                    m_val = m_new;
+                    float score = s0[r0] * d.p0;
+                    float dp = s1[r0];
+                    {bar}
+                    if (is_act) {{
+                        float m_new = (score > m_val) ? score : m_val;
+                        float alpha = {t.exp("m_val - m_new")};
+                        float w = {t.exp("score - m_new")};
+                        l_val = l_val * alpha + w;
+                        ep_val = ep_val * alpha + w * dp;
+                        m_val = m_new;
+                    }}
+                }}
+                if (q_valid && d_lane == 0u) {{
+                    arena[lse_base + q_pos] = m_val + {t.log("l_val")};
+                    arena[d_base + q_pos] = ep_val / l_val;
                 }}
             }}
-            if (q_valid && d_lane == 0u) {{
-                s_lse[q_pos] = m_val + {t.log("l_val")};
-                s_d[q_pos] = ep_val / l_val;
-            }}
-        }}
-        {bar}
-        for ({u} step = 0u; step < kv_steps; step++) {{
-            {u} k_pos = (step << 2u) + row_lane;
-            bool k_valid = (k_pos < Tkv);
-            {u} k_row = kv_base + (k_valid ? k_pos : 0u);
-            bool k_pad = use_mask && k_valid && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
-            bool k_act = k_valid && !k_pad;
-            float k_val = (k_act && d_lane < Dh) ? arena[at_view(d.b, k_row, h_off + d_lane)] : {f0};
-            float v_val = (k_act && d_lane < Dh) ? arena[at_view(d.b, k_row, D + h_off + d_lane)] : {f0};
-            float dk_acc = {f0};
-            float dv_acc = {f0};
-            for ({u} q_pos = 0u; q_pos < Tq; q_pos++) {{
-                {u} q_row = q_base + q_pos;
-                float q_val = (k_act && d_lane < Dh) ? arena[at_view(d.a, q_row, h_off + d_lane)] : {f0};
-                float do_val = (k_act && d_lane < Dh) ? arena[at_view(d.c, q_row, h_off + d_lane)] : {f0};
-                s0[r0 + d_lane] = q_val * k_val;
-                s1[r0 + d_lane] = do_val * v_val;
+        }} else {{
+            {u} kv_tiles = (Tkv + 63u) >> 6u;
+            {u} kv_tile = tg_id % kv_tiles;
+            {u} bh = tg_id / kv_tiles;
+            {u} b = bh / H_kv;
+            {u} h_kv = bh % H_kv;
+            {u} q_base = b * Tq;
+            {u} kv_base = b * Tkv;
+            {u} kv_off = h_kv * Dh;
+            {u} kv_steps = (Tkv + 3u) >> 2u;
+            {u} step_start = kv_tile << 4u;
+            {u} step_end = min(kv_steps, step_start + 16u);
+            for ({u} step = step_start; step < step_end; step++) {{
+                {u} k_pos = (step << 2u) + row_lane;
+                bool k_valid = (k_pos < Tkv);
+                {u} k_row = kv_base + (k_valid ? k_pos : 0u);
+                bool k_pad = use_mask && k_valid && (k_pos > 0u) && (targets[d.targets_offset + k_row] == 0u);
+                bool k_act = k_valid && !k_pad;
+                float k0 = (k_act && has0) ? arena[at_view(d.b, k_row, kv_off + d_lane)] : {f0};
+                float k1 = (k_act && has1) ? arena[at_view(d.b, k_row, kv_off + d_lane1)] : {f0};
+                float v0 = (k_act && has0) ? arena[at_view(d.b, k_row, D_kv + kv_off + d_lane)] : {f0};
+                float v1 = (k_act && has1) ? arena[at_view(d.b, k_row, D_kv + kv_off + d_lane1)] : {f0};
+                float dk_acc0 = {f0};
+                float dk_acc1 = {f0};
+                float dv_acc0 = {f0};
+                float dv_acc1 = {f0};
+                for ({u} g = 0u; g < group; g++) {{
+                    {u} h = h_kv * group + g;
+                    {u} h_off = h * Dh;
+                    {u} lse_base = d.k + (b * H + h) * (2u * Tq);
+                    {u} d_base = lse_base + Tq;
+                    for ({u} q_pos = 0u; q_pos < Tq; q_pos++) {{
+                        {u} q_row = q_base + q_pos;
+                        float q0 = (k_act && has0) ? arena[at_view(d.a, q_row, h_off + d_lane)] : {f0};
+                        float q1 = (k_act && has1) ? arena[at_view(d.a, q_row, h_off + d_lane1)] : {f0};
+                        float do0 = (k_act && has0) ? arena[at_view(d.c, q_row, h_off + d_lane)] : {f0};
+                        float do1 = (k_act && has1) ? arena[at_view(d.c, q_row, h_off + d_lane1)] : {f0};
+                        s0[r0 + d_lane] = q0 * k0 + q1 * k1;
+                        s1[r0 + d_lane] = do0 * v0 + do1 * v1;
 {t.reduce_64_sum2("s0", "s1")}
-                float sc_val = s0[r0];
-                float dp_val = s1[r0];
-                {bar}
-                if (k_act && d_lane < Dh) {{
-                    float p = {t.exp("sc_val * d.p0 - s_lse[q_pos]")};
-                    float ds = p * (dp_val - s_d[q_pos]) * d.p0;
-                    dk_acc += ds * q_val;
-                    dv_acc += p * do_val;
+                        float sc_val = s0[r0];
+                        float dp_val = s1[r0];
+                        {bar}
+                        if (k_act) {{
+                            float p = {t.exp("sc_val * d.p0 - arena[lse_base + q_pos]")};
+                            float ds = p * (dp_val - arena[d_base + q_pos]) * d.p0;
+                            if (has0) {{
+                                dk_acc0 += ds * q0;
+                                dv_acc0 += p * do0;
+                            }}
+                            if (has1) {{
+                                dk_acc1 += ds * q1;
+                                dv_acc1 += p * do1;
+                            }}
+                        }}
+                    }}
                 }}
-            }}
-            if (k_valid && d_lane < Dh) {{
-                {t.store("d.dest", "k_row", "h_off + d_lane", "dk_acc")}
-                {t.store("d.dest", "k_row", "D + h_off + d_lane", "dv_acc")}
+                if (k_valid && has0) {{
+                    {t.store("d.dest", "k_row", "kv_off + d_lane", "dk_acc0")}
+                    {t.store("d.dest", "k_row", "D_kv + kv_off + d_lane", "dv_acc0")}
+                }}
+                if (k_valid && has1) {{
+                    {t.store("d.dest", "k_row", "kv_off + d_lane1", "dk_acc1")}
+                    {t.store("d.dest", "k_row", "D_kv + kv_off + d_lane1", "dv_acc1")}
+                }}
             }}
         }}
     }}"""
@@ -1303,6 +1490,39 @@ def emit_row_fast_f32_body(t: Dialect) -> str:
 # ---------------------------------------------------------------------------
 # Backend-specific wrappers (hardware GEMM + ABI glue)
 # ---------------------------------------------------------------------------
+
+def _rewrite_view_loads(src: str, *, pass_arena: bool) -> str:
+    """Rewrite every ``arena[at_view(v, r, c)]`` read into ``load_view([arena, ]v, r, c)``."""
+    needle = "arena[at_view("
+    prefix = "load_view(arena, " if pass_arena else "load_view("
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        pos = src.find(needle, i)
+        if pos == -1:
+            out.append(src[i:])
+            break
+        out.append(src[i:pos])
+        j = pos + len(needle)
+        depth = 1
+        while j < n and depth > 0:
+            ch = src[j]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            j += 1
+        # Expect closing ']' immediately after ')'
+        if j < n and src[j] == "]":
+            inner = src[pos + len(needle) : j - 1]
+            out.append(f"{prefix}{inner})")
+            i = j + 1
+        else:
+            out.append(needle)
+            i = pos + len(needle)
+    return "".join(out)
+
 
 def _emit_metal_simd_gemm(
     name: str,
@@ -1348,14 +1568,14 @@ kernel void {name}(
             uint c = idx & 31u;
             uint gr = block_row + r;
             uint gc = k0 + c;
-            As[r][c] = (gr < d.m && gc < d.k) ? {cast_open}arena[at_view(d.a, gr, gc)]{cast_close} : {zero_lit};
+            As[r][c] = (gr < d.m && gc < d.k) ? {cast_open}load_view(arena, d.a, gr, gc){cast_close} : {zero_lit};
         }}
         for (uint idx = tid; idx < BK * BN; idx += 128u) {{
             uint r = idx >> 5u;
             uint c = idx & 31u;
             uint gr = k0 + r;
             uint gc = block_col + c;
-            Bs[r][c] = (gr < d.k && gc < d.n) ? {cast_open}arena[at_view(d.b, gr, gc)]{cast_close} : {zero_lit};
+            Bs[r][c] = (gr < d.k && gc < d.n) ? {cast_open}load_view(arena, d.b, gr, gc){cast_close} : {zero_lit};
         }}
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1445,14 +1665,31 @@ struct ConvDims {
 inline uint at_view(ViewDesc v, uint r, uint col) {
     uint rr = (v.rows == 1u) ? 0u : r;
     uint cc = (v.cols == 1u) ? 0u : col;
-    return v.offset + rr * v.stride + cc;
+    return v.offset + rr * (v.stride & 0x7FFFFFFFu) + cc;
+}
+
+inline float load_view(const device float *arena, ViewDesc v, uint r, uint col) {
+    uint rr = (v.rows == 1u) ? 0u : r;
+    uint cc = (v.cols == 1u) ? 0u : col;
+    uint st = v.stride & 0x7FFFFFFFu;
+    if ((v.stride & 0x80000000u) != 0u) {
+        const device half *h = (const device half *)(arena + v.offset);
+        return float(h[rr * st + cc]);
+    }
+    return arena[v.offset + rr * st + cc];
 }
 
 inline void store_checked(device float *arena, ViewDesc dest, uint r, uint col, float val, device atomic_uint *fault) {
     if (!isfinite(val)) {
         atomic_store_explicit(fault, 1u, memory_order_relaxed);
     }
-    arena[dest.offset + r * dest.stride + col] = val;
+    uint st = dest.stride & 0x7FFFFFFFu;
+    if ((dest.stride & 0x80000000u) != 0u) {
+        device half *h = (device half *)(arena + dest.offset);
+        h[r * st + col] = half(clamp(val, -65504.0f, 65504.0f));
+    } else {
+        arena[dest.offset + r * st + col] = val;
+    }
 }
 """)
 
@@ -1508,7 +1745,7 @@ def render_metal() -> str:
         + "    device const uint *targets [[buffer(3)]],\n"
         + "    uint gid [[thread_position_in_grid]]\n"
         + ") {\n"
-        + emit_point_f32_body(METAL)
+        + _rewrite_view_loads(emit_point_f32_body(METAL), pass_arena=True)
         + "\n}\n\n"
         + "inline uint conv_xi(ConvDims d, uint n, uint c, uint y, uint x) {\n"
         + "    return d.a_offset + ((n * d.ci + c) * d.h + y) * d.w + x;\n"
@@ -1538,9 +1775,7 @@ def render_metal() -> str:
         + ") {\n"
         + "    threadgroup float s0[256];\n"
         + "    threadgroup float s1[256];\n"
-        + "    threadgroup float s_lse[2048];\n"
-        + "    threadgroup float s_d[2048];\n"
-        + emit_row_fast_f32_body(METAL)
+        + _rewrite_view_loads(emit_row_fast_f32_body(METAL), pass_arena=True)
         + "\n}\n"
     )
 
@@ -1549,13 +1784,13 @@ _VULKAN_PREAMBLE = textwrap.dedent("""\
 #version 450
 // GENERATED BY ygaraty/backends/native/training/kernel_codegen.py — DO NOT EDIT BY HAND.
 // Re-generate with: python -m ygaraty.backends.native.training.kernel_codegen
-#ifdef SHADER_matmul_f16
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
-#endif
+#extension GL_EXT_shader_16bit_storage : enable
 
 layout(std430, set = 0, binding = 0) buffer ArenaBuf { float arena[]; };
 layout(std430, set = 0, binding = 1) buffer FaultBuf { uint fault; };
 layout(std430, set = 0, binding = 2) readonly buffer TargetsBuf { uint targets[]; };
+layout(std430, set = 0, binding = 3) buffer ArenaF16Buf { float16_t arena_h[]; };
 
 struct ViewDesc {
     uint rows;
@@ -1604,14 +1839,29 @@ layout(push_constant) uniform PointDims {
 uint at_view(ViewDesc v, uint r, uint col) {
     uint rr = (v.rows == 1u) ? 0u : r;
     uint cc = (v.cols == 1u) ? 0u : col;
-    return v.offset + rr * v.stride + cc;
+    return v.offset + rr * (v.stride & 0x7FFFFFFFu) + cc;
+}
+
+float load_view(ViewDesc v, uint r, uint col) {
+    uint rr = (v.rows == 1u) ? 0u : r;
+    uint cc = (v.cols == 1u) ? 0u : col;
+    uint st = v.stride & 0x7FFFFFFFu;
+    if ((v.stride & 0x80000000u) != 0u) {
+        return float(arena_h[v.offset * 2u + rr * st + cc]);
+    }
+    return arena[v.offset + rr * st + cc];
 }
 
 void store_checked(ViewDesc dest, uint r, uint col, float val) {
     if (isnan(val) || isinf(val)) {
         atomicExchange(fault, 1u);
     }
-    arena[dest.offset + r * dest.stride + col] = val;
+    uint st = dest.stride & 0x7FFFFFFFu;
+    if ((dest.stride & 0x80000000u) != 0u) {
+        arena_h[dest.offset * 2u + r * st + col] = float16_t(clamp(val, -65504.0, 65504.0));
+    } else {
+        arena[dest.offset + r * st + col] = val;
+    }
 }
 #endif
 """)
@@ -1648,7 +1898,7 @@ void main() {
             uint c = idx & 15u;
             uint gr = block_row + r;
             uint gc = k0 + c;
-            float val = (gr < d.m && gc < d.k) ? arena[at_view(d.a, gr, gc)] : 0.0;
+            float val = (gr < d.m && gc < d.k) ? load_view(d.a, gr, gc) : 0.0;
 #ifdef SHADER_matmul_f16
             As[r][c] = float16_t(val);
 #else
@@ -1661,7 +1911,7 @@ void main() {
             uint c = idx & 63u;
             uint gr = k0 + r;
             uint gc = block_col + c;
-            float val = (gr < d.k && gc < d.n) ? arena[at_view(d.b, gr, gc)] : 0.0;
+            float val = (gr < d.k && gc < d.n) ? load_view(d.b, gr, gc) : 0.0;
 #ifdef SHADER_matmul_f16
             Bs[r][c] = float16_t(val);
 #else
@@ -1708,7 +1958,7 @@ def render_vulkan() -> str:
         + "layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;\n"
         + "void main() {\n"
         + "    uint gid = gl_GlobalInvocationID.x;\n"
-        + emit_point_f32_body(VULKAN)
+        + _rewrite_view_loads(emit_point_f32_body(VULKAN), pass_arena=False)
         + "\n}\n\n"
         + _VULKAN_MATMUL
         + "\n#elif defined(SHADER_conv_f32)\n"
@@ -1729,13 +1979,11 @@ def render_vulkan() -> str:
         + "#if defined(SHADER_row_fast_f32)\n"
         + "layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;\n\n"
         + "shared float s0[256];\n"
-        + "shared float s1[256];\n"
-        + "shared float s_lse[2048];\n"
-        + "shared float s_d[2048];\n\n"
+        + "shared float s1[256];\n\n"
         + "void main() {\n"
         + "    uint tg_id = gl_WorkGroupID.x;\n"
         + "    uint tid = gl_LocalInvocationID.x;\n"
-        + emit_row_fast_f32_body(VULKAN)
+        + _rewrite_view_loads(emit_row_fast_f32_body(VULKAN), pass_arena=False)
         + "\n}\n#endif\n"
     )
 
@@ -1760,7 +2008,18 @@ typedef YGViewDesc YGView;
 __device__ __forceinline__ uint32_t at_view(YGView v, uint32_t r, uint32_t col) {
     uint32_t rr = (v.rows == 1u) ? 0u : r;
     uint32_t cc = (v.cols == 1u) ? 0u : col;
-    return v.offset + rr * v.stride + cc;
+    return v.offset + rr * (v.stride & 0x7FFFFFFFu) + cc;
+}
+
+__device__ __forceinline__ float load_view(const float *arena, YGView v, uint32_t r, uint32_t col) {
+    uint32_t rr = (v.rows == 1u) ? 0u : r;
+    uint32_t cc = (v.cols == 1u) ? 0u : col;
+    uint32_t st = v.stride & 0x7FFFFFFFu;
+    if ((v.stride & 0x80000000u) != 0u) {
+        const __half *h = reinterpret_cast<const __half *>(arena + v.offset);
+        return __half2float(h[rr * st + cc]);
+    }
+    return arena[v.offset + rr * st + cc];
 }
 
 __device__ __forceinline__ void store_checked(
@@ -1769,13 +2028,21 @@ __device__ __forceinline__ void store_checked(
     if (!isfinite(val)) {
         atomicExch(fault, 1u);
     }
-    arena[dest.offset + r * dest.stride + col] = val;
+    uint32_t st = dest.stride & 0x7FFFFFFFu;
+    if ((dest.stride & 0x80000000u) != 0u) {
+        __half *h = reinterpret_cast<__half *>(arena + dest.offset);
+        h[r * st + col] = __float2half(fminf(fmaxf(val, -65504.0f), 65504.0f));
+    } else {
+        arena[dest.offset + r * st + col] = val;
+    }
 }
 
-__global__ void cast_f32_to_bf16(const float *src, rocblas_bfloat16 *dst, uint32_t src_off, uint32_t dst_off, uint32_t count) {
+__global__ void cast_view_to_bf16(const float *arena, YGView v, rocblas_bfloat16 *dst, uint32_t dst_off, uint32_t count) {
     uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
     if (gid < count) {
-        dst[dst_off + gid] = rocblas_bfloat16(src[src_off + gid]);
+        uint32_t r = gid / v.cols;
+        uint32_t c = gid % v.cols;
+        dst[dst_off + gid] = rocblas_bfloat16(load_view(arena, v, r, c));
     }
 }
 
@@ -2122,20 +2389,26 @@ int yg_train_execute_ops(void *raw_ctx, const YGTrainOp *ops, uint32_t num_ops) 
             }
         } else if (op->kind == 1u || op->kind == 2u) {
             const YGPointDims *d = &op->u.point;
+            bool a_f16 = (d->a.stride & 0x80000000u) != 0u;
+            bool b_f16 = (d->b.stride & 0x80000000u) != 0u;
+            bool c_f16 = (d->dest.stride & 0x80000000u) != 0u;
+            uint32_t a_st = d->a.stride & 0x7FFFFFFFu;
+            uint32_t b_st = d->b.stride & 0x7FFFFFFFu;
+            uint32_t c_st = d->dest.stride & 0x7FFFFFFFu;
             bool contiguous = (d->a.rows == d->m && d->a.cols == d->k &&
                                d->b.rows == d->k && d->b.cols == d->n &&
                                d->dest.rows == d->m && d->dest.cols == d->n);
-            if (contiguous && op->kind == 1u) {
+            if (contiguous && op->kind == 1u && !a_f16 && !b_f16 && !c_f16) {
                 rocblas_sgemm(
                     ctx->blas, rocblas_operation_none, rocblas_operation_none,
                     int(d->n), int(d->m), int(d->k),
                     &alpha,
-                    ctx->dev_arena + d->b.offset, int(d->b.stride),
-                    ctx->dev_arena + d->a.offset, int(d->a.stride),
+                    ctx->dev_arena + d->b.offset, int(b_st),
+                    ctx->dev_arena + d->a.offset, int(a_st),
                     &beta,
-                    ctx->dev_arena + d->dest.offset, int(d->dest.stride)
+                    ctx->dev_arena + d->dest.offset, int(c_st)
                 );
-            } else if (contiguous && op->kind == 2u && d->a.stride == d->k && d->b.stride == d->n) {
+            } else if (contiguous && op->kind == 2u && a_st == d->k && b_st == d->n) {
                 uint32_t elemsA = d->m * d->k;
                 uint32_t elemsB = d->k * d->n;
                 uint32_t offB = (elemsA + 15u) & ~15u;
@@ -2147,13 +2420,15 @@ int yg_train_execute_ops(void *raw_ctx, const YGTrainOp *ops, uint32_t num_ops) 
                     ctx->bf16_cap = alloc;
                 }
                 hipLaunchKernelGGL(
-                    cast_f32_to_bf16, dim3((elemsA + 255u) / 256u), dim3(256), 0, ctx->stream,
-                    ctx->dev_arena, ctx->dev_bf16, d->a.offset, 0u, elemsA
+                    cast_view_to_bf16, dim3((elemsA + 255u) / 256u), dim3(256), 0, ctx->stream,
+                    ctx->dev_arena, d->a, ctx->dev_bf16, 0u, elemsA
                 );
                 hipLaunchKernelGGL(
-                    cast_f32_to_bf16, dim3((elemsB + 255u) / 256u), dim3(256), 0, ctx->stream,
-                    ctx->dev_arena, ctx->dev_bf16, d->b.offset, offB, elemsB
+                    cast_view_to_bf16, dim3((elemsB + 255u) / 256u), dim3(256), 0, ctx->stream,
+                    ctx->dev_arena, d->b, ctx->dev_bf16, offB, elemsB
                 );
+                rocblas_datatype c_dt = c_f16 ? rocblas_datatype_f16_r : rocblas_datatype_f32_r;
+                void *c_ptr = static_cast<void *>(ctx->dev_arena + d->dest.offset);
                 rocblas_gemm_ex(
                     ctx->blas, rocblas_operation_none, rocblas_operation_none,
                     int(d->n), int(d->m), int(d->k),
@@ -2161,8 +2436,8 @@ int yg_train_execute_ops(void *raw_ctx, const YGTrainOp *ops, uint32_t num_ops) 
                     ctx->dev_bf16 + offB, rocblas_datatype_bf16_r, int(d->n),
                     ctx->dev_bf16, rocblas_datatype_bf16_r, int(d->k),
                     &beta,
-                    ctx->dev_arena + d->dest.offset, rocblas_datatype_f32_r, int(d->dest.stride),
-                    ctx->dev_arena + d->dest.offset, rocblas_datatype_f32_r, int(d->dest.stride),
+                    c_ptr, c_dt, int(c_st),
+                    c_ptr, c_dt, int(c_st),
                     rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0
                 );
             } else {
@@ -2197,10 +2472,10 @@ def render_hip() -> str:
     """Render complete ``hip_training.hip`` from the canonical op table."""
     return (
         GENERATED_BANNER
-        + _HIP_PREAMBLE
+        + _rewrite_view_loads(_HIP_PREAMBLE, pass_arena=True)
         + "\n__global__ void point_f32(float *arena, YGPointDims d, uint32_t *fault, const uint32_t *targets) {\n"
         + "    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;\n"
-        + emit_point_f32_body(HIP)
+        + _rewrite_view_loads(emit_point_f32_body(HIP), pass_arena=True)
         + "\n}\n\n"
         + "__device__ __forceinline__ uint32_t conv_xi(YGConvDims d, uint32_t n, uint32_t c, uint32_t y, uint32_t x) {\n"
         + "    return d.a_offset + ((n * d.ci + c) * d.h + y) * d.w + x;\n"
@@ -2218,11 +2493,9 @@ def render_hip() -> str:
         + "__global__ void row_fast_f32(float *arena, YGPointDims d, uint32_t *fault, const uint32_t *targets) {\n"
         + "    __shared__ float s0[256];\n"
         + "    __shared__ float s1[256];\n"
-        + "    __shared__ float s_lse[2048];\n"
-        + "    __shared__ float s_d[2048];\n"
         + "    uint32_t tg_id = blockIdx.x;\n"
         + "    uint32_t tid = threadIdx.x;\n"
-        + emit_row_fast_f32_body(HIP)
+        + _rewrite_view_loads(emit_row_fast_f32_body(HIP), pass_arena=True)
         + "\n}\n\n"
         + _HIP_HOST_API
     )
@@ -2418,15 +2691,20 @@ fn point_f32(@builtin(global_invocation_id) id: vec3<u32>) {
     let T = d.count;
     let Dh = d.aux_index;
     let D = d.n;
+    let D_kv = (d.a.y - D) / 2u;
+    let group = D / D_kv;
     let b_base = (row / T) * T;
     let q_pos = row % T;
-    let h_off = (col / Dh) * Dh;
+    let q_h = col / Dh;
+    let h_off = q_h * Dh;
+    let kv_off = (q_h / group) * Dh;
+    let d_lane = col % Dh;
     var max_s: f32 = -3.402823466e+38;
     for (var k_pos: u32 = 0u; k_pos <= q_pos; k_pos = k_pos + 1u) {
       var dotv: f32 = 0.0;
       let k_row = b_base + k_pos;
       for (var j: u32 = 0u; j < Dh; j = j + 1u) {
-        dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
+        dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + kv_off + j)];
       }
       dotv = dotv * d.p0;
       if (dotv > max_s) { max_s = dotv; }
@@ -2437,29 +2715,32 @@ fn point_f32(@builtin(global_invocation_id) id: vec3<u32>) {
       var dotv: f32 = 0.0;
       let k_row = b_base + k_pos;
       for (var j: u32 = 0u; j < Dh; j = j + 1u) {
-        dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
+        dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + kv_off + j)];
       }
       let w = exp(dotv * d.p0 - max_s);
       sum_e = sum_e + w;
-      acc = acc + w * arena[at_view(d.a, k_row, 2u * D + col)];
+      acc = acc + w * arena[at_view(d.a, k_row, D + D_kv + kv_off + d_lane)];
     }
     val = acc / sum_e;
   } else if (op == 26u) {
     let T = d.count;
     let Dh = d.aux_index;
     let D = d.b.y;
-    let part = col / D;
-    let c_idx = col % D;
+    let D_kv = (d.a.y - D) / 2u;
+    let group = D / D_kv;
     let b_base = (row / T) * T;
     let pos = row % T;
-    let h_off = (c_idx / Dh) * Dh;
-    if (part == 0u) {
+    if (col < D) {
+      let q_h = col / Dh;
+      let h_off = q_h * Dh;
+      let kv_off = (q_h / group) * Dh;
+      let d_lane = col % Dh;
       var max_s: f32 = -3.402823466e+38;
       for (var k_pos: u32 = 0u; k_pos <= pos; k_pos = k_pos + 1u) {
         var dotv: f32 = 0.0;
         let k_row = b_base + k_pos;
         for (var j: u32 = 0u; j < Dh; j = j + 1u) {
-          dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
+          dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + kv_off + j)];
         }
         dotv = dotv * d.p0;
         if (dotv > max_s) { max_s = dotv; }
@@ -2471,8 +2752,8 @@ fn point_f32(@builtin(global_invocation_id) id: vec3<u32>) {
         var dp: f32 = 0.0;
         let k_row = b_base + k_pos;
         for (var j: u32 = 0u; j < Dh; j = j + 1u) {
-          dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
-          dp = dp + arena[at_view(d.b, row, h_off + j)] * arena[at_view(d.a, k_row, 2u * D + h_off + j)];
+          dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + kv_off + j)];
+          dp = dp + arena[at_view(d.b, row, h_off + j)] * arena[at_view(d.a, k_row, D + D_kv + kv_off + j)];
         }
         let e = exp(dotv * d.p0 - max_s);
         sum_e = sum_e + e;
@@ -2485,54 +2766,62 @@ fn point_f32(@builtin(global_invocation_id) id: vec3<u32>) {
         var dp: f32 = 0.0;
         let k_row = b_base + k_pos;
         for (var j: u32 = 0u; j < Dh; j = j + 1u) {
-          dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + h_off + j)];
-          dp = dp + arena[at_view(d.b, row, h_off + j)] * arena[at_view(d.a, k_row, 2u * D + h_off + j)];
+          dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.a, k_row, D + kv_off + j)];
+          dp = dp + arena[at_view(d.b, row, h_off + j)] * arena[at_view(d.a, k_row, D + D_kv + kv_off + j)];
         }
         let p = exp(dotv * d.p0 - max_s) / sum_e;
         let ds = p * (dp - d_mean) * d.p0;
-        acc = acc + ds * arena[at_view(d.a, k_row, D + c_idx)];
+        acc = acc + ds * arena[at_view(d.a, k_row, D + kv_off + d_lane)];
       }
       val = acc;
     } else {
+      let part = select(2u, 1u, col < D + D_kv);
+      let kv_c = select(col - D - D_kv, col - D, part == 1u);
+      let kv_h = kv_c / Dh;
+      let kv_off = kv_h * Dh;
+      let d_lane = kv_c % Dh;
       var acc: f32 = 0.0;
-      for (var q_pos: u32 = pos; q_pos < T; q_pos = q_pos + 1u) {
-        let q_row = b_base + q_pos;
-        var max_s: f32 = -3.402823466e+38;
-        for (var kp: u32 = 0u; kp <= q_pos; kp = kp + 1u) {
-          var dotv: f32 = 0.0;
-          let kr = b_base + kp;
-          for (var j: u32 = 0u; j < Dh; j = j + 1u) {
-            dotv = dotv + arena[at_view(d.a, q_row, h_off + j)] * arena[at_view(d.a, kr, D + h_off + j)];
-          }
-          dotv = dotv * d.p0;
-          if (dotv > max_s) { max_s = dotv; }
-        }
-        var sum_e: f32 = 0.0;
-        var sum_ep: f32 = 0.0;
-        var s_pos: f32 = 0.0;
-        var dp_pos: f32 = 0.0;
-        for (var kp: u32 = 0u; kp <= q_pos; kp = kp + 1u) {
-          var dotv: f32 = 0.0;
-          var dp: f32 = 0.0;
-          let kr = b_base + kp;
-          for (var j: u32 = 0u; j < Dh; j = j + 1u) {
-            dotv = dotv + arena[at_view(d.a, q_row, h_off + j)] * arena[at_view(d.a, kr, D + h_off + j)];
-            if (part == 1u) {
-              dp = dp + arena[at_view(d.b, q_row, h_off + j)] * arena[at_view(d.a, kr, 2u * D + h_off + j)];
+      for (var g: u32 = 0u; g < group; g = g + 1u) {
+        let h_off = (kv_h * group + g) * Dh;
+        for (var q_pos: u32 = pos; q_pos < T; q_pos = q_pos + 1u) {
+          let q_row = b_base + q_pos;
+          var max_s: f32 = -3.402823466e+38;
+          for (var kp: u32 = 0u; kp <= q_pos; kp = kp + 1u) {
+            var dotv: f32 = 0.0;
+            let kr = b_base + kp;
+            for (var j: u32 = 0u; j < Dh; j = j + 1u) {
+              dotv = dotv + arena[at_view(d.a, q_row, h_off + j)] * arena[at_view(d.a, kr, D + kv_off + j)];
             }
+            dotv = dotv * d.p0;
+            if (dotv > max_s) { max_s = dotv; }
           }
-          let s = dotv * d.p0;
-          let e = exp(s - max_s);
-          sum_e = sum_e + e;
-          if (part == 1u) { sum_ep = sum_ep + e * dp; }
-          if (kp == pos) { s_pos = s; dp_pos = dp; }
-        }
-        let p_pos = exp(s_pos - max_s) / sum_e;
-        if (part == 2u) {
-          acc = acc + p_pos * arena[at_view(d.b, q_row, c_idx)];
-        } else {
-          let ds = p_pos * (dp_pos - sum_ep / sum_e) * d.p0;
-          acc = acc + ds * arena[at_view(d.a, q_row, c_idx)];
+          var sum_e: f32 = 0.0;
+          var sum_ep: f32 = 0.0;
+          var s_pos: f32 = 0.0;
+          var dp_pos: f32 = 0.0;
+          for (var kp: u32 = 0u; kp <= q_pos; kp = kp + 1u) {
+            var dotv: f32 = 0.0;
+            var dp: f32 = 0.0;
+            let kr = b_base + kp;
+            for (var j: u32 = 0u; j < Dh; j = j + 1u) {
+              dotv = dotv + arena[at_view(d.a, q_row, h_off + j)] * arena[at_view(d.a, kr, D + kv_off + j)];
+              if (part == 1u) {
+                dp = dp + arena[at_view(d.b, q_row, h_off + j)] * arena[at_view(d.a, kr, D + D_kv + kv_off + j)];
+              }
+            }
+            let s = dotv * d.p0;
+            let e = exp(s - max_s);
+            sum_e = sum_e + e;
+            if (part == 1u) { sum_ep = sum_ep + e * dp; }
+            if (kp == pos) { s_pos = s; dp_pos = dp; }
+          }
+          let p_pos = exp(s_pos - max_s) / sum_e;
+          if (part == 2u) {
+            acc = acc + p_pos * arena[at_view(d.b, q_row, h_off + d_lane)];
+          } else {
+            let ds = p_pos * (dp_pos - sum_ep / sum_e) * d.p0;
+            acc = acc + ds * arena[at_view(d.a, q_row, h_off + d_lane)];
+          }
         }
       }
       val = acc;
@@ -2542,9 +2831,14 @@ fn point_f32(@builtin(global_invocation_id) id: vec3<u32>) {
     let S = d.ignore_index;
     let Dh = d.aux_index;
     let D = d.n;
+    let D_kv = d.b.y / 2u;
+    let group = D / D_kv;
     let b_idx = row / T;
     let kv_base = b_idx * S;
-    let h_off = (col / Dh) * Dh;
+    let q_h = col / Dh;
+    let h_off = q_h * Dh;
+    let kv_off = (q_h / group) * Dh;
+    let d_lane = col % Dh;
     var max_s: f32 = -3.402823466e+38;
     var any_valid = false;
     for (var kp: u32 = 0u; kp < S; kp = kp + 1u) {
@@ -2553,7 +2847,7 @@ fn point_f32(@builtin(global_invocation_id) id: vec3<u32>) {
       var dotv: f32 = 0.0;
       let kr = kv_base + kp;
       for (var j: u32 = 0u; j < Dh; j = j + 1u) {
-        dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.b, kr, h_off + j)];
+        dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.b, kr, kv_off + j)];
       }
       let s = dotv * d.p0;
       if (s > max_s) { max_s = s; }
@@ -2563,7 +2857,7 @@ fn point_f32(@builtin(global_invocation_id) id: vec3<u32>) {
         var dotv: f32 = 0.0;
         let kr = kv_base + kp;
         for (var j: u32 = 0u; j < Dh; j = j + 1u) {
-          dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.b, kr, h_off + j)];
+          dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.b, kr, kv_off + j)];
         }
         let s = dotv * d.p0;
         if (s > max_s) { max_s = s; }
@@ -2576,11 +2870,11 @@ fn point_f32(@builtin(global_invocation_id) id: vec3<u32>) {
       var dotv: f32 = 0.0;
       let kr = kv_base + kp;
       for (var j: u32 = 0u; j < Dh; j = j + 1u) {
-        dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.b, kr, h_off + j)];
+        dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.b, kr, kv_off + j)];
       }
       let w = exp(dotv * d.p0 - max_s);
       sum_e = sum_e + w;
-      acc = acc + w * arena[at_view(d.b, kr, D + col)];
+      acc = acc + w * arena[at_view(d.b, kr, D_kv + kv_off + d_lane)];
     }
     val = acc / max(sum_e, 1e-30);
   } else if (op == 29u) {
@@ -2588,9 +2882,14 @@ fn point_f32(@builtin(global_invocation_id) id: vec3<u32>) {
     let S = d.ignore_index;
     let Dh = d.aux_index;
     let D = d.n;
+    let D_kv = d.b.y / 2u;
+    let group = D / D_kv;
     let b_idx = row / T;
     let kv_base = b_idx * S;
-    let h_off = (col / Dh) * Dh;
+    let q_h = col / Dh;
+    let h_off = q_h * Dh;
+    let kv_off = (q_h / group) * Dh;
+    let d_lane = col % Dh;
     var max_s: f32 = -3.402823466e+38;
     var any_valid = false;
     for (var kp: u32 = 0u; kp < S; kp = kp + 1u) {
@@ -2599,7 +2898,7 @@ fn point_f32(@builtin(global_invocation_id) id: vec3<u32>) {
       var dotv: f32 = 0.0;
       let kr = kv_base + kp;
       for (var j: u32 = 0u; j < Dh; j = j + 1u) {
-        dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.b, kr, h_off + j)];
+        dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.b, kr, kv_off + j)];
       }
       let s = dotv * d.p0;
       if (s > max_s) { max_s = s; }
@@ -2609,7 +2908,7 @@ fn point_f32(@builtin(global_invocation_id) id: vec3<u32>) {
         var dotv: f32 = 0.0;
         let kr = kv_base + kp;
         for (var j: u32 = 0u; j < Dh; j = j + 1u) {
-          dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.b, kr, h_off + j)];
+          dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.b, kr, kv_off + j)];
         }
         let s = dotv * d.p0;
         if (s > max_s) { max_s = s; }
@@ -2623,8 +2922,8 @@ fn point_f32(@builtin(global_invocation_id) id: vec3<u32>) {
       var dp: f32 = 0.0;
       let kr = kv_base + kp;
       for (var j: u32 = 0u; j < Dh; j = j + 1u) {
-        dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.b, kr, h_off + j)];
-        dp = dp + arena[at_view(d.c, row, h_off + j)] * arena[at_view(d.b, kr, D + h_off + j)];
+        dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.b, kr, kv_off + j)];
+        dp = dp + arena[at_view(d.c, row, h_off + j)] * arena[at_view(d.b, kr, D_kv + kv_off + j)];
       }
       let e = exp(dotv * d.p0 - max_s);
       sum_e = sum_e + e;
@@ -2638,12 +2937,12 @@ fn point_f32(@builtin(global_invocation_id) id: vec3<u32>) {
       var dp: f32 = 0.0;
       let kr = kv_base + kp;
       for (var j: u32 = 0u; j < Dh; j = j + 1u) {
-        dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.b, kr, h_off + j)];
-        dp = dp + arena[at_view(d.c, row, h_off + j)] * arena[at_view(d.b, kr, D + h_off + j)];
+        dotv = dotv + arena[at_view(d.a, row, h_off + j)] * arena[at_view(d.b, kr, kv_off + j)];
+        dp = dp + arena[at_view(d.c, row, h_off + j)] * arena[at_view(d.b, kr, D_kv + kv_off + j)];
       }
       let p = exp(dotv * d.p0 - max_s) / max(sum_e, 1e-30);
       let ds = p * (dp - d_mean) * d.p0;
-      acc = acc + ds * arena[at_view(d.b, kr, col)];
+      acc = acc + ds * arena[at_view(d.b, kr, kv_off + d_lane)];
     }
     val = acc;
   } else if (op == 30u) {
@@ -2651,13 +2950,17 @@ fn point_f32(@builtin(global_invocation_id) id: vec3<u32>) {
     let S = d.ignore_index;
     let Dh = d.aux_index;
     let D = d.a.y;
-    let part = col / D;
-    let c_idx = col % D;
+    let D_kv = d.b.y / 2u;
+    let group = D / D_kv;
+    let part = col / D_kv;
+    let kv_c = col % D_kv;
     let b_idx = row / S;
     let k_pos = row % S;
     let q_base = b_idx * T;
     let kv_base = b_idx * S;
-    let h_off = (c_idx / Dh) * Dh;
+    let kv_h = kv_c / Dh;
+    let kv_off = kv_h * Dh;
+    let d_lane = kv_c % Dh;
     var any_valid = false;
     for (var kp: u32 = 0u; kp < S; kp = kp + 1u) {
       if (!is_src_pad(b_idx, kp, S)) { any_valid = true; break; }
@@ -2666,46 +2969,49 @@ fn point_f32(@builtin(global_invocation_id) id: vec3<u32>) {
       val = 0.0;
     } else {
       var acc: f32 = 0.0;
-      for (var q_pos: u32 = 0u; q_pos < T; q_pos = q_pos + 1u) {
-        let q_row = q_base + q_pos;
-        var max_s: f32 = -3.402823466e+38;
-        for (var kp: u32 = 0u; kp < S; kp = kp + 1u) {
-          if (any_valid && is_src_pad(b_idx, kp, S)) { continue; }
-          var dotv: f32 = 0.0;
-          let kr = kv_base + kp;
-          for (var j: u32 = 0u; j < Dh; j = j + 1u) {
-            dotv = dotv + arena[at_view(d.a, q_row, h_off + j)] * arena[at_view(d.b, kr, h_off + j)];
-          }
-          let s = dotv * d.p0;
-          if (s > max_s) { max_s = s; }
-        }
-        var sum_e: f32 = 0.0;
-        var sum_ep: f32 = 0.0;
-        var s_pos: f32 = 0.0;
-        var dp_pos: f32 = 0.0;
-        for (var kp: u32 = 0u; kp < S; kp = kp + 1u) {
-          if (any_valid && is_src_pad(b_idx, kp, S)) { continue; }
-          var dotv: f32 = 0.0;
-          var dp: f32 = 0.0;
-          let kr = kv_base + kp;
-          for (var j: u32 = 0u; j < Dh; j = j + 1u) {
-            dotv = dotv + arena[at_view(d.a, q_row, h_off + j)] * arena[at_view(d.b, kr, h_off + j)];
-            if (part == 0u) {
-              dp = dp + arena[at_view(d.c, q_row, h_off + j)] * arena[at_view(d.b, kr, D + h_off + j)];
+      for (var g: u32 = 0u; g < group; g = g + 1u) {
+        let h_off = (kv_h * group + g) * Dh;
+        for (var q_pos: u32 = 0u; q_pos < T; q_pos = q_pos + 1u) {
+          let q_row = q_base + q_pos;
+          var max_s: f32 = -3.402823466e+38;
+          for (var kp: u32 = 0u; kp < S; kp = kp + 1u) {
+            if (any_valid && is_src_pad(b_idx, kp, S)) { continue; }
+            var dotv: f32 = 0.0;
+            let kr = kv_base + kp;
+            for (var j: u32 = 0u; j < Dh; j = j + 1u) {
+              dotv = dotv + arena[at_view(d.a, q_row, h_off + j)] * arena[at_view(d.b, kr, kv_off + j)];
             }
+            let s = dotv * d.p0;
+            if (s > max_s) { max_s = s; }
           }
-          let s = dotv * d.p0;
-          let e = exp(s - max_s);
-          sum_e = sum_e + e;
-          if (part == 0u) { sum_ep = sum_ep + e * dp; }
-          if (kp == k_pos) { s_pos = s; dp_pos = dp; }
-        }
-        let p_pos = exp(s_pos - max_s) / max(sum_e, 1e-30);
-        if (part == 1u) {
-          acc = acc + p_pos * arena[at_view(d.c, q_row, c_idx)];
-        } else {
-          let ds = p_pos * (dp_pos - sum_ep / max(sum_e, 1e-30)) * d.p0;
-          acc = acc + ds * arena[at_view(d.a, q_row, c_idx)];
+          var sum_e: f32 = 0.0;
+          var sum_ep: f32 = 0.0;
+          var s_pos: f32 = 0.0;
+          var dp_pos: f32 = 0.0;
+          for (var kp: u32 = 0u; kp < S; kp = kp + 1u) {
+            if (any_valid && is_src_pad(b_idx, kp, S)) { continue; }
+            var dotv: f32 = 0.0;
+            var dp: f32 = 0.0;
+            let kr = kv_base + kp;
+            for (var j: u32 = 0u; j < Dh; j = j + 1u) {
+              dotv = dotv + arena[at_view(d.a, q_row, h_off + j)] * arena[at_view(d.b, kr, kv_off + j)];
+              if (part == 0u) {
+                dp = dp + arena[at_view(d.c, q_row, h_off + j)] * arena[at_view(d.b, kr, D_kv + kv_off + j)];
+              }
+            }
+            let s = dotv * d.p0;
+            let e = exp(s - max_s);
+            sum_e = sum_e + e;
+            if (part == 0u) { sum_ep = sum_ep + e * dp; }
+            if (kp == k_pos) { s_pos = s; dp_pos = dp; }
+          }
+          let p_pos = exp(s_pos - max_s) / max(sum_e, 1e-30);
+          if (part == 1u) {
+            acc = acc + p_pos * arena[at_view(d.c, q_row, h_off + d_lane)];
+          } else {
+            let ds = p_pos * (dp_pos - sum_ep / max(sum_e, 1e-30)) * d.p0;
+            acc = acc + ds * arena[at_view(d.a, q_row, h_off + d_lane)];
+          }
         }
       }
       val = acc;

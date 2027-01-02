@@ -145,9 +145,39 @@ YGGpuDevice *yg_gpu_open(void) {
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
 
+    int enable_f16 = 0;
+#ifdef VK_VERSION_1_2
+    VkPhysicalDevice16BitStorageFeatures avail16;
+    memset(&avail16, 0, sizeof(avail16));
+    avail16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+    VkPhysicalDeviceVulkan12Features avail12;
+    memset(&avail12, 0, sizeof(avail12));
+    avail12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    avail12.pNext = &avail16;
+    VkPhysicalDeviceFeatures2 feat2;
+    memset(&feat2, 0, sizeof(feat2));
+    feat2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    feat2.pNext = &avail12;
+    vkGetPhysicalDeviceFeatures2(dev->physical, &feat2);
+    enable_f16 = (avail16.storageBuffer16BitAccess && avail12.shaderFloat16) ? 1 : 0;
+
+    VkPhysicalDevice16BitStorageFeatures req16;
+    memset(&req16, 0, sizeof(req16));
+    req16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+    req16.storageBuffer16BitAccess = enable_f16 ? VK_TRUE : VK_FALSE;
+    VkPhysicalDeviceVulkan12Features req12;
+    memset(&req12, 0, sizeof(req12));
+    req12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    req12.shaderFloat16 = enable_f16 ? VK_TRUE : VK_FALSE;
+    req12.pNext = &req16;
+#endif
+
     VkDeviceCreateInfo dci;
     memset(&dci, 0, sizeof(dci));
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+#ifdef VK_VERSION_1_2
+    dci.pNext = enable_f16 ? &req12 : NULL;
+#endif
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
 
@@ -203,7 +233,7 @@ YGGpuDevice *yg_gpu_open(void) {
     dev->info.max_storage_buffers_per_stage = chosen_props.limits.maxPerStageDescriptorStorageBuffers;
     dev->info.max_shared_memory_bytes = chosen_props.limits.maxComputeSharedMemorySize;
     dev->info.max_workgroup_invocations = chosen_props.limits.maxComputeWorkGroupInvocations;
-    dev->info.supports_fp16 = 1u;
+    dev->info.supports_fp16 = enable_f16 ? 1u : 0u;
     dev->info.supports_bf16 = 0u;
     return dev;
 }

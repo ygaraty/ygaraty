@@ -217,18 +217,20 @@ export function executeCPU(op, inputs, attrs = {}, shape) {
     }
   } else if(op==='mha_causal_fwd'||op==='mha_causal_bwd') {
     const T=attrs.seq_len, Dh=attrs.head_dim, scale=attrs.scale??(1/Math.sqrt(Dh));
-    const D=a.shape[1]/3, heads=D/Dh, B=m/T;
+    const cols=a.shape[1];
+    const D=op==='mha_causal_fwd'?n:b.shape[1];
+    const Dkv=(cols-D)/2, heads=D/Dh, kvHeads=Dkv/Dh, group=heads/kvHeads, B=m/T;
     const probs=new Float64Array(T*T), ds=new Float64Array(T*T);
     for(let bi=0;bi<B;bi++){
       const bBase=bi*T;
       for(let h=0;h<heads;h++){
-        const hOff=h*Dh;
+        const hOff=h*Dh, kvOff=Math.floor(h/group)*Dh;
         for(let qp=0;qp<T;qp++){
           const qr=bBase+qp;
           let maxS=-Infinity;
           for(let kp=0;kp<=qp;kp++){
             const kr=bBase+kp; let dot=0;
-            for(let j=0;j<Dh;j++) dot+=a.data[qr*3*D+hOff+j]*a.data[kr*3*D+D+hOff+j];
+            for(let j=0;j<Dh;j++) dot+=a.data[qr*cols+hOff+j]*a.data[kr*cols+D+kvOff+j];
             const s=dot*scale; probs[qp*T+kp]=s; if(s>maxS)maxS=s;
           }
           let sumE=0;
@@ -236,7 +238,7 @@ export function executeCPU(op, inputs, attrs = {}, shape) {
           for(let kp=0;kp<=qp;kp++) probs[qp*T+kp]/=sumE;
           if(op==='mha_causal_fwd'){
             for(let j=0;j<Dh;j++){
-              let acc=0; for(let kp=0;kp<=qp;kp++) acc+=probs[qp*T+kp]*a.data[(bBase+kp)*3*D+2*D+hOff+j];
+              let acc=0; for(let kp=0;kp<=qp;kp++) acc+=probs[qp*T+kp]*a.data[(bBase+kp)*cols+D+Dkv+kvOff+j];
               out[qr*D+hOff+j]=acc;
             }
           }
@@ -247,7 +249,7 @@ export function executeCPU(op, inputs, attrs = {}, shape) {
             const dpRow=new Float64Array(qp+1);
             for(let kp=0;kp<=qp;kp++){
               const kr=bBase+kp; let dp=0;
-              for(let j=0;j<Dh;j++) dp+=b.data[qr*D+hOff+j]*a.data[kr*3*D+2*D+hOff+j];
+              for(let j=0;j<Dh;j++) dp+=b.data[qr*D+hOff+j]*a.data[kr*cols+D+Dkv+kvOff+j];
               dpRow[kp]=dp; dMean+=probs[qp*T+kp]*dp;
             }
             for(let kp=0;kp<=qp;kp++) ds[qp*T+kp]=probs[qp*T+kp]*(dpRow[kp]-dMean)*scale;
@@ -255,8 +257,8 @@ export function executeCPU(op, inputs, attrs = {}, shape) {
           for(let qp=0;qp<T;qp++){
             const qr=bBase+qp;
             for(let j=0;j<Dh;j++){
-              let dq=0; for(let kp=0;kp<=qp;kp++) dq+=ds[qp*T+kp]*a.data[(bBase+kp)*3*D+D+hOff+j];
-              out[qr*3*D+hOff+j]=dq;
+              let dq=0; for(let kp=0;kp<=qp;kp++) dq+=ds[qp*T+kp]*a.data[(bBase+kp)*cols+D+kvOff+j];
+              out[qr*cols+hOff+j]=dq;
             }
           }
           for(let kp=0;kp<T;kp++){
@@ -265,11 +267,11 @@ export function executeCPU(op, inputs, attrs = {}, shape) {
               let dk=0, dv=0;
               for(let qp=kp;qp<T;qp++){
                 const qr=bBase+qp;
-                dk+=ds[qp*T+kp]*a.data[qr*3*D+hOff+j];
+                dk+=ds[qp*T+kp]*a.data[qr*cols+hOff+j];
                 dv+=probs[qp*T+kp]*b.data[qr*D+hOff+j];
               }
-              out[kr*3*D+D+hOff+j]=dk;
-              out[kr*3*D+2*D+hOff+j]=dv;
+              out[kr*cols+D+kvOff+j]+=dk;
+              out[kr*cols+D+Dkv+kvOff+j]+=dv;
             }
           }
         }
@@ -277,7 +279,8 @@ export function executeCPU(op, inputs, attrs = {}, shape) {
     }
   } else if(op==='mha_cross_fwd'||op==='mha_cross_bwd_q'||op==='mha_cross_bwd_kv') {
     const T=attrs.seq_len, S=attrs.kv_seq_len??attrs.src_seq_len??T, Dh=attrs.head_dim;
-    const scale=attrs.scale??(1/Math.sqrt(Dh)), D=a.shape[1], heads=D/Dh, B=a.shape[0]/T;
+    const scale=attrs.scale??(1/Math.sqrt(Dh)), D=a.shape[1], kvCols=b.shape[1], Dkv=kvCols/2;
+    const heads=D/Dh, kvHeads=Dkv/Dh, group=heads/kvHeads, B=a.shape[0]/T;
     const srcIds=attrs.src_ids;
     const probs=new Float64Array(T*S), ds=new Float64Array(T*S);
     for(let bi=0;bi<B;bi++){
@@ -286,13 +289,13 @@ export function executeCPU(op, inputs, attrs = {}, shape) {
       if(srcIds) for(let kp=0;kp<S;kp++) if(srcIds[kvBase+kp]!==0){anyValid=true;break;}
       const isPad=kp=>Boolean(srcIds&&anyValid&&srcIds[kvBase+kp]===0);
       for(let h=0;h<heads;h++){
-        const hOff=h*Dh;
+        const hOff=h*Dh, kvOff=Math.floor(h/group)*Dh;
         for(let qp=0;qp<T;qp++){
           const qr=qBase+qp; let maxS=-Infinity;
           for(let kp=0;kp<S;kp++){
             if(isPad(kp))continue;
             const kr=kvBase+kp; let dot=0;
-            for(let j=0;j<Dh;j++) dot+=a.data[qr*D+hOff+j]*b.data[kr*2*D+hOff+j];
+            for(let j=0;j<Dh;j++) dot+=a.data[qr*D+hOff+j]*b.data[kr*kvCols+kvOff+j];
             const s=dot*scale; probs[qp*S+kp]=s; if(s>maxS)maxS=s;
           }
           let sumE=0;
@@ -304,7 +307,7 @@ export function executeCPU(op, inputs, attrs = {}, shape) {
           for(let kp=0;kp<S;kp++) probs[qp*S+kp]/=sumE;
           if(op==='mha_cross_fwd'){
             for(let j=0;j<Dh;j++){
-              let acc=0; for(let kp=0;kp<S;kp++) acc+=probs[qp*S+kp]*b.data[(kvBase+kp)*2*D+D+hOff+j];
+              let acc=0; for(let kp=0;kp<S;kp++) acc+=probs[qp*S+kp]*b.data[(kvBase+kp)*kvCols+Dkv+kvOff+j];
               out[qr*D+hOff+j]=acc;
             }
           }
@@ -317,7 +320,7 @@ export function executeCPU(op, inputs, attrs = {}, shape) {
             for(let kp=0;kp<S;kp++){
               if(isPad(kp))continue;
               const kr=kvBase+kp; let dp=0;
-              for(let j=0;j<Dh;j++) dp+=dCtx.data[qr*D+hOff+j]*b.data[kr*2*D+D+hOff+j];
+              for(let j=0;j<Dh;j++) dp+=dCtx.data[qr*D+hOff+j]*b.data[kr*kvCols+Dkv+kvOff+j];
               dpRow[kp]=dp; dMean+=probs[qp*S+kp]*dp;
             }
             for(let kp=0;kp<S;kp++) ds[qp*S+kp]=isPad(kp)?0:probs[qp*S+kp]*(dpRow[kp]-dMean)*scale;
@@ -326,7 +329,7 @@ export function executeCPU(op, inputs, attrs = {}, shape) {
             for(let qp=0;qp<T;qp++){
               const qr=qBase+qp;
               for(let j=0;j<Dh;j++){
-                let dq=0; for(let kp=0;kp<S;kp++) dq+=ds[qp*S+kp]*b.data[(kvBase+kp)*2*D+hOff+j];
+                let dq=0; for(let kp=0;kp<S;kp++) dq+=ds[qp*S+kp]*b.data[(kvBase+kp)*kvCols+kvOff+j];
                 out[qr*D+hOff+j]=dq;
               }
             }
@@ -340,8 +343,8 @@ export function executeCPU(op, inputs, attrs = {}, shape) {
                   dk+=ds[qp*S+kp]*a.data[qr*D+hOff+j];
                   dv+=probs[qp*S+kp]*dCtx.data[qr*D+hOff+j];
                 }
-                out[kr*2*D+hOff+j]=dk;
-                out[kr*2*D+D+hOff+j]=dv;
+                out[kr*kvCols+kvOff+j]+=dk;
+                out[kr*kvCols+Dkv+kvOff+j]+=dv;
               }
             }
           }
