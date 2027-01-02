@@ -27,6 +27,7 @@ NATIVE_DIR = Path(__file__).resolve().parent
 NATIVE_ROOT = NATIVE_DIR.parent
 GPU_RUNTIME_H = NATIVE_ROOT / "gpu_runtime.h"
 GPU_RUNTIME_VULKAN_H = NATIVE_ROOT / "gpu_runtime_vulkan.h"
+VK_MIN_H = NATIVE_ROOT / "vk_min.h"
 GPU_RUNTIME_METAL_M = NATIVE_ROOT / "gpu_runtime_metal.m"
 GPU_RUNTIME_VULKAN_C = NATIVE_ROOT / "gpu_runtime_vulkan.c"
 GPU_RUNTIME_HIP_SRC = NATIVE_ROOT / "gpu_runtime_hip.hip"
@@ -130,7 +131,7 @@ def is_native_training_available() -> bool:
 
 def _build_vulkan_so() -> tuple[Path, Path]:
     h = hashlib.sha256()
-    for path in (GPU_RUNTIME_H, GPU_RUNTIME_VULKAN_H, GPU_RUNTIME_VULKAN_C, VULKAN_C, VULKAN_COMP):
+    for path in (GPU_RUNTIME_H, GPU_RUNTIME_VULKAN_H, VK_MIN_H, GPU_RUNTIME_VULKAN_C, VULKAN_C, VULKAN_COMP):
         h.update(path.read_bytes())
     digest = h.hexdigest()[:12]
     out_dir = default_cache_root() / f"vulkan-training-{digest}"
@@ -251,6 +252,32 @@ def _build_dylib() -> Path:
     return dylib
 
 
+_VIEW_STRIDE_FP16_BIT = 0x80000000
+
+_FP16_SAFE_FWD_OPS = frozenset(
+    {
+        "embedding",
+        "matmul",
+        "add",
+        "add_bias",
+        "mul",
+        "scale",
+        "relu",
+        "silu",
+        "sigmoid",
+        "tanh",
+        "layer_norm",
+        "rms_norm",
+        "rope",
+        "dropout",
+        "mha_causal_fwd",
+        "mha_cross_fwd",
+        "transpose",
+        "copy",
+    }
+)
+
+
 @dataclass
 class _Slot:
     offset: int
@@ -264,19 +291,24 @@ class _View:
     shape: tuple[int, int]
     offset: int
     stride: int
+    is_fp16: bool = False
 
     def to_c(self) -> YGViewDesc:
-        return YGViewDesc(self.shape[0], self.shape[1], self.offset, self.stride)
+        st = self.stride | _VIEW_STRIDE_FP16_BIT if self.is_fp16 else self.stride
+        return YGViewDesc(self.shape[0], self.shape[1], self.offset, st)
 
     def portion(self, region) -> _View:
         if not region:
             return self
+        if self.is_fp16:
+            raise RuntimeError("Sub-region portion is only supported on FP32 views")
         r0, r1, c0, c1 = region
         return _View(
             self.slot,
             (r1 - r0, c1 - c0),
             self.offset + r0 * self.stride + c0,
             self.stride,
+            is_fp16=False,
         )
 
 
@@ -285,18 +317,25 @@ class _ArenaAllocator:
         self.cursor = 0
         self.free: dict[int, list[_Slot]] = {}
 
-    def take(self, shape: tuple[int, int]) -> _View:
-        size = int(shape[0]) * int(shape[1])
-        bucket = self.free.get(size)
+    def take(self, shape: tuple[int, int], *, fp16: bool = False) -> _View:
+        elems = int(shape[0]) * int(shape[1])
+        words = (elems + 1) // 2 if fp16 else elems
+        aligned = (words + 15) & ~15
+        bucket = self.free.get(aligned)
         if bucket:
             slot = bucket.pop()
             slot.refs = 1
         else:
             # Align to 16 floats (64 bytes) for clean GPU memory access.
-            aligned = (size + 15) & ~15
             slot = _Slot(self.cursor, aligned, refs=1)
             self.cursor += aligned
-        return _View(slot, (int(shape[0]), int(shape[1])), slot.offset, int(shape[1]))
+        return _View(
+            slot,
+            (int(shape[0]), int(shape[1])),
+            slot.offset,
+            int(shape[1]),
+            is_fp16=fp16,
+        )
 
     def take_fresh(self, shape: tuple[int, int]) -> _View:
         """Allocate a pinned slot directly from the tail (never reusing scratch)."""
@@ -330,7 +369,13 @@ def _state_refs(plan):
 class NativeTrainingExecutor:
     """Native Metal / Vulkan / ROCm HIP GPU executor for resident Tape training."""
 
-    def __init__(self, *, mixed_precision: bool = False, backend: str = "auto"):
+    def __init__(
+        self,
+        *,
+        mixed_precision: bool = False,
+        backend: str = "auto",
+        fp16_activations: bool | None = None,
+    ):
         env_backend = os.environ.get("YGARATY_NATIVE_BACKEND", "").strip().lower()
         if backend == "auto" and env_backend in ("metal", "hip", "vulkan"):
             backend = env_backend
@@ -396,6 +441,12 @@ class NativeTrainingExecutor:
             info = YGGpuDeviceInfo()
             if self._lib.yg_train_device_info(self._ctx, ctypes.byref(info)) == 0:
                 self.device_info = info
+        hw_fp16 = bool(self.device_info.supports_fp16) if self.device_info is not None else True
+        self.fp16_activations = (
+            bool(self.mixed_precision and hw_fp16)
+            if fp16_activations is None
+            else bool(fp16_activations and hw_fp16)
+        )
 
     def _upload_arena(self, offset: int, count: int) -> None:
         if self._has_sync and count > 0:
@@ -442,7 +493,15 @@ class NativeTrainingExecutor:
             for kind in ("m", "v")
         }
 
-        def emit_point(op_code, args, dest: _View, attrs=None, targets_offset=0):
+        def emit_point(
+            op_code,
+            args,
+            dest: _View,
+            attrs=None,
+            targets_offset=0,
+            k_override=None,
+            aux_override=None,
+        ):
             attrs = attrs or {}
             a = args[0] if len(args) > 0 else zero
             b = args[1] if len(args) > 1 else zero
@@ -486,11 +545,15 @@ class NativeTrainingExecutor:
                     ),
                 )
             )
-            aux_index = int(attrs.get("seed", attrs.get("head_dim", attrs.get("index", 0))))
+            aux_index = (
+                int(aux_override)
+                if aux_override is not None
+                else int(attrs.get("seed", attrs.get("head_dim", attrs.get("index", 0))))
+            )
             dims = YGPointDims(
                 m=dest.shape[0],
                 n=dest.shape[1],
-                k=a.shape[1],
+                k=a.shape[1] if k_override is None else int(k_override),
                 op=op_code,
                 a=a.to_c(),
                 b=b.to_c(),
@@ -512,7 +575,7 @@ class NativeTrainingExecutor:
             ops.append(op)
 
         def compact(v: _View) -> _View:
-            if v.offset == v.slot.offset and v.stride == v.shape[1]:
+            if v.offset == v.slot.offset and v.stride == v.shape[1] and not v.is_fp16:
                 return arena.retain(v)
             out = arena.take(v.shape)
             emit_point(0, [v], out)
@@ -530,6 +593,13 @@ class NativeTrainingExecutor:
                     values[sid] = arena.retain(m_views[kind][name])
 
             keep = {plan.loss, *plan.updates.values()}
+            fp32_required = {
+                inp.value
+                for task in plan.tasks
+                if task.op in CONV_OPS or task.op == "slice_columns" or any(i.region for i in task.inputs)
+                for inp in task.inputs
+            }
+            seen_loss = False
             remaining: dict[str, int] = {}
             for t in plan.tasks:
                 for dep in {inp.value for inp in t.inputs}:
@@ -538,12 +608,39 @@ class NativeTrainingExecutor:
             for t in plan.tasks:
                 args = [values[inp.value].portion(inp.region) for inp in t.inputs]
                 shape = (int(t.shape[0]), int(t.shape[1]))
+                use_fp16 = (
+                    self.fp16_activations
+                    and not seen_loss
+                    and t.op in _FP16_SAFE_FWD_OPS
+                    and shape[0] * shape[1] >= 1024
+                    and t.id not in keep
+                    and t.id not in fp32_required
+                    and t.attrs.get("precision") != "fp32"
+                )
                 if t.op in ("assemble", "add_many") and len(args) == 1 and args[0].shape == shape:
                     out = arena.retain(args[0])
                 elif t.op == "assemble":
                     out = arena.take(shape)
                     for arg, blk in zip(args, t.attrs["blocks"]):
                         emit_point(0, [arg], out.portion(blk))
+                elif t.op == "concat_columns":
+                    out = arena.take(shape)
+                    col_off = 0
+                    for arg in args:
+                        w = arg.shape[1]
+                        emit_point(0, [arg], out.portion([0, shape[0], col_off, col_off + w]))
+                        col_off += w
+                elif t.op == "slice_columns":
+                    out = arena.take(shape)
+                    st = int(t.attrs["start"])
+                    wd = int(t.attrs["width"])
+                    emit_point(0, [args[0].portion([0, shape[0], st, st + wd])], out)
+                elif t.op == "slice_backward":
+                    out = arena.take(shape)
+                    st = int(t.attrs["start"])
+                    wd = int(t.attrs["width"])
+                    emit_point(0, [zero], out)
+                    emit_point(0, [args[0]], out.portion([0, shape[0], st, st + wd]))
                 elif t.op == "add_many":
                     out = arena.retain(args[0])
                     for arg in args[1:]:
@@ -552,7 +649,7 @@ class NativeTrainingExecutor:
                         arena.release(out)
                         out = nxt
                 elif t.op == "matmul":
-                    out = arena.take(shape)
+                    out = arena.take(shape, fp16=use_fp16)
                     dims = YGPointDims(
                         m=shape[0],
                         n=shape[1],
@@ -594,8 +691,9 @@ class NativeTrainingExecutor:
                     for v in packed:
                         arena.release(v)
                 elif t.op in POINT_OPS:
-                    out = arena.take(shape)
-                    t_offset = 0xFFFFFFFF if POINT_OPS[t.op] in (28, 29, 30) else 0
+                    out = arena.take(shape, fp16=use_fp16)
+                    op_code = POINT_OPS[t.op]
+                    t_offset = 0xFFFFFFFF if op_code in (28, 29, 30) else 0
                     if "targets" in t.attrs:
                         t_offset = len(targets_list)
                         targets_list.extend(int(x) for x in t.attrs["targets"])
@@ -605,10 +703,27 @@ class NativeTrainingExecutor:
                     elif "src_ids" in t.attrs:
                         t_offset = len(targets_list)
                         targets_list.extend(int(x) for x in t.attrs["src_ids"])
-                    emit_point(POINT_OPS[t.op], args, out, t.attrs, t_offset)
+                    scratch = None
+                    dh_val = int(t.attrs.get("head_dim", 0))
+                    if op_code == 26 and 0 < dh_val <= 128:
+                        h_q = max(1, args[1].shape[1] // dh_val)
+                        scratch = arena.take((args[0].shape[0], 2 * h_q))
+                        emit_point(op_code, args, out, t.attrs, t_offset, k_override=scratch.offset, aux_override=dh_val)
+                        emit_point(op_code, args, out, t.attrs, t_offset, k_override=scratch.offset, aux_override=dh_val | 0x10000)
+                    elif op_code == 30 and 0 < dh_val <= 128:
+                        h_q = max(1, args[0].shape[1] // dh_val)
+                        scratch = arena.take((args[0].shape[0], 2 * h_q))
+                        emit_point(op_code, args, out, t.attrs, t_offset, k_override=scratch.offset, aux_override=dh_val)
+                        emit_point(op_code, args, out, t.attrs, t_offset, k_override=scratch.offset, aux_override=dh_val | 0x10000)
+                    else:
+                        emit_point(op_code, args, out, t.attrs, t_offset)
+                    if scratch is not None:
+                        arena.release(scratch)
                 else:
                     raise NotImplementedError(f"Unsupported Metal training op: {t.op}")
 
+                if t.id == plan.loss:
+                    seen_loss = True
                 values[t.id] = out
                 for dep in {inp.value for inp in t.inputs}:
                     remaining[dep] -= 1
@@ -731,13 +846,21 @@ class NativeTrainingExecutor:
         matmul_count = 0
 
         def compact(v: _View) -> _View:
-            if v.offset == v.slot.offset and v.stride == v.shape[1]:
+            if v.offset == v.slot.offset and v.stride == v.shape[1] and not v.is_fp16:
                 return arena.retain(v)
             out = arena.take(v.shape)
             emit_point(0, [v], out)
             return out
 
-        def emit_point(op_code, args, dest: _View, attrs=None, targets_offset=0):
+        def emit_point(
+            op_code,
+            args,
+            dest: _View,
+            attrs=None,
+            targets_offset=0,
+            k_override=None,
+            aux_override=None,
+        ):
             attrs = attrs or {}
             a = args[0] if len(args) > 0 else zero
             b = args[1] if len(args) > 1 else zero
@@ -781,11 +904,15 @@ class NativeTrainingExecutor:
                     ),
                 )
             )
-            aux_index = int(attrs.get("seed", attrs.get("head_dim", attrs.get("index", 0))))
+            aux_index = (
+                int(aux_override)
+                if aux_override is not None
+                else int(attrs.get("seed", attrs.get("head_dim", attrs.get("index", 0))))
+            )
             dims = YGPointDims(
                 m=dest.shape[0],
                 n=dest.shape[1],
-                k=a.shape[1],
+                k=a.shape[1] if k_override is None else int(k_override),
                 op=op_code,
                 a=a.to_c(),
                 b=b.to_c(),
@@ -843,6 +970,14 @@ class NativeTrainingExecutor:
             for src_id, _dst in pairs
         }
         keep = {plan.loss, *plan.updates.values(), *(keep_ids or ()), *phase_cb_sources}
+        fp32_required = {
+            inp.value
+            for task in plan.tasks
+            if task.op in CONV_OPS or task.op == "slice_columns" or any(i.region for i in task.inputs)
+            for inp in task.inputs
+        }
+        fwd_end_tid = (phase_markers or {}).get("fwd_end")
+        seen_loss = False
         op_marks: dict[str, int] = {}
         phase_ops: dict[str, int] = {}
         marker_by_task: dict[str, list[str]] = {}
@@ -856,12 +991,39 @@ class NativeTrainingExecutor:
         for t in plan.tasks:
             args = [values[inp.value].portion(inp.region) for inp in t.inputs]
             shape = (int(t.shape[0]), int(t.shape[1]))
+            use_fp16 = (
+                self.fp16_activations
+                and not seen_loss
+                and t.op in _FP16_SAFE_FWD_OPS
+                and shape[0] * shape[1] >= 1024
+                and t.id not in keep
+                and t.id not in fp32_required
+                and t.attrs.get("precision") != "fp32"
+            )
             if t.op in ("assemble", "add_many") and len(args) == 1 and args[0].shape == shape:
                 out = arena.retain(args[0])
             elif t.op == "assemble":
                 out = arena.take(shape)
                 for arg, blk in zip(args, t.attrs["blocks"]):
                     emit_point(0, [arg], out.portion(blk))
+            elif t.op == "concat_columns":
+                out = arena.take(shape)
+                col_off = 0
+                for arg in args:
+                    w = arg.shape[1]
+                    emit_point(0, [arg], out.portion([0, shape[0], col_off, col_off + w]))
+                    col_off += w
+            elif t.op == "slice_columns":
+                out = arena.take(shape)
+                st = int(t.attrs["start"])
+                wd = int(t.attrs["width"])
+                emit_point(0, [args[0].portion([0, shape[0], st, st + wd])], out)
+            elif t.op == "slice_backward":
+                out = arena.take(shape)
+                st = int(t.attrs["start"])
+                wd = int(t.attrs["width"])
+                emit_point(0, [zero], out)
+                emit_point(0, [args[0]], out.portion([0, shape[0], st, st + wd]))
             elif t.op == "add_many":
                 out = arena.retain(args[0])
                 for arg in args[1:]:
@@ -870,7 +1032,7 @@ class NativeTrainingExecutor:
                     arena.release(out)
                     out = nxt
             elif t.op == "matmul":
-                out = arena.take(shape)
+                out = arena.take(shape, fp16=use_fp16)
                 dims = YGPointDims(
                     m=shape[0],
                     n=shape[1],
@@ -918,8 +1080,9 @@ class NativeTrainingExecutor:
                 for v in packed:
                     arena.release(v)
             elif t.op in POINT_OPS:
-                out = arena.take(shape)
-                t_offset = 0xFFFFFFFF if POINT_OPS[t.op] in (28, 29, 30) else 0
+                out = arena.take(shape, fp16=use_fp16)
+                op_code = POINT_OPS[t.op]
+                t_offset = 0xFFFFFFFF if op_code in (28, 29, 30) else 0
                 if "targets" in t.attrs:
                     t_offset = len(targets_list)
                     vals = [int(x) for x in t.attrs["targets"]]
@@ -947,12 +1110,30 @@ class NativeTrainingExecutor:
                     iname = t.attrs.get("input_name")
                     if iname:
                         named_id_slices.setdefault(str(iname), []).append(sl)
-                emit_point(POINT_OPS[t.op], args, out, t.attrs, t_offset)
+                scratch = None
+                dh_val = int(t.attrs.get("head_dim", 0))
+                if op_code == 26 and 0 < dh_val <= 128:
+                    h_q = max(1, args[1].shape[1] // dh_val)
+                    scratch = arena.take((args[0].shape[0], 2 * h_q))
+                    emit_point(op_code, args, out, t.attrs, t_offset, k_override=scratch.offset, aux_override=dh_val)
+                    emit_point(op_code, args, out, t.attrs, t_offset, k_override=scratch.offset, aux_override=dh_val | 0x10000)
+                elif op_code == 30 and 0 < dh_val <= 128:
+                    h_q = max(1, args[0].shape[1] // dh_val)
+                    scratch = arena.take((args[0].shape[0], 2 * h_q))
+                    emit_point(op_code, args, out, t.attrs, t_offset, k_override=scratch.offset, aux_override=dh_val)
+                    emit_point(op_code, args, out, t.attrs, t_offset, k_override=scratch.offset, aux_override=dh_val | 0x10000)
+                else:
+                    emit_point(op_code, args, out, t.attrs, t_offset)
+                if scratch is not None:
+                    arena.release(scratch)
             else:
                 raise NotImplementedError(f"Unsupported op in compiled schedule: {t.op}")
 
             if t.id == plan.loss:
                 loss_op_count = len(ops)
+                seen_loss = True
+            elif fwd_end_tid is not None and t.id == fwd_end_tid:
+                seen_loss = True
             values[t.id] = out
             if phase_copy_backs and t.id in phase_copy_backs:
                 for src_id, dst_const in phase_copy_backs[t.id]:
@@ -1077,9 +1258,14 @@ class NativeTrainingExecutor:
 
     def read_compiled_view(self, compiled: dict, name: str) -> np.ndarray:
         v = compiled["kept_views"][name]
-        size = v.shape[0] * v.shape[1]
-        self._download_arena(v.offset, size)
-        return compiled["arena_np"][v.offset : v.offset + size].reshape(v.shape).copy()
+        elems = v.shape[0] * v.shape[1]
+        if v.is_fp16:
+            words = (elems + 1) // 2
+            self._download_arena(v.offset, words)
+            raw = compiled["arena_np"][v.offset : v.offset + words].view(np.float16)
+            return raw[:elems].astype(np.float32).reshape(v.shape).copy()
+        self._download_arena(v.offset, elems)
+        return compiled["arena_np"][v.offset : v.offset + elems].reshape(v.shape).copy()
 
     def read_compiled_moments(self, compiled: dict, kind: str = "m") -> dict[str, np.ndarray]:
         arena_np = compiled["arena_np"]

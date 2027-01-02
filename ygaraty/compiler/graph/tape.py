@@ -335,32 +335,73 @@ class Tape:
             name,
         )
 
-    def mha_causal(self, qkv, *, seq_len, head_dim, scale=None, name=None):
-        """Fused causal multi-head attention: [B*T, 3*D] -> [B*T, D]."""
+    def mha_causal(self, qkv, *, seq_len, head_dim, kv_heads=None, scale=None, name=None):
+        """Fused causal multi-head / grouped-query attention: [B*T, D + 2*D_kv] -> [B*T, D]."""
         rows, cols = self.shapes[qkv]
-        if cols % 3 != 0:
-            raise ValueError(f"mha_causal QKV width {cols} must be divisible by 3")
-        d = cols // 3
-        if d % int(head_dim) != 0:
-            raise ValueError(f"Hidden dim {d} not divisible by head_dim {head_dim}")
-        sc = float(scale) if scale is not None else 1.0 / (int(head_dim) ** 0.5)
+        dh = int(head_dim)
+        if dh < 1:
+            raise ValueError(f"mha_causal head_dim must be positive, got {dh}")
+        if kv_heads is None:
+            if cols % 3 != 0:
+                raise ValueError(f"mha_causal QKV width {cols} must be divisible by 3")
+            d = cols // 3
+            if d % dh != 0:
+                raise ValueError(f"Hidden dim {d} not divisible by head_dim {dh}")
+            kv_h = d // dh
+        else:
+            kv_h = int(kv_heads)
+            if kv_h < 1:
+                raise ValueError(f"mha_causal kv_heads must be positive, got {kv_h}")
+            d_kv = kv_h * dh
+            d = cols - 2 * d_kv
+            if d < dh or d % dh != 0:
+                raise ValueError(
+                    f"mha_causal QKV width {cols} incompatible with kv_heads={kv_h}, head_dim={dh}"
+                )
+            heads = d // dh
+            if heads % kv_h != 0:
+                raise ValueError(
+                    f"mha_causal heads ({heads}) must be divisible by kv_heads ({kv_h})"
+                )
+        sc = float(scale) if scale is not None else 1.0 / (dh ** 0.5)
         return self._op(
             "mha_causal_fwd",
             [qkv],
             (rows, d),
-            {"seq_len": int(seq_len), "head_dim": int(head_dim), "scale": sc},
+            {
+                "seq_len": int(seq_len),
+                "head_dim": dh,
+                "kv_heads": kv_h,
+                "scale": sc,
+            },
             name,
         )
 
-    def mha_cross(self, q, kv, *, seq_len, src_seq_len, head_dim, scale=None, name=None):
-        """Fused cross multi-head attention: Q [B*T, D], KV [B*S, 2*D] -> [B*T, D]."""
+    def mha_cross(
+        self, q, kv, *, seq_len, src_seq_len, head_dim, kv_heads=None, scale=None, name=None
+    ):
+        """Fused cross multi-head / GQA attention: Q [B*T, D], KV [B*S, 2*D_kv] -> [B*T, D]."""
         q_rows, d = self.shapes[q]
         kv_rows, kv_cols = self.shapes[kv]
-        if kv_cols != 2 * d:
-            raise ValueError(f"mha_cross KV width {kv_cols} must equal 2*D ({2 * d})")
-        if d % int(head_dim) != 0:
-            raise ValueError(f"Hidden dim {d} not divisible by head_dim {head_dim}")
-        sc = float(scale) if scale is not None else 1.0 / (int(head_dim) ** 0.5)
+        dh = int(head_dim)
+        if dh < 1 or d % dh != 0:
+            raise ValueError(f"Hidden dim {d} not divisible by head_dim {dh}")
+        heads = d // dh
+        if kv_cols % 2 != 0:
+            raise ValueError(f"mha_cross KV width {kv_cols} must be even")
+        d_kv = kv_cols // 2
+        if d_kv < dh or d_kv % dh != 0:
+            raise ValueError(f"mha_cross D_kv {d_kv} not divisible by head_dim {dh}")
+        kv_h = d_kv // dh
+        if kv_heads is not None and int(kv_heads) != kv_h:
+            raise ValueError(
+                f"mha_cross KV width {kv_cols} implies kv_heads={kv_h}, got kv_heads={kv_heads}"
+            )
+        if heads % kv_h != 0:
+            raise ValueError(
+                f"mha_cross heads ({heads}) must be divisible by kv_heads ({kv_h})"
+            )
+        sc = float(scale) if scale is not None else 1.0 / (dh ** 0.5)
         return self._op(
             "mha_cross_fwd",
             [q, kv],
@@ -368,7 +409,8 @@ class Tape:
             {
                 "seq_len": int(seq_len),
                 "src_seq_len": int(src_seq_len),
-                "head_dim": int(head_dim),
+                "head_dim": dh,
+                "kv_heads": kv_h,
                 "scale": sc,
             },
             name,

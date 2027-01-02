@@ -199,6 +199,8 @@ class RoPE(LayerSpec):
 @dataclass(frozen=True)
 class CausalMHA(LayerSpec):
     heads: int
+    kv_heads: int | None = None
+    rope_theta: float | None = None
     dropout: float = 0.0
     seq_len: int | None = None
     name: str | None = None
@@ -208,11 +210,23 @@ class CausalMHA(LayerSpec):
     def __post_init__(self) -> None:
         if int(self.heads) < 1:
             raise ValueError("CausalMHA heads must be a positive integer")
+        if self.kv_heads is not None:
+            kvh = int(self.kv_heads)
+            if kvh < 1 or int(self.heads) % kvh != 0:
+                raise ValueError(
+                    f"CausalMHA heads ({self.heads}) must be divisible by kv_heads ({kvh})"
+                )
+        if self.rope_theta is not None and float(self.rope_theta) <= 0.0:
+            raise ValueError(f"CausalMHA rope_theta must be positive, got {self.rope_theta}")
         if not 0.0 <= float(self.dropout) < 1.0:
             raise ValueError(f"CausalMHA dropout must be in [0, 1), got {self.dropout}")
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"op": "mha_causal", "heads": int(self.heads)}
+        if self.kv_heads is not None:
+            d["kv_heads"] = int(self.kv_heads)
+        if self.rope_theta is not None:
+            d["rope_theta"] = float(self.rope_theta)
         if self.dropout:
             d["dropout"] = float(self.dropout)
         if self.seq_len is not None:
@@ -225,6 +239,7 @@ class CausalMHA(LayerSpec):
 @dataclass(frozen=True)
 class CrossMHA(LayerSpec):
     heads: int
+    kv_heads: int | None = None
     kv: str | None = None
     inputs: tuple[str, str] | None = None
     dropout: float = 0.0
@@ -236,6 +251,12 @@ class CrossMHA(LayerSpec):
     def __post_init__(self) -> None:
         if int(self.heads) < 1:
             raise ValueError("CrossMHA heads must be a positive integer")
+        if self.kv_heads is not None:
+            kvh = int(self.kv_heads)
+            if kvh < 1 or int(self.heads) % kvh != 0:
+                raise ValueError(
+                    f"CrossMHA heads ({self.heads}) must be divisible by kv_heads ({kvh})"
+                )
         if self.inputs is not None:
             pair = tuple(str(x) for x in self.inputs)
             if len(pair) != 2:
@@ -248,6 +269,8 @@ class CrossMHA(LayerSpec):
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"op": "mha_cross", "heads": int(self.heads)}
+        if self.kv_heads is not None:
+            d["kv_heads"] = int(self.kv_heads)
         if self.kv is not None:
             d["kv"] = self.kv
         if self.dropout:
@@ -624,6 +647,8 @@ def layer_from_dict(data: Mapping[str, Any]) -> LayerSpec:
     if op == "mha_causal":
         return CausalMHA(
             heads=int(data["heads"]),
+            kv_heads=int(data["kv_heads"]) if data.get("kv_heads") is not None else None,
+            rope_theta=float(data["rope_theta"]) if data.get("rope_theta") is not None else None,
             dropout=float(data.get("dropout", 0.0)),
             seq_len=int(data["seq_len"]) if data.get("seq_len") is not None else None,
             name=data.get("name"),
@@ -635,6 +660,7 @@ def layer_from_dict(data: Mapping[str, Any]) -> LayerSpec:
         pair = tuple(str(x) for x in raw_ins) if isinstance(raw_ins, (list, tuple)) else None
         return CrossMHA(
             heads=int(data["heads"]),
+            kv_heads=int(data["kv_heads"]) if data.get("kv_heads") is not None else None,
             kv=str(data["kv"]) if data.get("kv") is not None else None,
             inputs=pair,
             dropout=float(data.get("dropout", 0.0)),

@@ -200,7 +200,7 @@ export function supportsF32ResidentTraining(request) {
     const uniformBytes = request.steps.reduce((n, s) => n + s.plan.tasks.reduce((m, t) => m + 5 + t.inputs.length, 0) * 256, 0);
     if (uniformBytes > 64 * 1024 * 1024)
         return false;
-    const supported = new Set([...Object.keys(WGSL_POINT_OPS), ...Object.keys(WGSL_CONV_OPS), 'matmul', 'assemble', 'add_many']);
+    const supported = new Set([...Object.keys(WGSL_POINT_OPS), ...Object.keys(WGSL_CONV_OPS), 'matmul', 'assemble', 'add_many', 'concat_columns', 'slice_columns', 'slice_backward']);
     if (!request.steps.length || request.steps.length > 512 || request.steps.reduce((n, s) => n + s.plan.tasks.length, 0) > 100000)
         return false;
     if (request.steps.some(s => s.plan.tasks.some(t => !supported.has(t.op))))

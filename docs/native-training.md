@@ -350,9 +350,35 @@ reference on loopback:
 | **161.3M** (`21L×768`, `f16le`) | **`11 + 6 + 4`** *(Alpa-balanced)* | **1,284 / 663 / 581 MB** | **23.0–24.0 s** (**1.37×** faster) | **641–669** | **~647** | **`9.61 → 3.28`** |
 | **318.8M** (`24L×1024`, `f16le`) | **`12 + 7 + 5`** *(Alpa-balanced)* | **2,039 / 1,130 / 962 MB** | **22.2–23.6 s** (4 steps) | **261–277** | **~530** | **`9.55 → 4.02`** |
 
-`row_fast_f32` causal MHA supports sequence lengths up to `T <= 2048` on both
-Metal and Vulkan with zero materialized score VRAM (`T=1024, Dh=64` parity:
-`fwd_err = 5.17e-8`, `bwd_err = 1.57e-6`).
+`row_fast_f32` causal and cross FlashAttention supports **arbitrary sequence
+lengths** ($T > 2048$, including $T = 4096$ and $T = 8192$ with $O(T)$ linear
+VRAM), **Grouped-Query Attention (`kv_heads` dividing `heads`)** with
+post-projection `rope_theta`, and head dimensions up to **`Dh <= 128`** across
+Metal, Vulkan, and HIP (with 64-row multi-workgroup tiling and a 2-pass backward
+split that keeps per-workgroup shared memory at 2 KiB).
+
+### Mixed-Dtype (FP16/FP32) Training Arena
+
+When `mixed_precision=True` on FP16-capable native GPUs (Apple Metal, Vulkan 1.2
+with `storageBuffer16BitAccess` + `shaderFloat16`, and ROCm/HIP),
+`NativeTrainingExecutor` automatically enables **packed FP16 forward
+activations** (`fp16_activations=True`, encoded via bit 31 on
+`YGViewDesc.stride`) while keeping master weights, optimizer moments, losses,
+and backward gradients in FP32 (requiring zero dynamic loss scaling and zero
+extra ABI structs). On Apple Metal MPS GEMMs, FP16 arena inputs are consumed
+zero-copy without transient F32→F16 casts; on Vulkan 1.2, a fourth aliased
+`float16_t` storage binding maps the same backing `VkBuffer` at zero extra VRAM.
+
+Measured single-GPU VRAM & parity (`mixed_precision=True`, FP32 arena vs. packed
+FP16 forward activation arena):
+
+| Model / Context | Device | FP32 Arena | FP16 Activation Arena | Step 2 Time | Loss Parity |
+|---|---|---:|---:|---:|---|
+| 60.46M Translator (`B=8, T=128`) | Apple M5 (Metal) | `1,791.8 MB` | **`1,340.2 MB`** (`-451.6 MB`, `-25.2%`) | `1,389.9 → 1,363.1 ms` | `6e-5` |
+| 60.46M Translator (`B=8, T=128`) | AMD 680M (Vulkan) | `1,791.8 MB` | **`1,340.2 MB`** (`-451.6 MB`, `-25.2%`) | `2,043.6 → 2,016.1 ms` | `1.2e-4` |
+| 60.46M Translator (`B=8, T=128`) | Apple M1 (Metal) | `1,791.8 MB` | **`1,340.2 MB`** (`-451.6 MB`, `-25.2%`) | `3,673.8 → 3,904.3 ms` | `3.3e-4` |
+| GQA `T=4096` (`8Q/2KV`, `rope_theta=5e5`) | AMD 680M (Vulkan) | `221.8 MB` | **`187.2 MB`** (`-34.6 MB`, `-15.6%`) | `1,828.4 → 1,830.2 ms` | `1e-5` |
+| GQA `T=4096` (`8Q/2KV`, `rope_theta=5e5`) | Apple M1 (Metal) | `221.8 MB` | **`187.2 MB`** (`-34.6 MB`, `-15.6%`) | `13,761.9 → 12,503.7 ms` | `5e-5` |
 
 #### Generic `ShapeTape` 1F1B Pipeline (any recipe + sparse tied-embedding sync)
 

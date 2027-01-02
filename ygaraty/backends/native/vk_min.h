@@ -21,6 +21,9 @@ typedef int32_t VkResult;
 #define VK_FALSE 0
 #define VK_NULL_HANDLE 0ULL
 #define VK_WHOLE_SIZE (~0ULL)
+#define VK_VERSION_1_1 1
+#define VK_VERSION_1_2 1
+#define VK_VERSION_1_3 1
 #define VK_API_VERSION_1_1 ((1u << 22) | (1u << 12))
 #define VK_API_VERSION_1_2 ((1u << 22) | (2u << 12))
 #define VK_API_VERSION_1_3 ((1u << 22) | (3u << 12))
@@ -80,6 +83,7 @@ typedef enum {
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES = 53,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 = 1000059000,
     VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO = 1000060000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES = 1000083000,
     VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO = 1000225001,
     VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO = 1000244001,
 } VkStructureType;
@@ -231,6 +235,14 @@ typedef struct {
         VkBool32 f[55];
     };
 } VkPhysicalDeviceFeatures;
+
+typedef struct {
+    VkStructureType sType; void *pNext;
+    VkBool32 storageBuffer16BitAccess;
+    VkBool32 uniformAndStorageBuffer16BitAccess;
+    VkBool32 storagePushConstant16;
+    VkBool32 storageInputOutput16;
+} VkPhysicalDevice16BitStorageFeatures;
 
 typedef struct {
     VkStructureType sType; void *pNext;
